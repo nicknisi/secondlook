@@ -73,6 +73,7 @@ export function toText(result: Result): string {
   for (const { finding, reason: why } of result.dropped) {
     lines.push(`set aside: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(why)})`);
   }
+  if (result.sources.length > 0) lines.push(`rules from: ${result.sources.map(oneLine).join(', ')}`);
   const { ms, runs, usd } = result.usage;
   lines.push(`${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`);
   return lines.join('\n');
@@ -122,5 +123,6 @@ export function toComment(result: Result): string {
       `<details><summary>${plural(result.dropped.length, 'finding')} set aside</summary>\n\n${items.join('\n')}\n\n</details>`,
     );
   }
+  if (result.sources.length > 0) parts.push(`<sub>Rules from: ${result.sources.map(cell).join(', ')}</sub>`);
   return parts.join('\n\n');
 }

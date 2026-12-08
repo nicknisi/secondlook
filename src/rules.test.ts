@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ignores, inScope, loadRules } from './greptile.js';
+import { ignores, inScope, loadRules } from './rules.js';
 
 /** A base commit held in memory. */
 const base =
@@ -95,7 +95,7 @@ describe('loadRules', () => {
       seen.push(path);
       return undefined;
     });
-    expect(rules.get('a/b/c.ts')).toEqual({ ignored: false, rules: [], prose: [], docs: [] });
+    expect(rules.get('a/b/c.ts')).toEqual({ ignored: false, rules: [], prose: [], docs: [], sources: [] });
     expect(seen).toHaveLength(new Set(seen).size);
   });
 
@@ -105,6 +105,131 @@ describe('loadRules', () => {
     );
     await expect(loadRules(['a.ts'], base({ '.greptile/files.json': '[]' }))).rejects.toThrow(
       '.greptile/files.json must hold a JSON object',
+    );
+  });
+});
+
+describe('AGENTS.md and CLAUDE.md', () => {
+  const GUIDED = {
+    'AGENTS.md': '# Repo guide\nAdd a changeset for any user-facing change.',
+    'CLAUDE.md': '@AGENTS.md',
+    'packages/api/CLAUDE.md': 'Every query filters by organization id.',
+    'packages/api/AGENTS.md': 'Every query filters by organization id.',
+    'packages/web/CLAUDE.md': '../../AGENTS.md',
+  };
+
+  it('apply to their own directory and everything under it, root first', async () => {
+    const rules = await loadRules(['packages/api/src/a.ts', 'src/b.ts'], base(GUIDED));
+    expect(rules.get('packages/api/src/a.ts')?.prose).toEqual([
+      'From AGENTS.md:\n# Repo guide\nAdd a changeset for any user-facing change.',
+      'From packages/api/AGENTS.md:\nEvery query filters by organization id.',
+    ]);
+    expect(rules.get('src/b.ts')?.prose).toHaveLength(1);
+    expect(rules.get('packages/api/src/a.ts')?.sources).toEqual(['AGENTS.md', 'packages/api/AGENTS.md']);
+  });
+
+  it('leave out a guide that only points at another one, and a copy of one', async () => {
+    const rules = await loadRules(['packages/web/a.ts'], base(GUIDED));
+    // The root CLAUDE.md is an import line and the one in packages/web is a symlink, which git shows as its target.
+    expect(rules.get('packages/web/a.ts')?.sources).toEqual(['AGENTS.md']);
+  });
+
+  it('add to a .greptile/ folder beside them instead of replacing it', async () => {
+    const rules = await loadRules(['src/a.ts'], base({ ...ROOT, 'AGENTS.md': 'Use pnpm.' }));
+    expect(rules.get('src/a.ts')?.prose).toEqual([
+      'This is a monorepo.',
+      '# Root guidance',
+      'From AGENTS.md:\nUse pnpm.',
+    ]);
+    expect(ids(rules.get('src/a.ts')?.rules ?? [])).toContain('no-any');
+    expect(rules.get('src/a.ts')?.sources).toEqual([
+      '.greptile/config.json',
+      '.greptile/rules.md',
+      '.greptile/files.json',
+      'AGENTS.md',
+    ]);
+  });
+
+  it('list a very long guide for the reviewer to read instead of putting it in the prompt', async () => {
+    const rules = await loadRules(['a.ts'], base({ 'AGENTS.md': 'x'.repeat(20_001) }));
+    expect(rules.get('a.ts')?.prose).toEqual([]);
+    expect(rules.get('a.ts')?.docs).toMatchObject([{ path: 'AGENTS.md' }]);
+  });
+});
+
+describe('.coderabbit.yaml', () => {
+  const YAML = `# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  path_filters:
+    - "!**/*.snap"
+    - "!dist/**"
+  path_instructions:
+    - path: "src/api/**/*.ts"
+      instructions: |
+        Every handler checks the caller's organization.
+        Never log a token.
+    - path: "**/*.test.ts"
+      instructions: Tests assert on behavior, not on mocks.
+    - path: 42
+`;
+
+  it('gives a path its instructions and leaves filtered files out', async () => {
+    const rules = await loadRules(
+      ['src/api/users/get.ts', 'src/api/users/get.test.ts', 'src/ui/a.tsx', 'dist/a.js', 'src/__snapshots__/a.snap'],
+      base({ '.coderabbit.yaml': YAML }),
+    );
+    expect(rules.get('src/api/users/get.ts')?.prose).toEqual([
+      "For files matching src/api/**/*.ts (.coderabbit.yaml):\nEvery handler checks the caller's organization.\nNever log a token.",
+    ]);
+    expect(rules.get('src/api/users/get.test.ts')?.prose).toHaveLength(2);
+    expect(rules.get('src/ui/a.tsx')).toMatchObject({ ignored: false, prose: [], sources: ['.coderabbit.yaml'] });
+    expect(rules.get('dist/a.js')?.ignored).toBe(true);
+    expect(rules.get('src/__snapshots__/a.snap')?.ignored).toBe(true);
+  });
+
+  it('reviews only what a plain pattern names once there is one, as CodeRabbit does', async () => {
+    const filters = (list: string[]): Record<string, string> => ({
+      '.coderabbit.yml': `reviews:\n  path_filters: ${JSON.stringify(list)}\n`,
+    });
+    const rules = await loadRules(
+      ['src/a.ts', 'src/gen/b.ts', 'package.json'],
+      base(filters(['src/**', '!src/gen/**'])),
+    );
+    expect([...rules].map(([path, file]) => [path, file.ignored])).toEqual([
+      ['src/a.ts', false],
+      ['src/gen/b.ts', true],
+      ['package.json', true],
+    ]);
+  });
+
+  it('reads the filters where version 3 keeps them', async () => {
+    const yaml = 'version: 3\nreviews:\n  behavior:\n    path_filters:\n      - "!docs/**"\n';
+    const rules = await loadRules(['docs/a.md', 'src/a.ts'], base({ '.coderabbit.yaml': yaml }));
+    expect(rules.get('docs/a.md')?.ignored).toBe(true);
+    expect(rules.get('src/a.ts')?.ignored).toBe(false);
+  });
+
+  it('cannot put back a file the .greptile/ config ignores, and the other way round', async () => {
+    const files = {
+      '.greptile/config.json': { ignorePatterns: 'vendor/**' },
+      '.coderabbit.yaml': 'reviews:\n  path_filters: ["vendor/**", "src/**", "!src/old/**"]\n',
+    };
+    const rules = await loadRules(['vendor/a.js', 'src/old/a.ts', 'src/a.ts'], base(files));
+    expect(rules.get('vendor/a.js')?.ignored).toBe(true);
+    expect(rules.get('src/old/a.ts')?.ignored).toBe(true);
+    expect(rules.get('src/a.ts')?.ignored).toBe(false);
+  });
+
+  it('is fine with a file that sets nothing this reads, and refuses one that is not YAML', async () => {
+    const empty = await loadRules(['a.ts'], base({ '.coderabbit.yaml': '# nothing yet\n' }));
+    expect(empty.get('a.ts')).toMatchObject({ ignored: false, prose: [], sources: ['.coderabbit.yaml'] });
+    await expect(loadRules(['a.ts'], base({ '.coderabbit.yaml': 'reviews: [unclosed' }))).rejects.toThrow(
+      '.coderabbit.yaml is not valid YAML',
+    );
+    await expect(loadRules(['a.ts'], base({ '.coderabbit.yaml': '- a\n- b\n' }))).rejects.toThrow(
+      '.coderabbit.yaml must hold a YAML mapping',
     );
   });
 });

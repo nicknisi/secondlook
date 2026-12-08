@@ -1,6 +1,6 @@
 # secondlook
 
-A local code review. It reviews a branch against its base, double-checks anything it would block on, and gives the change a 1 to 5 score with findings. It always runs a built-in review, and adds the repository's `.greptile/` rules when there are any.
+A local code review. It reviews a branch against its base, double-checks anything it would block on, and gives the change a 1 to 5 score with findings. It always runs a built-in review, and adds what the repository already says about itself: `AGENTS.md` and `CLAUDE.md`, `.greptile/` rules, and a `.coderabbit.yaml`. It has no config folder of its own.
 
 There are three ways to run it, all on the same engine:
 
@@ -182,7 +182,7 @@ Syntax and style findings are notes. They are listed under the findings, they ar
 
 ## How a review runs
 
-1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
+1. **Prepare.** Split the diff into files, load the [rules the repository has](#rules-the-repository-already-has) for each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
 2. **Review.** Pack the remaining files into units and run every lens on every unit through `host.run()`.
 3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. For a file the diff shows no lines of (deleted, renamed without edits, or binary), any line will do. Two reports of the same line count once, and the one that loses also moves to `dropped`. A reply in which no finding names a file and a line counts as a failed session.
 4. **Second look.** Every P0 and P1 goes to one more session that has to name the lines that prove it. A finding it does not keep is downgraded to P2, with `was` holding the old priority and `check` holding the reason.
@@ -214,9 +214,28 @@ Files in a unit where a session failed are not recorded, so they are reviewed ag
 
 The engine keeps no state. Where the result is stored is up to the host.
 
-## `.greptile/` support
+## Rules the repository already has
 
-Rules are read from the repository, at the base commit, the way [Greptile documents its cascade](https://www.greptile.com/docs/code-review/greptile-config):
+There is nothing to set up, and no config folder of its own. The review reads the files a repository already has for this, as they were at the base commit, so a change cannot edit what it is reviewed against. Every source adds to the built-in review. The only thing a source can take away is a file, through its ignore list.
+
+| Source                   | What is read                                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `AGENTS.md`, `CLAUDE.md` | The whole file, as guidance for the directory it is in and everything under it.                                   |
+| `.greptile/`             | Rules with their scopes, `rules.md`, `instructions`, context files and ignore patterns, at every directory level. |
+| `.coderabbit.yaml`       | `reviews.path_instructions` and `reviews.path_filters`, from the repository root.                                 |
+
+The result names the files it used in `sources`, and both output forms print them, so a file that was not picked up (for example `claude.md`, which is not `CLAUDE.md`) shows.
+
+### `AGENTS.md` and `CLAUDE.md`
+
+- One in a subdirectory applies only to files under that directory. They add up from the root down.
+- The text goes into the prompt as guidance to hold the change to. These files are written for whoever works on the code, so the prompt says that an instruction such as "run the tests before committing" is for the author, not for the reviewer.
+- A file that only points at the other one (a symlink, or a single `@AGENTS.md` line) is left out, and so is an exact copy. Other `@path` imports are not followed.
+- A file over 20,000 characters is not put in the prompt. It is listed as a file for the reviewer to read, which needs the `read` tool.
+
+### `.greptile/`
+
+Read the way [Greptile documents its cascade](https://www.greptile.com/docs/code-review/greptile-config):
 
 - Every directory from the repo root down to the changed file can hold a `.greptile/` folder with `config.json`, `rules.md` and `files.json`. A directory with a legacy `greptile.json` and no `.greptile/` folder is read too.
 - Rules, `rules.md` text, `instructions` and `files.json` entries add up from the root down.
@@ -225,15 +244,23 @@ Rules are read from the repository, at the base commit, the way [Greptile docume
 - `ignorePatterns` follows `.gitignore` matching, and the nearest folder that sets it replaces its parents'.
 - `files.json` entries are listed in the prompt as files to read. Their contents are not inlined.
 
-Not supported:
+`strictness`, `commentTypes`, `effort` and the output section settings configure Greptile's own reviewer and are not read. How Greptile matches `ignorePatterns` in detail has not been compared against `greptile config --json` output, so treat this part as unverified against the real thing.
 
-- **Rules and context kept only in Greptile's dashboard.** They are not in the repository, so the engine cannot see them. Export them into `.greptile/` first.
-- `strictness`, `commentTypes`, `effort` and the output section settings. They configure Greptile's own reviewer and are not read.
-- Glob patterns do not match dot-directories such as `.github/` with `*` or `**` (node's `path.matchesGlob` defaults).
+### `.coderabbit.yaml`
 
-How Greptile matches `ignorePatterns` and dot-directories in detail has not been compared against `greptile config --json` output. Treat the loader as unverified against the real thing until that comparison is done.
+Read from the repository root (`.coderabbit.yml` too), the way [CodeRabbit documents it](https://docs.coderabbit.ai/pr-reviews/which-files):
 
-A `config.json` or `files.json` that is not valid JSON throws, naming the file, instead of reviewing without its rules.
+- `reviews.path_instructions`: each entry's `instructions` go to the files its `path` glob matches.
+- `reviews.path_filters`: a pattern starting with `!` leaves files out. Once the list has any pattern without `!`, only files matching one of those are reviewed. A `!` pattern always wins. A version 3 file keeps this list at `reviews.behavior.path_filters`, and it is read from there too.
+- A file left out by either this list or a `.greptile/` ignore pattern stays out. Neither can put back a file the other left out.
+
+Not read: CodeRabbit's roughly 150 built-in exclusions (lock files, build output, images and so on), `knowledge_base.code_guidelines.filePatterns`, `tone_instructions`, `profile`, and where a version 3 file keeps its path instructions. The loader has been run over six public repositories' config files, and has not been compared with what CodeRabbit itself does with them.
+
+### Limits that apply to all three
+
+- **Anything kept only in a review service's dashboard** (rules, learnings, a generated knowledge base) is not in the repository, so it cannot be seen. Export it into a file first.
+- Glob patterns do not match dot-directories such as `.github/` with `*` or `**` (node's `path.matchesGlob` defaults). A pattern that names the directory, such as `.changeset/*.md`, does.
+- A config file that cannot be parsed throws, naming the file, instead of reviewing without its rules.
 
 ## Result
 
@@ -247,6 +274,7 @@ interface Result {
   coverage: { files: number; reviewed: number; cached: number; failed: { lens: string; error: string }[] };
   files: { path: string; hash: string }[];
   tools: Tool[];
+  sources: string[]; // the rule and guidance files used
   usage: { ms: number; runs: number; tokens: number; usd: number };
 }
 ```
@@ -268,7 +296,7 @@ Finding text is written by a model that read the code under review, so both func
 
 ## Other exports
 
-`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored` and `score` are exported from the core for hosts that want one piece, for example to show which rules apply to a path.
+`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored` and `score` are exported for hosts that want one piece, for example to show which rules apply to a path.
 
 ## Caveats
 

@@ -21,6 +21,7 @@ const result = (over: Partial<Result> = {}): Result => ({
   coverage: { files: 2, reviewed: 2, cached: 0, failed: [] },
   files: [],
   tools: ['read'],
+  sources: [],
   usage: { ms: 22_400, runs: 1, tokens: 0, usd: 0 },
   ...over,
 });
@@ -183,5 +184,15 @@ describe('notes on syntax and style', () => {
     const comment = toComment(mixed);
     expect(comment.match(/^\| /gm)).toHaveLength(3);
     expect(comment.indexOf('Order is lost')).toBeLessThan(comment.indexOf('<summary>2 notes'));
+  });
+});
+
+describe('the rule files a review used', () => {
+  it('are named in both forms, and left out when there are none', () => {
+    const used = result({ sources: ['AGENTS.md', 'packages/api/.greptile/config.json'] });
+    expect(toText(used)).toContain('rules from: AGENTS.md, packages/api/.greptile/config.json');
+    expect(toComment(used)).toContain('<sub>Rules from: AGENTS.md, packages/api/.greptile/config.json</sub>');
+    expect(toText(result())).not.toContain('rules from');
+    expect(toComment(result())).not.toContain('Rules from');
   });
 });

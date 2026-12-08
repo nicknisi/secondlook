@@ -80,6 +80,8 @@ export interface Result {
   files: { path: string; hash: string }[];
   /** The tools the reviewers had. */
   tools: Tool[];
+  /** The repository's own rule and guidance files the review used, as they were at the base commit. Empty when it has none. */
+  sources: string[];
   usage: { ms: number; runs: number; tokens: number; usd: number };
 }
 
