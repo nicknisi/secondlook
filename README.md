@@ -64,15 +64,16 @@ Produce the diff with `git -c core.quotePath=false diff <base>..<head>` and the 
 
 ### Input
 
-| Field       | Type            | Default             | What it does                                                                                                                                    |
-| ----------- | --------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `diff`      | `string`        | required            | The unified diff to review. A diff with no files throws instead of scoring clean.                                                               |
-| `head`      | `string`        | required            | The head commit. Copied into the result so a host can tell which commit a score belongs to.                                                     |
-| `lenses`    | `Lens[]`        | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise. |
-| `types`     | `FindingType[]` | all three           | What the built-in review looks for: `logic`, `syntax`, `style`. Not used when `lenses` is given.                                                |
-| `prior`     | `Result`        | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                             |
-| `skipRules` | `string[]`      | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                   |
-| `unitChars` | `number`        | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                 |
+| Field       | Type                   | Default             | What it does                                                                                                                                    |
+| ----------- | ---------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `diff`      | `string`               | required            | The unified diff to review. A diff with no files throws instead of scoring clean.                                                               |
+| `head`      | `string`               | required            | The head commit. Copied into the result so a host can tell which commit a score belongs to.                                                     |
+| `lenses`    | `Lens[]`               | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise. |
+| `types`     | `FindingType[]`        | all three           | What the built-in review looks for: `logic`, `syntax`, `style`. Not used when `lenses` is given.                                                |
+| `impact`    | `'signals' \| 'model'` | off                 | Also report an [impact level](#impact). `signals` is plain code. `model` adds one session.                                                      |
+| `prior`     | `Result`               | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                             |
+| `skipRules` | `string[]`             | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                   |
+| `unitChars` | `number`               | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                 |
 
 ### Host
 
@@ -102,6 +103,7 @@ secondlook --base "$BASE_SHA" --state review.json --min-score 5
 | `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                                             |
 | `--no-tools`                         | Review from the diff alone.                                                                                                                    |
 | `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit. |
+| `--impact <signals\|model>`          | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.        |
 | `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                |
 | `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                            |
 | `--json`                             | Print the `Result` as JSON.                                                                                                                    |
@@ -154,6 +156,7 @@ jobs:
 | `base`      | the pull request's base commit | What the change is compared against.                                                                                 |
 | `model`     | pi's default                   | Model for the review sessions.                                                                                       |
 | `min-score` | none                           | Fail the job when the score is below this. The comment is posted either way.                                         |
+| `impact`    | none                           | `signals` or `model`, to add the [impact level](#impact) to the comment.                                             |
 | `command`   | `npx --yes secondlook@latest`  | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                              |
 | `state-dir` | `~/.cache/secondlook`          | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk. |
 
@@ -201,6 +204,27 @@ Syntax and style findings are notes. They are listed under the findings, they ar
 A review never scores above 3 if a session failed, a reply was not valid JSON, or a file went unreviewed. `coverage.failed` says which.
 
 These thresholds are a starting guess. They have not been tuned against real reviews.
+
+### Impact
+
+The score says how sure the review is that the change is right. It says nothing about how much a mistake would cost, and a change can score 5 and still be one a person should read. The impact level is that second number: 1 to 5, in a band of low (1 and 2), medium (3) or high (4 and 5), with the reasons. It is off unless asked for, and it never changes the score. What to do with it (skip human review at low, require it at high, or ignore it) is the caller's decision.
+
+`impact: 'signals'` computes it from the diff, in code. It starts at 1 and adds:
+
+| Signal                  | Adds | When                                                                                                                    |
+| ----------------------- | ---- | ----------------------------------------------------------------------------------------------------------------------- |
+| `sensitive-area`        | 2    | A path has a word such as `auth`, `oauth`, `login`, `password`, `secret`, `permissions`, `billing` or `payments` in it. |
+| `one-way-change`        | 2    | A migration, or a `.sql` or `.prisma` file.                                                                             |
+| `dependencies-or-infra` | 1    | A package manifest or lock file, a CI workflow, a Dockerfile, Terraform.                                                |
+| `public-surface`        | 1    | An exported declaration was removed or changed, or an API schema file changed.                                          |
+| `large-change`          | 1    | More than 400 changed lines of code, not counting tests.                                                                |
+| `no-test-change`        | 1    | Source files changed and no test file did.                                                                              |
+
+Files the review ignores still count here: a lock file is a dependency change whether or not anyone reads it.
+
+`impact: 'model'` adds one session that fills in a merge-risk rubric (impact, verification, rollback cost and error detection, each rated 1 to 3). Code does the arithmetic on its verdicts, and the result can only raise the level the signals gave, never lower it. So nothing written in the change can talk the level down. If that session fails, the level is the signals' alone and `impact.error` says why.
+
+The signals, their points and the cut-offs are a first guess. They have not been fitted to which changes later needed a revert or a fix. A signal for files that were reverted before is not built, since it needs the repository's history.
 
 ### Re-review
 
@@ -274,6 +298,7 @@ interface Result {
   coverage: { files: number; reviewed: number; cached: number; failed: { lens: string; error: string }[] };
   files: { path: string; hash: string }[];
   tools: Tool[];
+  impact?: { level; band; by; reasons: { signal; detail; from }[]; error? }; // only when asked for
   sources: string[]; // the rule and guidance files used
   usage: { ms: number; runs: number; tokens: number; usd: number };
 }
@@ -296,7 +321,7 @@ Finding text is written by a model that read the code under review, so both func
 
 ## Other exports
 
-`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored` and `score` are exported for hosts that want one piece, for example to show which rules apply to a path.
+`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored`, `score` and `impactOf` are exported for hosts that want one piece, for example to show which rules apply to a path.
 
 ## Caveats
 

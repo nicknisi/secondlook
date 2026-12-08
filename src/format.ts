@@ -1,5 +1,5 @@
 import { counts } from './score.js';
-import type { Finding, Result } from './types.js';
+import type { Finding, Impact, Result } from './types.js';
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
@@ -28,6 +28,12 @@ const cell = (text: string): string =>
     .replace(/[\\`*_[\]<>|~]/g, '\\$&')
     .replace(/[@#]/g, '$&\u200b');
 
+/** `4/5  high` and what raised it, one reason a line. */
+const stake = (impact: Impact): string[] => [
+  `${impact.level}/5  ${impact.band}${impact.error === undefined ? '' : `  (from the diff alone: the model pass failed, ${oneLine(impact.error)})`}`,
+  ...impact.reasons.map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`),
+];
+
 /** Why the score is what it is. Follows score(): an incomplete review with nothing blocking is capped at 3. */
 function reason(result: Result): string {
   const { coverage } = result;
@@ -48,7 +54,12 @@ function covered(result: Result): string {
 
 /** A Result as plain text, for a terminal. */
 export function toText(result: Result): string {
-  const lines = [`Confidence  ${result.score}/5  ${reason(result)}`, `${short(result.head)}  ${covered(result)}`, ''];
+  const lines = [`Confidence  ${result.score}/5  ${reason(result)}`];
+  if (result.impact) {
+    const [top = '', ...reasons] = stake(result.impact);
+    lines.push(`Impact      ${top}`, ...reasons.map((line) => `            ${line}`));
+  }
+  lines.push(`${short(result.head)}  ${covered(result)}`, '');
   const notes = result.findings.filter((finding) => !counts(finding));
   for (const finding of ordered(result.findings.filter(counts))) {
     lines.push(
@@ -89,6 +100,14 @@ export function toComment(result: Result): string {
     `## Confidence Score: ${result.score}/5\n<sub>Last reviewed commit: ${result.head}</sub>`,
     `${reason(result).replace(/^./, (first) => first.toUpperCase())}. ${covered(result).replace(/^./, (first) => first.toUpperCase())}.`,
   ];
+  if (result.impact) {
+    const { impact } = result;
+    const failed =
+      impact.error === undefined ? '' : ` From the diff alone: the model pass failed (${cell(impact.error)}).`;
+    const reasons = impact.reasons.map((each) => `- ${cell(each.signal)}: ${cell(each.detail)}`);
+    // What is at stake if the change is wrong. It is separate from the score and never changes it.
+    parts.push([`**Impact: ${impact.level}/5 (${impact.band}).**${failed}`, ...reasons].join('\n'));
+  }
   const counted = result.findings.filter(counts);
   const notes = result.findings.filter((finding) => !counts(finding));
   if (counted.length === 0) parts.push('No findings.');

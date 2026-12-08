@@ -14,6 +14,7 @@ marker='<!-- secondlook -->'
 args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
 [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
 [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
+[ -z "${IMPACT:-}" ] || args+=(--impact "$IMPACT")
 
 echo "$marker" > "$body"
 status=0

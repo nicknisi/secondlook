@@ -14,6 +14,8 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
   --no-tools          Review from the diff alone, without reading other files
   --types <list>      What to look for: logic, syntax, style (default: all three).
                       Only logic findings count toward the score
+  --impact <how>      Also say how much is at stake if the change is wrong, 1 to 5.
+                      signals: from the diff, by code. model: one more session that can only raise it
   --state <file>      Keep the last result here, so a re-run reviews only what moved
   --comment           Print a pull request comment instead of terminal text
   --json              Print the result as JSON
@@ -198,6 +200,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
       types: { type: 'string' },
+      impact: { type: 'string' },
       state: { type: 'string' },
       comment: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
@@ -218,6 +221,11 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   const types = TYPES.filter((type) => named.includes(type));
   if (types.length !== named.length || types.length === 0) {
     throw new Error(`--types takes a list of ${TYPES.join(', ')}, not "${values.types}"`);
+  }
+
+  const impact = values.impact;
+  if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
+    throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
 
   // A ref is handed to git as an argument, so one that looks like an option must not get that far.
@@ -277,9 +285,10 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     },
   };
   const prior = values.state === undefined ? undefined : await priorFrom(values.state);
-  const result = await review({ diff, head, types, ...(prior ? { prior } : {}) }, host);
+  const result = await review({ diff, head, types, ...(impact ? { impact } : {}), ...(prior ? { prior } : {}) }, host);
   // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
-  if (result.usage.runs > 0 && result.coverage.failed.length >= result.usage.runs) {
+  const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
+  if (result.usage.runs > 0 && broke >= result.usage.runs) {
     throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
   }
   // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.

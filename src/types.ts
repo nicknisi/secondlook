@@ -57,6 +57,20 @@ export interface Finding {
   was?: Priority;
 }
 
+/** How much is at stake if the change is wrong, whatever the review found. For deciding whether a person should look, not whether the code is right. */
+export interface Impact {
+  /** 1 to 5. */
+  level: Score;
+  /** Levels 1 and 2 are low, 3 is medium, 4 and 5 are high. */
+  band: 'low' | 'medium' | 'high';
+  /** `signals` when only code looked at the diff. `model` when a session also filled in the rubric. */
+  by: 'signals' | 'model';
+  /** What raised the level. Those from `signals` set the floor, and those from `model` can only add to it. */
+  reasons: { signal: string; detail: string; from: 'signals' | 'model' }[];
+  /** Why the model pass gave nothing, when it was asked for. The level is then the floor alone. */
+  error?: string;
+}
+
 export interface Coverage {
   /** Changed files that are not ignored. */
   files: number;
@@ -80,6 +94,8 @@ export interface Result {
   files: { path: string; hash: string }[];
   /** The tools the reviewers had. */
   tools: Tool[];
+  /** Present only when the host asked for it. It does not change the score. */
+  impact?: Impact;
   /** The repository's own rule and guidance files the review used, as they were at the base commit. Empty when it has none. */
   sources: string[];
   usage: { ms: number; runs: number; tokens: number; usd: number };
@@ -95,6 +111,8 @@ export interface Input {
   types?: readonly FindingType[];
   /** The last Result for this change, to review only what moved since. */
   prior?: Result;
+  /** Also say how much is at stake: `signals` is plain code and costs nothing, `model` adds one session that can only raise it. Off by default. */
+  impact?: 'signals' | 'model';
   /** Rule ids to leave out of prompts, for rules a CI lint check already enforces. */
   skipRules?: readonly string[];
   /** Largest diff, in characters, sent to one session. Files are never split. */

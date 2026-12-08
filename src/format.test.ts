@@ -196,3 +196,42 @@ describe('the rule files a review used', () => {
     expect(toComment(result())).not.toContain('Rules from');
   });
 });
+
+describe('impact', () => {
+  const staked = result({
+    impact: {
+      level: 4,
+      band: 'high',
+      by: 'model',
+      reasons: [
+        { signal: 'sensitive-area', detail: 'src/auth/login.ts', from: 'signals' },
+        { signal: 'rollback', detail: 'drops a column, see <b>0042.sql</b> @dba', from: 'model' },
+      ],
+    },
+  });
+
+  it('is shown under the score in the terminal, with what raised it', () => {
+    const lines = toText(staked).split('\n');
+    expect(lines[0]).toBe('Confidence  5/5  nothing blocking');
+    expect(lines[1]).toBe('Impact      4/5  high');
+    expect(lines[2]).toBe('            sensitive-area: src/auth/login.ts');
+    expect(toText(result())).not.toContain('Impact');
+  });
+
+  it('comes after the two lines score readers look for, and treats a reason as untrusted text', () => {
+    const comment = toComment(staked);
+    expect(comment.startsWith('## Confidence Score: 5/5\n<sub>Last reviewed commit:')).toBe(true);
+    expect(SCORE.exec(comment)?.[1]).toBe('5');
+    expect(comment).toContain('**Impact: 4/5 (high).**\n- sensitive-area: src/auth/login.ts');
+    expect(comment).not.toContain('<b>');
+    expect(comment).not.toContain('@dba');
+  });
+
+  it('says so when the level is the floor because the model pass failed', () => {
+    const failed = result({ impact: { level: 2, band: 'low', by: 'signals', reasons: [], error: 'rate limited' } });
+    expect(toText(failed)).toContain(
+      'Impact      2/5  low  (from the diff alone: the model pass failed, rate limited)',
+    );
+    expect(toComment(failed)).toContain('From the diff alone: the model pass failed (rate limited).');
+  });
+});

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { anchored, parseDiff, type ChangedFile } from './diff.js';
+import { impactOf, raised, rubricPrompt, RUBRIC_SCHEMA } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
-import type { Finding, FindingType, Host, Input, Lens, Priority, Result, Tool } from './types.js';
+import type { Finding, FindingType, Host, Impact, Input, Lens, Priority, Result, Tool } from './types.js';
 
 const GENERAL: Lens = {
   name: 'general',
@@ -317,6 +318,30 @@ export async function review(input: Input, host: Host): Promise<Result> {
     }
   };
 
+  // Impact is about the whole change, ignored files included: a lock file is a dependency bump whoever reviews it.
+  const stake = async (): Promise<Impact | undefined> => {
+    if (!input.impact) return undefined;
+    const floor = impactOf(changed);
+    if (input.impact === 'signals' || files.length === 0) return floor;
+    // From disk, so its shape is checked before it is read.
+    const was = Array.isArray(prior?.impact?.reasons) ? prior.impact : undefined;
+    const sameFloor =
+      JSON.stringify(was?.reasons.filter((reason) => reason.from === 'signals')) === JSON.stringify(floor.reasons);
+    if (still && was?.by === 'model' && sameFloor) return was;
+    usage.runs += 1;
+    try {
+      const prompt = rubricPrompt(files, floor, host.tools, input.unitChars ?? UNIT_CHARS, FENCE);
+      const reply = await host.run({ lens: 'impact', prompt, tools: host.tools, schema: RUBRIC_SCHEMA });
+      usage.tokens += reply.usage?.tokens ?? 0;
+      usage.usd += reply.usage?.usd ?? 0;
+      // A failed pass leaves the floor standing, and says so. It is not a failed review, so it does not cap the score.
+      return raised(floor, jsonObject(reply.text)) ?? { ...floor, error: 'the reply was not the JSON asked for' };
+    } catch (error) {
+      return { ...floor, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const staked = stake();
+
   const perUnit = await Promise.all(
     unitsOf(fresh, input.unitChars ?? UNIT_CHARS).map(async (unit) => {
       const paths = new Set(unit.files.map((file) => file.path));
@@ -395,6 +420,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   ).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
   const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
+  const impact = await staked;
 
   return {
     version: 1,
@@ -405,6 +431,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     coverage,
     files: [...cached, ...reviewed].map(({ path }) => ({ path, hash: keys.get(path) ?? '' })),
     tools: [...host.tools],
+    ...(impact ? { impact } : {}),
     sources: [...new Set(files.flatMap((file) => rules.get(file.path)?.sources ?? []))].sort(),
     usage: { ...usage, ms: Math.round(performance.now() - started) },
   };

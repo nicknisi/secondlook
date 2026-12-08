@@ -216,6 +216,39 @@ describe('main', () => {
     await expect(main(['--types', ''], fake().deps)).rejects.toThrow('--types takes a list of');
   });
 
+  it('adds the impact with --impact, and refuses a way of computing it that it does not know', async () => {
+    const free = fake();
+    await main(['--impact', 'signals', '--types', 'logic'], free.deps);
+    expect(free.sessions).toHaveLength(1);
+    expect(free.out[0]).toContain('Impact      2/5  low');
+    expect(free.out[0]).toContain('no-test-change: 1 source file changed, no test file');
+
+    const calm = '{"verdict":1,"why":"contained"}';
+    const asked = fake({
+      reply: (session) =>
+        session.prompt.startsWith('You are judging how much is at stake')
+          ? `{"impact":{"verdict":3,"why":"every job goes through cancel()"},"verification":${calm},"rollback":${calm},"detection":${calm}}`
+          : clean(),
+    });
+    await main(['--impact', 'model', '--types', 'logic'], asked.deps);
+    expect(asked.sessions).toHaveLength(2);
+    expect(asked.out[0]).toContain('Impact      3/5  medium');
+    expect(asked.out[0]).toContain('impact: every job goes through cancel()');
+
+    await expect(main(['--impact', 'guess'], fake().deps)).rejects.toThrow('--impact takes signals or model');
+  });
+
+  it('says no review ran when the impact session fails along with every other one', async () => {
+    const down = fake({
+      reply: () => {
+        throw new Error('pi exited with 1: not signed in');
+      },
+    });
+    await expect(main(['--impact', 'model'], down.deps)).rejects.toThrow(
+      'no review ran: pi exited with 1: not signed in',
+    );
+  });
+
   it('keeps the result in --state and reviews only what moved the next time', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     const state = join(dir, 'state.json');

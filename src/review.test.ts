@@ -477,6 +477,81 @@ describe('review', () => {
     expect(result.sources).toEqual(['AGENTS.md']);
   });
 
+  describe('impact', () => {
+    const calm = { verdict: 1, why: 'contained' };
+    const rubric = {
+      impact: { verdict: 3, why: 'src/a.ts is read by every job' },
+      verification: calm,
+      rollback: calm,
+      detection: calm,
+    };
+
+    it('is left out unless asked for', async () => {
+      const result = await bugs({ diff: A, head: 'abc' }, fake({}).host);
+      expect(result.impact).toBeUndefined();
+    });
+
+    it('comes from the diff alone with `signals`, with no extra session', async () => {
+      const { host, calls } = fake({});
+      const result = await bugs({ diff: A, head: 'abc', impact: 'signals' }, host);
+      expect(calls.map((call) => call.lens)).toEqual(['general']);
+      expect(result.impact).toMatchObject({ level: 2, band: 'low', by: 'signals' });
+      expect(result.impact?.reasons.map((reason) => reason.signal)).toEqual(['no-test-change']);
+    });
+
+    it('asks one more session with `model`, which can raise it and does not touch the score', async () => {
+      const { host, calls } = fake({ impact: rubric });
+      const result = await bugs({ diff: A, head: 'abc', impact: 'model' }, host);
+      expect(calls.map((call) => call.lens).sort()).toEqual(['general', 'impact']);
+      // (3*2 + 2 + 1.5 + 1) / 6.5 = 1.62, which is medium.
+      expect(result.impact).toMatchObject({ level: 3, band: 'medium', by: 'model' });
+      expect(result.impact?.reasons.at(-1)).toEqual({
+        signal: 'impact',
+        detail: 'src/a.ts is read by every job',
+        from: 'model',
+      });
+      expect(result.score).toBe(5);
+      expect(result.usage.runs).toBe(2);
+    });
+
+    it('keeps the floor and says why when the model pass fails, without capping the score', async () => {
+      for (const reply of [new Error('rate limited'), 'not json', { impact: { verdict: 9 } }]) {
+        const result = await bugs({ diff: A, head: 'abc', impact: 'model' }, fake({ impact: reply }).host);
+        expect(result.impact).toMatchObject({ level: 2, by: 'signals' });
+        expect(result.impact?.error).toBeTruthy();
+        expect(result.coverage.failed).toEqual([]);
+        expect(result.score).toBe(5);
+      }
+    });
+
+    it('counts files the review ignores: a lock file is still a dependency change', async () => {
+      const lock = A.replaceAll('src/a.ts', 'pnpm-lock.yaml');
+      const { host } = fake({}, { '.greptile/config.json': JSON.stringify({ ignorePatterns: 'pnpm-lock.yaml' }) });
+      const result = await bugs({ diff: lock + B, head: 'abc', impact: 'signals' }, host);
+      expect(result.coverage.files).toBe(1);
+      expect(result.impact?.reasons.map((reason) => reason.signal)).toContain('dependencies-or-infra');
+    });
+
+    it('is carried over when nothing moved, and asked again when something did', async () => {
+      const first = await bugs({ diff: A + B, head: 'one', impact: 'model' }, fake({ impact: rubric }).host);
+      const same = fake({});
+      const second = await bugs({ diff: A + B, head: 'one', impact: 'model', prior: first }, same.host);
+      expect(same.calls).toEqual([]);
+      expect(second.impact).toEqual(first.impact);
+
+      const moved = fake({});
+      await bugs({ diff: A + B.replace('y = 2', 'y = 3'), head: 'two', impact: 'model', prior: first }, moved.host);
+      expect(moved.calls.map((call) => call.lens)).toContain('impact');
+    });
+
+    it('does not trust the shape of an impact read back from disk', async () => {
+      const first = await bugs({ diff: A, head: 'one' }, fake({}).host);
+      const prior = { ...first, impact: { level: 1, band: 'low', by: 'model' } } as unknown as Result;
+      const result = await bugs({ diff: A, head: 'one', impact: 'model', prior }, fake({ impact: rubric }).host);
+      expect(result.impact).toMatchObject({ level: 3, by: 'model' });
+    });
+  });
+
   it('sends a diff larger than a unit as one session per group of whole files', async () => {
     const { host, calls } = fake({});
     const result = await bugs({ diff: A + B, head: 'abc', unitChars: 10 }, host);

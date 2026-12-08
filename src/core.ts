@@ -4,6 +4,7 @@
  */
 export { review } from './review.js';
 export { score } from './score.js';
+export { impactOf } from './impact.js';
 export { toComment, toText } from './format.js';
 export { loadRules, inScope, ignores, type DocRef, type FileRules, type Rule } from './rules.js';
 export { parseDiff, anchored, type ChangedFile, type Hunk } from './diff.js';
@@ -12,6 +13,7 @@ export type {
   Finding,
   FindingType,
   Host,
+  Impact,
   Input,
   Lens,
   Priority,
