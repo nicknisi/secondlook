@@ -27,7 +27,7 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # npm trusted publishing: no NPM_TOKEN. Each package must have a
+      # npm trusted publishing: no NPM_TOKEN. The package must have a
       # trusted publisher configured on npmjs.com pointing at this repo
       # and this workflow file (release.yml). OIDC + provenance are
       # handled by npm itself (requires npm CLI >= 11.5.1 in CI).
@@ -37,11 +37,11 @@ jobs:
         # CHANGESETS_OUTPUT file, which `pnpm run release` passes through.
         uses: changesets/action@v2
         with:
-          # `pnpm run version`, not `pnpm version` — the latter is pnpm's builtin
+          # `pnpm run version`, not `pnpm version`: the latter is pnpm's builtin
           # version command (it requires a semver argument and never runs the
           # package.json script of the same name).
           version-script: pnpm run version
-          # `pnpm run release`, not a bare `changeset publish` — packages ship
+          # `pnpm run release`, not a bare `changeset publish`: the package ships
           # compiled JS from dist/, which is git-ignored, so it must be built
           # in CI before anything is published.
           publish-script: pnpm run release
