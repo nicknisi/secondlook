@@ -34,7 +34,7 @@
     }
   },
   "scripts": {
-    "build": "tsgo -p tsconfig.build.json",
+    "build": "rm -rf dist && tsgo -p tsconfig.build.json",
     "prepare": "pnpm build",
     "typecheck": "tsgo --noEmit",
     "lint": "oxlint .",
