@@ -1,6 +1,12 @@
 name: secondlook
 description: Review a pull request with secondlook on your own runner and keep one comment with its 1 to 5 score up to date
 inputs:
+  source:
+    description: Where the score comes from. review runs secondlook's own review. coderabbit scores the review threads CodeRabbit has open on the pull request, with no model
+    default: review
+  pr:
+    description: The pull request number, for events that do not carry one
+    default: ${{ github.event.pull_request.number }}
   base:
     description: What the pull request is compared against
     default: ${{ github.event.pull_request.base.sha }}
@@ -25,7 +31,9 @@ runs:
     - shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        PR: ${{ github.event.pull_request.number }}
+        GH_REPO: ${{ github.repository }}
+        SOURCE: ${{ inputs.source }}
+        PR: ${{ inputs.pr }}
         BASE: ${{ inputs.base }}
         MODEL: ${{ inputs.model }}
         MIN_SCORE: ${{ inputs.min-score }}

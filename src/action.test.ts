@@ -99,6 +99,20 @@ exit "\${FAKE_STATUS:-0}"
     expect(await posted).toContain('--model some/model --impact signals');
   });
 
+  it("scores from CodeRabbit's threads when asked to, with the token and without a base", async () => {
+    const { status, posted } = run({ SOURCE: 'coderabbit', BASE: '', MIN_SCORE: '4' });
+    expect(status).toBe(0);
+    const body = await posted;
+    expect(body).toContain('args: threads --pr 7 --comment --min-score 4');
+    // This path starts no model and reads no file of the pull request. It calls gh, which needs the token.
+    expect(body).toContain('review sees: ghs_workflowtoken');
+  });
+
+  it('refuses a source it does not know, and a review with no base', async () => {
+    expect(run({ SOURCE: 'greptile' })).toMatchObject({ status: 2, calls: [] });
+    expect(run({ BASE: '' }).status).not.toBe(0);
+  });
+
   it('posts nothing when the review could not run', async () => {
     const { status, calls } = run({ FAKE_STATUS: '2' });
     expect(status).toBe(2);

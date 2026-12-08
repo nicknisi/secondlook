@@ -29,6 +29,7 @@ const blocker = (session: Session): string =>
 
 interface Fake {
   cwd?: string;
+  gh?: (args: readonly string[]) => string;
   diff?: string | (() => string);
   files?: Record<string, string>;
   reply?: (session: Session) => string;
@@ -40,8 +41,14 @@ function fake(over: Fake = {}) {
   const sessions: Session[] = [];
   const out: string[] = [];
   const git: string[][] = [];
+  const ghCalls: string[][] = [];
   const deps: Deps = {
     cwd: over.cwd ?? '/repo',
+    gh: async (args) => {
+      ghCalls.push([...args]);
+      if (over.gh === undefined) throw new Error(`unexpected gh ${args.join(' ')}`);
+      return over.gh(args);
+    },
     git: async (args) => {
       git.push([...args]);
       if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
@@ -64,7 +71,7 @@ function fake(over: Fake = {}) {
     },
     write: (text) => out.push(text),
   };
-  return { deps, sessions, out, git };
+  return { deps, sessions, out, git, ghCalls };
 }
 
 let dir: string | undefined;
@@ -320,6 +327,85 @@ describe('piReply', () => {
 });
 
 // These two run the real git and a real child process, which the fakes above stand in for everywhere else.
+describe('secondlook threads', () => {
+  const answer = (conclusion: string, threads: object[]): string =>
+    JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            headRefOid: HEAD,
+            reviewThreads: { pageInfo: { hasNextPage: false }, nodes: threads },
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    statusCheckRollup: {
+                      contexts: {
+                        nodes: [{ name: 'CodeRabbit', status: 'COMPLETED', conclusion, title: 'Review rate limited' }],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+  const major = {
+    isResolved: false,
+    path: 'src/jobs.ts',
+    line: 11,
+    comments: {
+      nodes: [
+        {
+          author: { login: 'coderabbitai' },
+          body: '**Major** · **Correctness**\n\n**Cancelled job is queued again.**',
+          url: 'https://example.com/t',
+        },
+      ],
+    },
+  };
+
+  it('scores a pull request from its open threads without starting a model session', async () => {
+    const { deps, out, sessions, ghCalls, git } = fake({ gh: () => answer('SUCCESS', [major]) });
+    expect(await main(['threads', '--pr', '7', '--comment', '--min-score', '5'], deps)).toBe(1);
+    expect(sessions).toEqual([]);
+    expect(git).toEqual([]);
+    expect(ghCalls).toHaveLength(1);
+    expect(ghCalls[0]?.slice(0, 2)).toEqual(['api', 'graphql']);
+    expect(ghCalls[0]).toContain('number=7');
+    expect(out[0]?.startsWith(`## Confidence Score: 3/5\n<sub>Last reviewed commit: ${HEAD}</sub>`)).toBe(true);
+    expect(out[0]).toContain('Scored from 1 open CodeRabbit thread (0 resolved), not from a review by secondlook.');
+    expect(out[0]).toContain('Cancelled job is queued again.');
+  });
+
+  it("takes the current branch's pull request when none is named", async () => {
+    const { deps, out, ghCalls } = fake({ gh: (args) => (args[0] === 'pr' ? '42\n' : answer('SUCCESS', [])) });
+    expect(await main(['threads'], deps)).toBe(0);
+    expect(ghCalls[1]).toContain('number=42');
+    expect(out[0]).toContain('Confidence  5/5  nothing blocking');
+    expect(out[0]).toContain('from 0 open CodeRabbit threads (0 resolved), not from a review by secondlook');
+    expect(out[0]).not.toContain('session');
+  });
+
+  it('gives no score, in any output form, when CodeRabbit did not review the head commit', async () => {
+    for (const form of [[], ['--json'], ['--comment']]) {
+      const { deps, out } = fake({ gh: () => answer('NEUTRAL', []) });
+      await expect(main(['threads', '--pr', '7', ...form], deps)).rejects.toThrow(
+        'its check says "Review rate limited"',
+      );
+      expect(out).toEqual([]);
+    }
+  });
+
+  it('refuses something that is not a pull request number before it reaches gh', async () => {
+    const { deps, ghCalls } = fake({ gh: () => '' });
+    await expect(main(['threads', '--pr', '7 -F evil=1'], deps)).rejects.toThrow('is not a pull request number');
+    expect(ghCalls).toEqual([]);
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('realDeps', () => {
   it('gets the whole change with a/ b/ paths, whatever the git config says about diffs', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));

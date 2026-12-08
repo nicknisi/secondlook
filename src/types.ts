@@ -96,6 +96,8 @@ export interface Result {
   tools: Tool[];
   /** Present only when the host asked for it. It does not change the score. */
   impact?: Impact;
+  /** Where the findings came from, when that is not a review by this engine: for example another bot's open review threads. */
+  origin?: string;
   /** The repository's own rule and guidance files the review used, as they were at the base commit. Empty when it has none. */
   sources: string[];
   usage: { ms: number; runs: number; tokens: number; usd: number };

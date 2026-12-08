@@ -151,14 +151,16 @@ jobs:
           min-score: 5
 ```
 
-| Input       | Default                        | Meaning                                                                                                              |
-| ----------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
-| `base`      | the pull request's base commit | What the change is compared against.                                                                                 |
-| `model`     | pi's default                   | Model for the review sessions.                                                                                       |
-| `min-score` | none                           | Fail the job when the score is below this. The comment is posted either way.                                         |
-| `impact`    | none                           | `signals` or `model`, to add the [impact level](#impact) to the comment.                                             |
-| `command`   | `npx --yes secondlook@latest`  | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                              |
-| `state-dir` | `~/.cache/secondlook`          | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk. |
+| Input       | Default                        | Meaning                                                                                                                            |
+| ----------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `source`    | `review`                       | `review` runs secondlook's own review. `coderabbit` [scores CodeRabbit's open threads](#a-score-from-coderabbits-threads) instead. |
+| `pr`        | the event's pull request       | The pull request number, for events that do not carry one.                                                                         |
+| `base`      | the pull request's base commit | What the change is compared against.                                                                                               |
+| `model`     | pi's default                   | Model for the review sessions.                                                                                                     |
+| `min-score` | none                           | Fail the job when the score is below this. The comment is posted either way.                                                       |
+| `impact`    | none                           | `signals` or `model`, to add the [impact level](#impact) to the comment.                                                           |
+| `command`   | `npx --yes secondlook@latest`  | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                                            |
+| `state-dir` | `~/.cache/secondlook`          | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk.               |
 
 The comment is written with the workflow token, so its author is `github-actions[bot]`. It starts with `Confidence Score: N/5` and names the reviewed commit, so a tool that reads Greptile's summary comment can read this one once it is told that author's name. Later runs update the same comment.
 
@@ -169,7 +171,52 @@ Two warnings for a runner on your own machine:
 - A self-hosted runner runs whatever the workflow says, and a pull request from a fork can change the workflow. On a public repository, keep GitHub's approval requirement for outside contributors on. The `if:` above only keeps out forks that left it in place.
 - The review sessions can read any file the runner's user can read, and what they report ends up in a public comment. Run the runner as a user that cannot read your own files. The action starts the review without the workflow token (`GH_TOKEN`, `GITHUB_TOKEN`) in its environment. The model provider's credentials that pi needs are still there.
 
-> **Status.** The script behind the action is tested locally against a stand-in for `gh`. The action itself has not run on a GitHub runner yet.
+> **Status.** The script behind the action is tested against a stand-in for `gh` (`src/action.test.ts`). The action itself has not run on a GitHub runner yet.
+
+## A score from CodeRabbit's threads
+
+On a repository CodeRabbit already reviews, there is a way to get the same 1 to 5 score without running a model at all. CodeRabbit posts findings but no score, so this reads the review threads it has open on a pull request and puts them through the same score table:
+
+```sh
+secondlook threads --pr 270
+```
+
+| CodeRabbit calls it     | Counted as                                        |
+| ----------------------- | ------------------------------------------------- |
+| Critical                | P0                                                |
+| Major                   | P1                                                |
+| Minor                   | P2                                                |
+| Trivial, Info           | A note. Listed, not counted.                      |
+| Anything it cannot read | P1, so an unreadable thread cannot pass as clean. |
+
+Only threads CodeRabbit started and that are still unresolved count. Resolving a thread is what clears it.
+
+**It gives no score until CodeRabbit has finished reviewing the head commit.** No open threads on a commit nobody looked at would otherwise read as a 5. CodeRabbit skips a push when it is rate limited, and on pull requests whose base is not the default branch, and its check on the commit says so. In those cases the command exits 2 with the reason.
+
+It takes `--comment`, `--json` and `--min-score` like a review does, and needs the `gh` CLI. Without `--pr` it uses the current branch's pull request.
+
+To post it, use the action with `source: coderabbit`. No model runs, so this needs no self-hosted runner. It runs when a review comes in or a thread is resolved:
+
+```yaml
+name: score
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: nicknisi/secondlook@main
+        with:
+          source: coderabbit
+```
+
+This score is only as good as CodeRabbit's review. It is a stand-in for repositories that already have CodeRabbit, until secondlook's own review is trusted enough to replace it there. This workflow file is unrun, like the action.
 
 ## What it looks for
 
@@ -299,6 +346,7 @@ interface Result {
   files: { path: string; hash: string }[];
   tools: Tool[];
   impact?: { level; band; by; reasons: { signal; detail; from }[]; error? }; // only when asked for
+  origin?: string; // set when the findings came from somewhere else, such as CodeRabbit's threads
   sources: string[]; // the rule and guidance files used
   usage: { ms: number; runs: number; tokens: number; usd: number };
 }
@@ -321,7 +369,7 @@ Finding text is written by a model that read the code under review, so both func
 
 ## Other exports
 
-`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored`, `score` and `impactOf` are exported for hosts that want one piece, for example to show which rules apply to a path.
+`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored`, `score`, `impactOf`, `fromThreads` and `THREADS_QUERY` are exported for hosts that want one piece, for example to show which rules apply to a path.
 
 ## Caveats
 

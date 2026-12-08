@@ -2,7 +2,18 @@ import { execFile, spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve as resolvePath } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
-import { review, toComment, toText, type FindingType, type Host, type Result, type Tool, type Usage } from './core.js';
+import {
+  fromThreads,
+  review,
+  THREADS_QUERY,
+  toComment,
+  toText,
+  type FindingType,
+  type Host,
+  type Result,
+  type Tool,
+  type Usage,
+} from './core.js';
 
 const USAGE = `Usage: secondlook [options]
 
@@ -21,6 +32,12 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
   --comment           Print a pull request comment instead of terminal text
   --json              Print the result as JSON
   --min-score <n>     Exit 1 when the score is below n
+
+secondlook threads [--pr <number>] [--comment | --json] [--min-score <n>]
+
+Scores a pull request from the review threads CodeRabbit has open on it, with the same
+score table and no model. It gives no score until CodeRabbit has finished reviewing the
+head commit. Needs the gh CLI. Without --pr it takes the current branch's pull request.
 `;
 
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
@@ -44,6 +61,8 @@ export interface Deps {
   cwd: string;
   /** stdout of `git <args>`. Rejects with git's own message when git fails. */
   git(args: readonly string[]): Promise<string>;
+  /** stdout of `gh <args>`, for the pull request's review threads. */
+  gh(args: readonly string[]): Promise<string>;
   /** One model session: the prompt in, the final text out. */
   session(session: Session): Promise<{ text: string; usage?: Usage }>;
   write(text: string): void;
@@ -156,6 +175,7 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
     git: async (args) =>
       (await run('git', [...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
+    gh: async (args) => (await run('gh', [...args], { cwd, maxBuffer: 1 << 26 })).stdout,
     session: piSession,
     write: (text) => process.stdout.write(`${text}\n`),
   };
@@ -200,8 +220,39 @@ async function priorFrom(path: string): Promise<Result | undefined> {
   }
 }
 
+/** `--min-score` as a number, or undefined when it was not given. */
+function minOf(value: string | undefined): number | undefined {
+  const min = value === undefined ? undefined : Number(value);
+  if (min !== undefined && !(Number.isInteger(min) && min >= 1 && min <= 5)) {
+    throw new Error(`--min-score takes a whole number from 1 to 5, not "${value}"`);
+  }
+  return min;
+}
+
+/** `secondlook threads`: a score from the review threads another bot has open, for repositories it already reviews. */
+async function threads(argv: readonly string[], deps: Deps): Promise<number> {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: {
+      pr: { type: 'string' },
+      comment: { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+      'min-score': { type: 'string' },
+    },
+  });
+  const min = minOf(values['min-score']);
+  const number = values.pr ?? (await deps.gh(['pr', 'view', '--json', 'number', '--jq', '.number'])).trim();
+  if (!/^\d+$/.test(number)) throw new Error(`"${number}" is not a pull request number`);
+  // gh fills in {owner} and {repo} from the repository it is run in, or from GH_REPO.
+  const fields = ['-F', 'owner={owner}', '-F', 'name={repo}', '-F', `number=${number}`];
+  const result = fromThreads(JSON.parse(await deps.gh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, ...fields])));
+  deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+  return min !== undefined && result.score < min ? 1 : 0;
+}
+
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
 export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
+  if (argv[0] === 'threads') return threads(argv.slice(1), deps);
   const { values } = parseArgs({
     args: [...argv],
     options: {
@@ -222,10 +273,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     deps.write(USAGE);
     return 0;
   }
-  const min = values['min-score'] === undefined ? undefined : Number(values['min-score']);
-  if (min !== undefined && !(Number.isInteger(min) && min >= 1 && min <= 5)) {
-    throw new Error(`--min-score takes a whole number from 1 to 5, not "${values['min-score']}"`);
-  }
+  const min = minOf(values['min-score']);
 
   const named = values.types?.split(',').map((type) => type.trim()) ?? TYPES;
   const types = TYPES.filter((type) => named.includes(type));

@@ -36,6 +36,7 @@ function setup(git: Deps['git']) {
     seen.cwd = cwd;
     return {
       cwd,
+      gh: async () => '',
       git: async (args) => {
         seen.argv.push([...args]);
         return git(args);

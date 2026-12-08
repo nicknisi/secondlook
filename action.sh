@@ -2,8 +2,7 @@
 # Runs secondlook on the checked-out pull request and keeps one comment with the result up to date.
 set -euo pipefail
 
-: "${PR:?this action runs on pull_request events}"
-: "${BASE:?no base to compare against}"
+: "${PR:?no pull request number: this action runs on pull_request events, or takes one as the pr input}"
 
 state="${STATE_DIR:-$HOME/.cache/secondlook}/$GITHUB_REPOSITORY"
 mkdir -p "$state"
@@ -11,17 +10,32 @@ body="$(mktemp)"
 # Marks the comment as this action's, so the next run updates it instead of adding another.
 marker='<!-- secondlook -->'
 
-args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
-[ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
-[ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
-[ -z "${IMPACT:-}" ] || args+=(--impact "$IMPACT")
-
 echo "$marker" > "$body"
 status=0
-# COMMAND is split on spaces on purpose: it is a command line written in the workflow file.
-# It runs without the workflow token: the review reads files a pull request can change, and what it writes is posted below.
-# shellcheck disable=SC2086
-env -u GH_TOKEN -u GITHUB_TOKEN $COMMAND "${args[@]}" >> "$body" || status=$?
+case "${SOURCE:-review}" in
+  review)
+    : "${BASE:?no base to compare against}"
+    args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
+    [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
+    [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
+    [ -z "${IMPACT:-}" ] || args+=(--impact "$IMPACT")
+    # COMMAND is split on spaces on purpose: it is a command line written in the workflow file.
+    # It runs without the workflow token: the review reads files a pull request can change, and what it writes is posted below.
+    # shellcheck disable=SC2086
+    env -u GH_TOKEN -u GITHUB_TOKEN $COMMAND "${args[@]}" >> "$body" || status=$?
+    ;;
+  coderabbit)
+    # No model runs here and no file of the pull request is read: it asks GitHub for the review threads, which takes the token.
+    args=(threads --pr "$PR" --comment)
+    [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
+    # shellcheck disable=SC2086
+    $COMMAND "${args[@]}" >> "$body" || status=$?
+    ;;
+  *)
+    echo "source must be review or coderabbit, not \"$SOURCE\"" >&2
+    exit 2
+    ;;
+esac
 # 1 means the score is under min-score, which still gets posted. Anything higher means the review did not run.
 [ "$status" -le 1 ] || exit "$status"
 

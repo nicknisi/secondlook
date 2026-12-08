@@ -6,6 +6,8 @@ const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 const ordered = (findings: readonly Finding[]): Finding[] =>
   [...findings].sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
 
+const capital = (text: string): string => text.replace(/^./, (first) => first.toUpperCase());
+
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
 
 const NOTES = 'on syntax and style, not counted in the score';
@@ -59,7 +61,10 @@ export function toText(result: Result): string {
     const [top = '', ...reasons] = stake(result.impact);
     lines.push(`Impact      ${top}`, ...reasons.map((line) => `            ${line}`));
   }
-  lines.push(`${short(result.head)}  ${covered(result)}`, '');
+  lines.push(
+    `${short(result.head)}  ${result.origin === undefined ? covered(result) : `from ${oneLine(result.origin)}, not from a review by secondlook`}`,
+    '',
+  );
   const notes = result.findings.filter((finding) => !counts(finding));
   for (const finding of ordered(result.findings.filter(counts))) {
     lines.push(
@@ -86,7 +91,9 @@ export function toText(result: Result): string {
   }
   if (result.sources.length > 0) lines.push(`rules from: ${result.sources.map(oneLine).join(', ')}`);
   const { ms, runs, usd } = result.usage;
-  lines.push(`${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`);
+  if (result.origin === undefined) {
+    lines.push(`${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`);
+  }
   return lines.join('\n');
 }
 
@@ -98,7 +105,7 @@ export function toText(result: Result): string {
 export function toComment(result: Result): string {
   const parts = [
     `## Confidence Score: ${result.score}/5\n<sub>Last reviewed commit: ${result.head}</sub>`,
-    `${reason(result).replace(/^./, (first) => first.toUpperCase())}. ${covered(result).replace(/^./, (first) => first.toUpperCase())}.`,
+    `${capital(reason(result))}. ${result.origin === undefined ? capital(covered(result)) : `Scored from ${cell(result.origin)}, not from a review by secondlook`}.`,
   ];
   if (result.impact) {
     const { impact } = result;
