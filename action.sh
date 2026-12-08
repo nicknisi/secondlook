@@ -19,7 +19,9 @@ args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
 echo "$marker" > "$body"
 status=0
 # COMMAND is split on spaces on purpose: it is a command line written in the workflow file.
-$COMMAND "${args[@]}" >> "$body" || status=$?
+# It runs without the workflow token: the review reads files a pull request can change, and what it writes is posted below.
+# shellcheck disable=SC2086
+env -u GH_TOKEN -u GITHUB_TOKEN $COMMAND "${args[@]}" >> "$body" || status=$?
 # 1 means the score is under min-score, which still gets posted. Anything higher means the review did not run.
 [ "$status" -le 1 ] || exit "$status"
 

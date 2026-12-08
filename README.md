@@ -117,7 +117,7 @@ Things to know:
 - If a file changes while the review runs, part of the review may rest on another version. The terminal output ends with a note saying so, `--json` and `--comment` fail instead, and the result is not written to `--state`.
 - macOS and Linux only for now. On Windows, npm installs pi as `pi.cmd`, which this does not start. The library has no such limit.
 - It needs the history back to the merge base, so a CI checkout must not be shallow (`fetch-depth: 0`).
-- Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates or context files. A change under review could otherwise bring its own and steer the reviewer.
+- Sessions get `read`, `grep` and `find`, and load none of the repository's or your own pi extensions, skills, prompt templates, context files, `SYSTEM.md` or `APPEND_SYSTEM.md`. A change under review could otherwise bring its own and steer the reviewer.
 - pi's `read` is not limited to the repository. On a machine that reviews other people's changes, run it as a user that cannot read your own files.
 - At most 3 sessions run at once, and a session is stopped after 30 minutes.
 
@@ -167,7 +167,7 @@ Check out the pull request's head commit, as shown. With the default merge commi
 Two warnings for a runner on your own machine:
 
 - A self-hosted runner runs whatever the workflow says, and a pull request from a fork can change the workflow. On a public repository, keep GitHub's approval requirement for outside contributors on. The `if:` above only keeps out forks that left it in place.
-- The review sessions can read any file the runner's user can read, and what they report ends up in a public comment. Run the runner as a user that cannot read your own files.
+- The review sessions can read any file the runner's user can read, and what they report ends up in a public comment. Run the runner as a user that cannot read your own files. The action starts the review without the workflow token (`GH_TOKEN`, `GITHUB_TOKEN`) in its environment. The model provider's credentials that pi needs are still there.
 
 > **Status.** The script behind the action is tested locally against a stand-in for `gh`. The action itself has not run on a GitHub runner yet.
 
@@ -325,6 +325,6 @@ Finding text is written by a model that read the code under review, so both func
 
 ## Caveats
 
-- Diff paths must be unquoted (`core.quotePath=false`). Git's quoted form for unusual file names is not decoded.
+- Diff paths must be unquoted (`core.quotePath=false`). Git's quoted form is not decoded, and git still quotes a file name that has a tab, a newline, a double quote or a backslash in it, whatever that setting says. A finding on such a file is set aside as not being a file under review.
 - Two findings a few lines apart about the same problem count as two.
 - The package's main entry is the engine. The pi extension is `src/pi.ts`, which pi finds through the `pi` field in `package.json`.

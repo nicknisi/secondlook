@@ -35,6 +35,7 @@ function setup(git: Deps['git']) {
   register(pi as unknown as ExtensionAPI, (cwd) => {
     seen.cwd = cwd;
     return {
+      cwd,
       git: async (args) => {
         seen.argv.push([...args]);
         return git(args);

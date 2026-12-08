@@ -1,0 +1,107 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const script = fileURLToPath(new URL('../action.sh', import.meta.url));
+const hasJq = spawnSync('jq', ['--version']).status === 0;
+
+// action.sh is bash, and the stand-in for gh below answers `--jq` with the real jq.
+describe.skipIf(process.platform === 'win32' || !hasJq)('action.sh', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-action-'));
+    // gh: logs each call with the token it was given, keeps the posted body, and lists $FAKE_COMMENTS.
+    const gh = `#!/usr/bin/env bash
+echo "gh $* token=\${GH_TOKEN:-none}" >> "${dir}/calls.log"
+for a in "$@"; do case "$a" in body=@*) cp "\${a#body=@}" "${dir}/posted.md";; esac; done
+case " $* " in
+  *" -X "*) ;;
+  *) expr=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && expr="$2"; shift; done; echo "\${FAKE_COMMENTS:-[]}" | jq -r "$expr";;
+esac
+`;
+    // The review command: prints its arguments and what it can see of the workflow token, and exits with $FAKE_STATUS.
+    const review = `#!/usr/bin/env bash
+echo "## Confidence Score: 3/5"
+echo "args: $*"
+echo "review sees: \${GH_TOKEN:-nothing} \${GITHUB_TOKEN:-nothing}"
+exit "\${FAKE_STATUS:-0}"
+`;
+    await writeFile(join(dir, 'gh'), gh);
+    await writeFile(join(dir, 'review'), review);
+    await chmod(join(dir, 'gh'), 0o755);
+    await chmod(join(dir, 'review'), 0o755);
+    await writeFile(join(dir, 'calls.log'), '');
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const run = (env: Record<string, string> = {}): { status: number; calls: string[]; posted: Promise<string> } => {
+    const result = spawnSync('bash', [script], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${dir}:${process.env['PATH']}`,
+        HOME: dir,
+        PR: '7',
+        BASE: 'abc123',
+        GITHUB_REPOSITORY: 'someone/repo',
+        GH_TOKEN: 'ghs_workflowtoken',
+        GITHUB_TOKEN: 'ghs_workflowtoken',
+        COMMAND: join(dir, 'review'),
+        ...env,
+      },
+    });
+    const calls = execFileSync('cat', [join(dir, 'calls.log')], { encoding: 'utf8' })
+      .split('\n')
+      .filter(Boolean);
+    return { status: result.status ?? -1, calls, posted: readFile(join(dir, 'posted.md'), 'utf8').catch(() => '') };
+  };
+
+  it('posts a first comment that starts with its marker', async () => {
+    const { status, calls, posted } = run();
+    expect(status).toBe(0);
+    expect(calls.at(-1)).toContain('gh api -X POST repos/someone/repo/issues/7/comments');
+    const body = await posted;
+    expect(body.startsWith('<!-- secondlook -->\n## Confidence Score: 3/5')).toBe(true);
+    expect(body).toContain(`args: --base abc123 --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
+  });
+
+  it('keeps the workflow token from the review command, and still gives it to gh', async () => {
+    const { calls, posted } = run();
+    // The review reads files a pull request can change, and what it writes ends up in a public comment.
+    expect(await posted).toContain('review sees: nothing nothing');
+    expect(calls.every((call) => call.endsWith('token=ghs_workflowtoken'))).toBe(true);
+  });
+
+  it('updates its own comment, not one somebody else started with the marker, and passes a low score on as exit 1', async () => {
+    const comments = [
+      { id: 11, user: { login: 'someone' }, body: '<!-- secondlook -->\n## Confidence Score: 5/5' },
+      { id: 22, user: { login: 'github-actions[bot]' }, body: '<!-- secondlook -->\nold' },
+      { id: 33, user: { login: 'github-actions[bot]' }, body: 'another bot comment' },
+    ];
+    const { status, calls, posted } = run({
+      FAKE_COMMENTS: JSON.stringify(comments),
+      FAKE_STATUS: '1',
+      MIN_SCORE: '5',
+    });
+    expect(status).toBe(1);
+    expect(calls.at(-1)).toContain('gh api -X PATCH repos/someone/repo/issues/comments/22');
+    expect(await posted).toContain('--min-score 5');
+  });
+
+  it('passes the model and the impact setting through', async () => {
+    const { posted } = run({ MODEL: 'some/model', IMPACT: 'signals' });
+    expect(await posted).toContain('--model some/model --impact signals');
+  });
+
+  it('posts nothing when the review could not run', async () => {
+    const { status, calls } = run({ FAKE_STATUS: '2' });
+    expect(status).toBe(2);
+    expect(calls).toEqual([]);
+  });
+});

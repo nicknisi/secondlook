@@ -28,7 +28,8 @@ function sidePath(value: string): string | undefined {
 
 /**
  * Split a unified diff into its files.
- * shortcut: expects unquoted paths and the default a/ b/ prefixes, decode git's quoted paths if a host can't pass `-c core.quotePath=false`.
+ * shortcut: expects unquoted paths and the default a/ b/ prefixes. Git quotes a name with a tab, newline, quote or backslash even under
+ * `-c core.quotePath=false`, and a finding on such a file is set aside. Decode git's quoted form if that ever costs a real finding.
  */
 export function parseDiff(diff: string): ChangedFile[] {
   const files: ChangedFile[] = [];

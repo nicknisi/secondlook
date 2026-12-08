@@ -269,6 +269,22 @@ describe('review', () => {
       });
     });
 
+    it('keeps a finding the reviewer let go when the second look at another one fails', async () => {
+      const two = { ...blocker, general: { findings: [p1('src/a.ts', 11, 'First'), p1('src/a.ts', 12, 'Second')] } };
+      const first = await review(
+        { diff: A + B, head: 'one' },
+        fake({ ...two, verify: { verdicts: [1, 2].map((n) => ({ n, keep: true, why: 'proven' })) } }).host,
+      );
+      expect(first.findings).toHaveLength(2);
+
+      // The reviewer reports only the second again, and the second look at it breaks. The unit did not finish, so nothing is let go.
+      const { host } = fake({ general: { findings: [p1('src/a.ts', 12, 'Second')] }, verify: new Error('down') });
+      const second = await bugs({ diff: moved, head: 'two', prior: first }, host);
+      expect(second.findings.map((finding) => finding.title).sort()).toEqual(['First', 'Second']);
+      expect(second.dropped).toEqual([]);
+      expect(second.files.map((file) => file.path)).not.toContain('src/a.ts');
+    });
+
     it('keeps the finding when the pass that would check it again fails', async () => {
       const first = await before();
       const second = await bugs(

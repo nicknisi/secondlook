@@ -375,15 +375,16 @@ export async function review(input: Input, host: Host): Promise<Result> {
         }
       }
       const kept = onePerLine(pointed, dropped);
-      // Only a finished pass can let an earlier finding go, and the result says which ones went.
-      if (complete) {
-        for (const finding of earlier.filter((each) => asked.has(each.lens))) {
-          const again = kept.some(
-            (now) => now.path === finding.path && (now.line === finding.line || now.title === finding.title),
-          );
-          if (!again) dropped.push({ finding, reason: 'not reported again after the change moved' });
-        }
-      }
+      // Earlier findings a lens was asked about and did not report again. What happens to them waits for the second look.
+      const omitted = complete
+        ? earlier.filter(
+            (finding) =>
+              asked.has(finding.lens) &&
+              !kept.some(
+                (now) => now.path === finding.path && (now.line === finding.line || now.title === finding.title),
+              ),
+          )
+        : [];
 
       const blockers = kept.filter((finding) => finding.priority !== 'P2');
       if (blockers.length > 0) {
@@ -404,6 +405,12 @@ export async function review(input: Input, host: Host): Promise<Result> {
           if (text !== undefined) failed.push({ lens: 'verify', error: 'the reply was not the JSON asked for' });
           complete = false;
         }
+      }
+      // Only a unit that finished can let an earlier finding go, and the result says which ones went.
+      if (complete) {
+        for (const finding of omitted) dropped.push({ finding, reason: 'not reported again after the change moved' });
+      } else {
+        kept.push(...omitted.map((finding) => ({ ...finding })));
       }
       return { unit, complete, findings: kept };
     }),

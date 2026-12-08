@@ -28,6 +28,7 @@ const blocker = (session: Session): string =>
     : '{"findings":[{"priority":"P1","path":"src/jobs.ts","line":11,"title":"Cancelled job is queued again","why":"cancel() pushes the job back."}]}';
 
 interface Fake {
+  cwd?: string;
   diff?: string | (() => string);
   files?: Record<string, string>;
   reply?: (session: Session) => string;
@@ -40,6 +41,7 @@ function fake(over: Fake = {}) {
   const out: string[] = [];
   const git: string[][] = [];
   const deps: Deps = {
+    cwd: over.cwd ?? '/repo',
     git: async (args) => {
       git.push([...args]);
       if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
@@ -249,6 +251,26 @@ describe('main', () => {
     );
   });
 
+  it('says which new files it left out when they are all there is', async () => {
+    const { deps, out, sessions } = fake({ diff: '', status: '?? src/new.ts\n?? notes/\n' });
+    expect(await main([], deps)).toBe(0);
+    expect(sessions).toHaveLength(0);
+    expect(out.join('\n')).toContain('nothing to review: no changes against origin/HEAD');
+    expect(out.join('\n')).toContain('not reviewed: 2 new paths git does not track yet (git add to include)');
+  });
+
+  it('keeps a relative --state file in the directory it reviews, not the one the process started in', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
+    const { deps } = fake({ cwd: dir });
+    await main(['--state', 'kept.json', '--types', 'logic'], deps);
+    expect(JSON.parse(await readFile(join(dir, 'kept.json'), 'utf8'))).toMatchObject({ version: 1, score: 5 });
+    await rm('kept.json', { force: true });
+
+    const again = fake({ cwd: dir });
+    await main(['--state', 'kept.json', '--types', 'logic'], again.deps);
+    expect(again.sessions).toHaveLength(0);
+  });
+
   it('keeps the result in --state and reviews only what moved the next time', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     const state = join(dir, 'state.json');
@@ -330,6 +352,31 @@ describe.skipIf(process.platform === 'win32')('realDeps', () => {
     expect(result.head).toMatch(/^[0-9a-f]{40}-dirty$/);
   });
 
+  it('sees a change that a textconv filter in the git config would hide', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    git('init', '-q');
+    await writeFile(join(dir, '.gitattributes'), '*.dat diff=same\n');
+    await writeFile(join(dir, 'data.dat'), 'one\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    // Every version of the file reads the same through this filter, so a plain `git diff` shows nothing.
+    git('config', 'diff.same.textconv', 'echo same #');
+    await writeFile(join(dir, 'data.dat'), 'two\n');
+    expect(git('diff', 'HEAD')).toBe('');
+
+    const prompts: string[] = [];
+    await main(['--base', 'HEAD', '--json', '--types', 'logic'], {
+      ...realDeps(dir),
+      session: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { text: '{"findings":[]}' };
+      },
+      write: () => {},
+    });
+    expect(prompts[0]).toContain('+two');
+  });
+
   it('starts pi with read-only tools and nothing loaded, and reads a reply split in the middle of a character', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     // A stand-in for pi: it answers with its own arguments and the prompt, in two writes that split the é.
@@ -337,7 +384,7 @@ describe.skipIf(process.platform === 'win32')('realDeps', () => {
 let prompt = '';
 process.stdin.on('data', (chunk) => (prompt += chunk));
 process.stdin.on('end', () => {
-  const text = 'h\\u00e9llo|' + process.argv.slice(2).join(' ') + '|' + prompt;
+  const text = 'h\\u00e9llo|' + JSON.stringify(process.argv.slice(2)) + '|' + prompt;
   const message = { role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop' };
   const line = Buffer.from(JSON.stringify({ type: 'message_end', message }) + '\\n');
   const at = line.indexOf(0xc3) + 1;
@@ -357,9 +404,30 @@ process.stdin.on('end', () => {
         model: 'some/model',
         thinking: undefined,
       });
-      expect(reply.text).toBe(
-        'h\u00e9llo|-p --mode json --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --no-mcp --no-approve --tools read,grep --model some/model|the prompt',
-      );
+      const [greeting, args, prompt] = reply.text.split('|');
+      expect(greeting).toBe('h\u00e9llo');
+      expect(prompt).toBe('the prompt');
+      expect(JSON.parse(args ?? '')).toEqual([
+        '-p',
+        '--mode',
+        'json',
+        '--no-session',
+        '--no-extensions',
+        '--no-skills',
+        '--no-prompt-templates',
+        '--no-context-files',
+        // Empty on purpose: without them pi appends the user's and the project's SYSTEM.md and APPEND_SYSTEM.md.
+        '--system-prompt',
+        '',
+        '--append-system-prompt',
+        '',
+        '--no-mcp',
+        '--no-approve',
+        '--tools',
+        'read,grep',
+        '--model',
+        'some/model',
+      ]);
     } finally {
       process.env['PATH'] = path;
     }

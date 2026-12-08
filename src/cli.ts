@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
+import { resolve as resolvePath } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { review, toComment, toText, type FindingType, type Host, type Result, type Tool, type Usage } from './core.js';
 
@@ -39,6 +40,8 @@ export interface Session {
 
 /** Everything the CLI reaches outside itself for, so tests can stand in for git and for the model. */
 export interface Deps {
+  /** The directory being reviewed. A relative --state path is kept here, since a host such as pi can review a directory other than the process's own. */
+  cwd: string;
   /** stdout of `git <args>`. Rejects with git's own message when git fails. */
   git(args: readonly string[]): Promise<string>;
   /** One model session: the prompt in, the final text out. */
@@ -104,6 +107,12 @@ function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
     '--no-skills',
     '--no-prompt-templates',
     '--no-context-files',
+    // Empty on purpose. Left out, pi appends SYSTEM.md and APPEND_SYSTEM.md from the user's settings and from the
+    // project under review, which a change can edit. Empty keeps pi's own prompt and stops both.
+    '--system-prompt',
+    '',
+    '--append-system-prompt',
+    '',
     '--no-mcp',
     '--no-approve',
     ...(session.tools.length > 0 ? ['--tools', session.tools.join(',')] : ['--no-tools']),
@@ -143,6 +152,7 @@ const run = promisify(execFile);
 /** The real git and the real pi, with git run in `cwd`. */
 export function realDeps(cwd: string = process.cwd()): Deps {
   return {
+    cwd,
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
     git: async (args) =>
       (await run('git', [...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
@@ -237,28 +247,33 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   // The merge base, so the review covers what this change adds and reads its rules from before the change.
   const base = await one(['merge-base', values.base, commit]);
   // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
-  // The flags undo what a user's git config can change about a diff's shape: its colors, its scope and its path prefixes.
+  // The flags undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
+  // and filters (external diff, textconv) that can show a changed file as unchanged.
   const working = [
     '-c',
     'core.quotePath=false',
     'diff',
     '--no-color',
     '--no-ext-diff',
+    '--no-textconv',
     '--no-relative',
     '--src-prefix=a/',
     '--dst-prefix=b/',
     base,
   ];
   const diff = await deps.git(working);
+  const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
+  const untracked = status.filter((line) => line.startsWith('??')).length;
+  // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
+  const leftOut = `not reviewed: ${untracked} new ${untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`;
   if (!diff.trim()) {
     const nothing = `nothing to review: no changes against ${values.base}`;
     // These formats have no way to say that, and a plain line would be taken for a result.
     if (values.json || values.comment) throw new Error(nothing);
     deps.write(nothing);
+    if (untracked > 0) deps.write(leftOut);
     return 0;
   }
-  const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
-  const untracked = status.filter((line) => line.startsWith('??')).length;
   const head = status.length > untracked ? `${commit}-dirty` : commit;
 
   const slot = limited(SESSIONS_AT_ONCE);
@@ -284,7 +299,8 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
       }
     },
   };
-  const prior = values.state === undefined ? undefined : await priorFrom(values.state);
+  const state = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
+  const prior = state === undefined ? undefined : await priorFrom(state);
   const result = await review({ diff, head, types, ...(impact ? { impact } : {}), ...(prior ? { prior } : {}) }, host);
   // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
   const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
@@ -294,17 +310,12 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.
   const moved = (await deps.git(working)) !== diff;
   // Such a result is not kept: a later run would carry it over for a diff it may not have been made from.
-  if (values.state !== undefined && !moved) await writeFile(values.state, `${JSON.stringify(result, null, 2)}\n`);
+  if (state !== undefined && !moved) await writeFile(state, `${JSON.stringify(result, null, 2)}\n`);
   const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
   if (moved && (values.json || values.comment)) throw new Error(stale);
 
   deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
   if (moved) deps.write(`note: ${stale}`);
-  // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
-  if (untracked > 0 && !values.json && !values.comment) {
-    deps.write(
-      `not reviewed: ${untracked} new ${untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`,
-    );
-  }
+  if (untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
   return min !== undefined && result.score < min ? 1 : 0;
 }
