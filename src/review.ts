@@ -1,14 +1,34 @@
 import { createHash } from 'node:crypto';
 import { anchored, parseDiff, type ChangedFile } from './diff.js';
 import { loadRules, type FileRules } from './greptile.js';
-import { score } from './score.js';
-import type { Finding, Host, Input, Lens, Priority, Result, Tool } from './types.js';
+import { counts, score } from './score.js';
+import type { Finding, FindingType, Host, Input, Lens, Priority, Result, Tool } from './types.js';
 
 const GENERAL: Lens = {
   name: 'general',
   instructions:
     'Find defects this change introduces: wrong behavior, callers it breaks, races, lost error handling, data loss, security holes, and tests that would still pass with the change broken. Leave out style, naming, and anything a linter or type checker reports.',
 };
+
+const NOTE = {
+  syntax:
+    'syntax: the language or one of its libraries used against its contract or documented best practice, such as a deprecated call, an unsafe construct where a safe one exists, or an API that works here only by accident.',
+  style: 'style: naming, structure or layout that does not match the code around it.',
+} as const;
+
+/**
+ * The built-in review: one lens for bugs, and one for the smaller types asked for.
+ * They are separate sessions so that looking for nits takes nothing from looking for bugs, and so the notes can be turned off.
+ */
+function builtIn(types: readonly FindingType[]): Lens[] {
+  const small = (['syntax', 'style'] as const).filter((type) => types.includes(type));
+  const notes: Lens = {
+    name: 'notes',
+    types: small,
+    instructions: `Find smaller problems this change introduces.\n${small.map((type) => NOTE[type]).join('\n')}\nAdd "type" to each finding: ${small.map((type) => `"${type}"`).join(' or ')}. Every finding is P2. Leave out bugs and anything that breaks a rule the repository lists: another reviewer reports those. Leave out anything a formatter, linter or type checker reports.`,
+  };
+  return [...(types.includes('logic') ? [GENERAL] : []), ...(small.length > 0 ? [notes] : [])];
+}
 
 // shortcut: an untuned default, set it from the recall eval once large diffs are measured.
 const UNIT_CHARS = 150_000;
@@ -26,6 +46,7 @@ const FINDINGS_SCHEMA = {
         required: ['priority', 'path', 'line', 'title', 'why'],
         properties: {
           priority: { enum: ['P0', 'P1', 'P2'] },
+          type: { enum: ['logic', 'syntax', 'style'] },
           path: { type: 'string' },
           line: { type: 'integer' },
           title: { type: 'string' },
@@ -184,18 +205,23 @@ const lineOf = (line: unknown): number =>
   typeof line === 'number' ? line : typeof line === 'string' && /^\d+$/.test(line.trim()) ? Number(line) : 0;
 
 /** Every object a lens returned, coerced into a Finding. One with a bad path or line fails the anchor check later and lands in `dropped`. */
-function findingsOf(text: string, lens: string): Finding[] | undefined {
+function findingsOf(text: string, lens: Lens): Finding[] | undefined {
   const list = jsonObject(text)?.['findings'];
   if (!Array.isArray(list)) return undefined;
+  const allowed: readonly FindingType[] = lens.types && lens.types.length > 0 ? lens.types : ['logic'];
   const findings = list.filter(isRecord).map((item): Finding => {
-    const { priority, path, line, title, why } = item;
+    const { priority, type, path, line, title, why } = item;
+    // A lens reports only its own types, so a reply can't turn a bug into a note by naming another one.
+    const kind = allowed.find((known) => known === type) ?? allowed[0] ?? 'logic';
     return {
-      priority: priority === 'P0' || priority === 'P1' ? priority : 'P2',
+      // A note can't block, whatever priority it came with.
+      priority: kind === 'logic' && (priority === 'P0' || priority === 'P1') ? priority : 'P2',
+      type: kind,
       path: typeof path === 'string' ? path.trim().replace(/^\.\//, '') : '',
       line: lineOf(line),
       title: typeof title === 'string' && title.trim() ? title.trim() : '(untitled)',
       why: typeof why === 'string' ? why : '',
-      lens,
+      lens: lens.name,
     };
   });
   // A list where nothing names a file and a line is a broken reply, not a clean review.
@@ -205,13 +231,14 @@ function findingsOf(text: string, lens: string): Finding[] | undefined {
 
 /**
  * One finding per line, keeping the highest priority: the same bug reported twice must not count twice.
+ * A note and a finding that counts can share a line, since only one of them is scored.
  * The one that loses goes to `dropped`, since it may be a different problem on that line.
  */
 // shortcut: near-duplicates a few lines apart still count twice, merge them if the eval shows inflated scores.
 function onePerLine(findings: readonly Finding[], dropped: Result['dropped']): Finding[] {
   const kept = new Map<string, Finding>();
   for (const finding of findings) {
-    const key = `${finding.path}:${finding.line}`;
+    const key = `${finding.path}:${finding.line}:${counts(finding)}`;
     const other = kept.get(key);
     const wins = !other || RANK[finding.priority] < RANK[other.priority];
     const loser = wins ? other : finding;
@@ -239,7 +266,11 @@ export async function review(input: Input, host: Host): Promise<Result> {
   );
   const files = changed.filter((file) => !rules.get(file.path)?.ignored);
   const byPath = new Map(files.map((file) => [file.path, file]));
-  const lenses = input.lenses && input.lenses.length > 0 ? input.lenses : [GENERAL];
+  const lenses =
+    input.lenses && input.lenses.length > 0
+      ? input.lenses
+      : builtIn(input.types && input.types.length > 0 ? input.types : ['logic', 'syntax', 'style']);
+  const asked = new Set(lenses.map((lens) => lens.name));
 
   // A file's earlier review still stands only if its hunks, its rules, the lenses and the tools are all the same.
   const setup = JSON.stringify([lenses, host.tools]);
@@ -258,7 +289,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   // A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change
   // moves, a file with findings is reviewed again, and only clean files are carried over.
   const still = before.size === files.length && files.every(unchanged);
-  const flagged = new Set((prior?.findings ?? []).map((finding) => finding.path));
+  // Notes don't make a file one to read again: they are not scored, and a fix elsewhere does not change them.
+  const flagged = new Set((prior?.findings ?? []).filter(counts).map((finding) => finding.path));
   const isCached = (file: ChangedFile): boolean => unchanged(file) && (still || !flagged.has(file.path));
   const cached = files.filter(isCached);
   const fresh = files.filter((file) => !isCached(file));
@@ -286,9 +318,11 @@ export async function review(input: Input, host: Host): Promise<Result> {
       const earlier = (prior?.findings ?? []).filter((finding) => paths.has(finding.path));
       const replies = await Promise.all(
         lenses.map(async (lens) => {
-          const text = await ask(lens.name, lensPrompt(lens, unit, rules, host.tools, earlier), FINDINGS_SCHEMA);
+          // Each lens checks its own earlier findings again: a bug shown to the notes lens would come back as a note.
+          const mine = earlier.filter((finding) => finding.lens === lens.name);
+          const text = await ask(lens.name, lensPrompt(lens, unit, rules, host.tools, mine), FINDINGS_SCHEMA);
           if (text === undefined) return undefined;
-          const found = findingsOf(text, lens.name);
+          const found = findingsOf(text, lens);
           if (!found) failed.push({ lens: lens.name, error: 'the reply was not the JSON asked for' });
           return found;
         }),
@@ -296,7 +330,10 @@ export async function review(input: Input, host: Host): Promise<Result> {
       let complete = replies.every((reply) => reply !== undefined);
 
       // A pass that did not finish can't let an earlier finding go, so those stand. Copied: a second look edits a finding.
-      const pointed: Finding[] = complete ? [] : earlier.map((finding) => ({ ...finding }));
+      // So do findings from a lens that is not running this time: nobody was asked about them.
+      const pointed: Finding[] = earlier
+        .filter((finding) => !complete || !asked.has(finding.lens))
+        .map((finding) => ({ ...finding }));
       for (const finding of replies.flatMap((reply) => reply ?? [])) {
         const file = byPath.get(finding.path) ?? byPath.get(finding.path.replace(/^[ab]\//, ''));
         if (!file) {
@@ -310,7 +347,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       const kept = onePerLine(pointed, dropped);
       // Only a finished pass can let an earlier finding go, and the result says which ones went.
       if (complete) {
-        for (const finding of earlier) {
+        for (const finding of earlier.filter((each) => asked.has(each.lens))) {
           const again = kept.some(
             (now) => now.path === finding.path && (now.line === finding.line || now.title === finding.title),
           );

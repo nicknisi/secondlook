@@ -1,12 +1,16 @@
 import type { Coverage, Finding, Score } from './types.js';
 
+/** True for a finding that can lower the score. Syntax and style notes are shown to the author but never hold a change. */
+export const counts = (finding: Pick<Finding, 'type'>): boolean => (finding.type ?? 'logic') === 'logic';
+
 /**
- * The 1-5 score, computed from findings that passed the second look. No model picks this number.
+ * The 1-5 score, computed from the findings that count and passed the second look. No model picks this number.
  * 5: nothing blocking and at most one P2. 4: two or more P2. 3: one P1. 2: two or more P1, or one P0. 1: two or more P0.
  * A review that didn't cover every file, or had a session fail, never scores above 3.
  */
-export function score(findings: readonly Pick<Finding, 'priority'>[], coverage: Coverage): Score {
-  const count = (priority: Finding['priority']): number => findings.filter((f) => f.priority === priority).length;
+export function score(findings: readonly Pick<Finding, 'priority' | 'type'>[], coverage: Coverage): Score {
+  const counted = findings.filter(counts);
+  const count = (priority: Finding['priority']): number => counted.filter((f) => f.priority === priority).length;
   const [p0, p1, p2] = [count('P0'), count('P1'), count('P2')];
   const earned: Score = p0 >= 2 ? 1 : p0 === 1 || p1 >= 2 ? 2 : p1 === 1 ? 3 : p2 >= 2 ? 4 : 5;
   const complete = coverage.failed.length === 0 && coverage.reviewed + coverage.cached >= coverage.files;

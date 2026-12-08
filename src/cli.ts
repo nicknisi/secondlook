@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { parseArgs, promisify } from 'node:util';
-import { review, toComment, toText, type Host, type Result, type Tool, type Usage } from './core.js';
+import { review, toComment, toText, type FindingType, type Host, type Result, type Tool, type Usage } from './core.js';
 
 const USAGE = `Usage: secondlook [options]
 
@@ -12,6 +12,8 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
   --model <id>        Model for the sessions, as pi names it (default: pi's own)
   --thinking <level>  Thinking level for the sessions
   --no-tools          Review from the diff alone, without reading other files
+  --types <list>      What to look for: logic, syntax, style (default: all three).
+                      Only logic findings count toward the score
   --state <file>      Keep the last result here, so a re-run reviews only what moved
   --comment           Print a pull request comment instead of terminal text
   --json              Print the result as JSON
@@ -19,6 +21,7 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
 `;
 
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
+const TYPES: readonly FindingType[] = ['logic', 'syntax', 'style'];
 
 // shortcut: fixed limits, make them flags if a machine or a plan needs other numbers.
 const SESSIONS_AT_ONCE = 3;
@@ -194,6 +197,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
       model: { type: 'string' },
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
+      types: { type: 'string' },
       state: { type: 'string' },
       comment: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
@@ -208,6 +212,12 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   const min = values['min-score'] === undefined ? undefined : Number(values['min-score']);
   if (min !== undefined && !(Number.isInteger(min) && min >= 1 && min <= 5)) {
     throw new Error(`--min-score takes a whole number from 1 to 5, not "${values['min-score']}"`);
+  }
+
+  const named = values.types?.split(',').map((type) => type.trim()) ?? TYPES;
+  const types = TYPES.filter((type) => named.includes(type));
+  if (types.length !== named.length || types.length === 0) {
+    throw new Error(`--types takes a list of ${TYPES.join(', ')}, not "${values.types}"`);
   }
 
   // A ref is handed to git as an argument, so one that looks like an option must not get that far.
@@ -267,7 +277,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     },
   };
   const prior = values.state === undefined ? undefined : await priorFrom(values.state);
-  const result = await review({ diff, head, ...(prior ? { prior } : {}) }, host);
+  const result = await review({ diff, head, types, ...(prior ? { prior } : {}) }, host);
   // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
   if (result.usage.runs > 0 && result.coverage.failed.length >= result.usage.runs) {
     throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);

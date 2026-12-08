@@ -10,6 +10,7 @@ export { parseDiff, anchored, type ChangedFile, type Hunk } from './diff.js';
 export type {
   Coverage,
   Finding,
+  FindingType,
   Host,
   Input,
   Lens,

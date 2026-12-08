@@ -64,14 +64,15 @@ Produce the diff with `git -c core.quotePath=false diff <base>..<head>` and the 
 
 ### Input
 
-| Field       | Type       | Default            | What it does                                                                                        |
-| ----------- | ---------- | ------------------ | --------------------------------------------------------------------------------------------------- |
-| `diff`      | `string`   | required           | The unified diff to review. A diff with no files throws instead of scoring clean.                   |
-| `head`      | `string`   | required           | The head commit. Copied into the result so a host can tell which commit a score belongs to.         |
-| `lenses`    | `Lens[]`   | one `general` lens | Each lens is a name plus instructions, and runs over every unit of the diff.                        |
-| `prior`     | `Result`   | none               | The last result for this change. Files whose review would be the same are carried over, not re-run. |
-| `skipRules` | `string[]` | `[]`               | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                       |
-| `unitChars` | `number`   | `150000`           | Largest diff sent to one session. Whole files are packed into units, and a file is never split.     |
+| Field       | Type            | Default             | What it does                                                                                                                                    |
+| ----------- | --------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `diff`      | `string`        | required            | The unified diff to review. A diff with no files throws instead of scoring clean.                                                               |
+| `head`      | `string`        | required            | The head commit. Copied into the result so a host can tell which commit a score belongs to.                                                     |
+| `lenses`    | `Lens[]`        | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise. |
+| `types`     | `FindingType[]` | all three           | What the built-in review looks for: `logic`, `syntax`, `style`. Not used when `lenses` is given.                                                |
+| `prior`     | `Result`        | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                             |
+| `skipRules` | `string[]`      | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                   |
+| `unitChars` | `number`        | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                 |
 
 ### Host
 
@@ -95,15 +96,16 @@ secondlook --base "$BASE_SHA" --state review.json --min-score 5
 
 `secondlook` reviews the current branch as it is on disk against a base: its commits, plus uncommitted changes to files git tracks. It takes the diff and the base's files from git, and runs each review session through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
 
-| Option                               | Meaning                                                                                                               |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`. |
-| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                    |
-| `--no-tools`                         | Review from the diff alone.                                                                                           |
-| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.       |
-| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                   |
-| `--json`                             | Print the `Result` as JSON.                                                                                           |
-| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                   |
+| Option                               | Meaning                                                                                                                                        |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`.                          |
+| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                                             |
+| `--no-tools`                         | Review from the diff alone.                                                                                                                    |
+| `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit. |
+| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                |
+| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                            |
+| `--json`                             | Print the `Result` as JSON.                                                                                                                    |
+| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                                            |
 
 Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in. With `--json` or `--comment` it also includes nothing to review, and files that changed during the run.
 
@@ -166,23 +168,35 @@ Two warnings for a runner on your own machine:
 
 > **Status.** The script behind the action is tested locally against a stand-in for `gh`. The action itself has not run on a GitHub runner yet.
 
+## What it looks for
+
+The built-in review needs no setup. It looks for the three kinds of problem Greptile's review looks for by default, in two sessions:
+
+| Type     | What it is                                                                                                                                                                                                                                 | Session   | Counts toward the score |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------- | ----------------------- |
+| `logic`  | A defect the change introduces: wrong behavior, callers it breaks, races, lost error handling, data loss, security holes, tests that would still pass with the change broken. Also anything that breaks one of the repository's own rules. | `general` | Yes                     |
+| `syntax` | The language or one of its libraries used against its contract or documented best practice.                                                                                                                                                | `notes`   | No                      |
+| `style`  | Naming, structure or layout that does not match the code around it.                                                                                                                                                                        | `notes`   | No                      |
+
+Syntax and style findings are notes. They are listed under the findings, they are always P2, they get no second look, and they never change the score, so a 5 keeps meaning that no bug is known. Looking for them is a session of its own so that it takes nothing from the search for bugs. `--types logic` (or `types: ['logic']`) turns the notes off.
+
 ## How a review runs
 
 1. **Prepare.** Split the diff into files, load the `.greptile/` config that applies to each file from the base commit, drop ignored files, and set aside files whose review would be unchanged since `prior`.
 2. **Review.** Pack the remaining files into units and run every lens on every unit through `host.run()`.
 3. **Check.** A finding must name a file in the change and a line within 10 lines of a changed hunk, or it moves to `dropped` with the reason. For a file the diff shows no lines of (deleted, renamed without edits, or binary), any line will do. Two reports of the same line count once, and the one that loses also moves to `dropped`. A reply in which no finding names a file and a line counts as a failed session.
 4. **Second look.** Every P0 and P1 goes to one more session that has to name the lines that prove it. A finding it does not keep is downgraded to P2, with `was` holding the old priority and `check` holding the reason.
-5. **Score.** A fixed table in code turns the findings into the score. No model picks the number.
+5. **Score.** A fixed table in code turns the `logic` findings into the score. No model picks the number.
 
 ### Score
 
-| Score | When                            |
-| ----- | ------------------------------- |
-| 5     | No P0 or P1, and at most one P2 |
-| 4     | No P0 or P1, and two or more P2 |
-| 3     | One P1                          |
-| 2     | Two or more P1, or one P0       |
-| 1     | Two or more P0                  |
+| Score | When, counting `logic` findings only |
+| ----- | ------------------------------------ |
+| 5     | No P0 or P1, and at most one P2      |
+| 4     | No P0 or P1, and two or more P2      |
+| 3     | One P1                               |
+| 2     | Two or more P1, or one P0            |
+| 1     | Two or more P0                       |
 
 A review never scores above 3 if a session failed, a reply was not valid JSON, or a file went unreviewed. `coverage.failed` says which.
 
@@ -192,7 +206,9 @@ These thresholds are a starting guess. They have not been tuned against real rev
 
 Pass the previous `Result` back as `prior`. A file is carried over only when its hunks, its mode, the rules that apply to it, the lenses and the host's tools are all the same as last time, and either it had no findings or nothing in the change has moved.
 
-A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change moves, files with findings are reviewed again. The reviewer is shown the earlier findings for the files it reads again and has to report one again for it to stand. One it does not report again moves to `dropped`, so the result says what went away. If that session fails, the earlier findings stand.
+A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change moves, files with findings are reviewed again. Each lens is shown its own earlier findings for the files it reads again and has to report one again for it to stand. One it does not report again moves to `dropped`, so the result says what went away. If that session fails, the earlier findings stand.
+
+A file that has only notes is not read again for that reason. A finding from a lens that is not running this time (for example a bug, in a run with `--types style`) stands as it is, since nobody was asked about it.
 
 Files in a unit where a session failed are not recorded, so they are reviewed again on the next run.
 
@@ -226,7 +242,7 @@ interface Result {
   version: 1;
   head: string;
   score: 1 | 2 | 3 | 4 | 5;
-  findings: Finding[]; // { priority, path, line, title, why, lens, check?, was? }
+  findings: Finding[]; // { priority, type, path, line, title, why, lens, check?, was? }
   dropped: { finding: Finding; reason: string }[];
   coverage: { files: number; reviewed: number; cached: number; failed: { lens: string; error: string }[] };
   files: { path: string; hash: string }[];

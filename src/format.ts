@@ -1,3 +1,4 @@
+import { counts } from './score.js';
 import type { Finding, Result } from './types.js';
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
@@ -6,6 +7,8 @@ const ordered = (findings: readonly Finding[]): Finding[] =>
   [...findings].sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
 
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
+
+const NOTES = 'on syntax and style, not counted in the score';
 
 // A full commit hash is cut for the terminal. The comment keeps it whole, for tools that match on it.
 /** A full commit id cut to 12 characters. What follows it, such as `-dirty`, stays. */
@@ -27,7 +30,8 @@ const cell = (text: string): string =>
 
 /** Why the score is what it is. Follows score(): an incomplete review with nothing blocking is capped at 3. */
 function reason(result: Result): string {
-  const { coverage, findings } = result;
+  const { coverage } = result;
+  const findings = result.findings.filter(counts);
   const blocking = findings.filter((finding) => finding.priority !== 'P2').length;
   const incomplete = coverage.failed.length > 0 || coverage.reviewed + coverage.cached < coverage.files;
   if (blocking > 0)
@@ -45,7 +49,8 @@ function covered(result: Result): string {
 /** A Result as plain text, for a terminal. */
 export function toText(result: Result): string {
   const lines = [`Confidence  ${result.score}/5  ${reason(result)}`, `${short(result.head)}  ${covered(result)}`, ''];
-  for (const finding of ordered(result.findings)) {
+  const notes = result.findings.filter((finding) => !counts(finding));
+  for (const finding of ordered(result.findings.filter(counts))) {
     lines.push(
       `  ${finding.priority}  ${oneLine(finding.path)}:${finding.line}${finding.was ? `  was ${finding.was}` : ''}`,
       `      ${oneLine(finding.title)}`,
@@ -53,7 +58,14 @@ export function toText(result: Result): string {
     );
     if (finding.check) lines.push(`      second look: ${oneLine(finding.check)}`);
   }
-  if (result.findings.length === 0) lines.push('  no findings');
+  if (notes.length === result.findings.length) lines.push('  no findings');
+  if (notes.length > 0) lines.push('', `  ${plural(notes.length, 'note')} ${NOTES}`);
+  for (const note of ordered(notes)) {
+    lines.push(
+      `  ${oneLine(note.type ?? '')}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`,
+      `      ${oneLine(note.why)}`,
+    );
+  }
   lines.push('');
   for (const failed of result.coverage.failed) {
     lines.push(`session "${oneLine(failed.lens)}" failed: ${oneLine(failed.error)}`);
@@ -76,15 +88,26 @@ export function toComment(result: Result): string {
     `## Confidence Score: ${result.score}/5\n<sub>Last reviewed commit: ${result.head}</sub>`,
     `${reason(result).replace(/^./, (first) => first.toUpperCase())}. ${covered(result).replace(/^./, (first) => first.toUpperCase())}.`,
   ];
-  if (result.findings.length === 0) parts.push('No findings.');
+  const counted = result.findings.filter(counts);
+  const notes = result.findings.filter((finding) => !counts(finding));
+  if (counted.length === 0) parts.push('No findings.');
   else {
-    const rows = ordered(result.findings).map((finding) => {
+    const rows = ordered(counted).map((finding) => {
       const priority = finding.priority === 'P2' ? 'P2' : `**${finding.priority}**`;
       const was = finding.was ? ` (was ${finding.was})` : '';
       const check = finding.check ? `<br>Second look: ${cell(finding.check)}` : '';
       return `| ${priority} | ${cell(finding.path)}:${finding.line} | **${cell(finding.title)}**${was}<br>${cell(finding.why)}${check} |`;
     });
     parts.push(['| | Where | Finding |', '| --- | --- | --- |', ...rows].join('\n'));
+  }
+  if (notes.length > 0) {
+    const items = ordered(notes).map(
+      (note) =>
+        `- ${cell(note.type ?? '')}: ${cell(note.path)}:${note.line} **${cell(note.title)}**<br>${cell(note.why)}`,
+    );
+    parts.push(
+      `<details><summary>${plural(notes.length, 'note')} ${NOTES}</summary>\n\n${items.join('\n')}\n\n</details>`,
+    );
   }
   if (result.coverage.failed.length > 0) {
     parts.push(

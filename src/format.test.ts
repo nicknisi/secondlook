@@ -151,3 +151,37 @@ describe('toComment', () => {
     expect(body).toContain('- src/a.ts:400 Order is lost: line 400 is not at a changed line');
   });
 });
+
+describe('notes on syntax and style', () => {
+  const notes = result({
+    findings: [
+      finding({ priority: 'P2', type: 'style', line: 3, title: 'Name does not match', why: 'Others are camelCase.' }),
+      finding({ priority: 'P2', type: 'syntax', line: 9, title: 'Deprecated call', why: 'Use <b>substring</b> @all.' }),
+    ],
+  });
+
+  it('are listed apart from the findings in both forms, and are not called blocking or findings', () => {
+    const text = toText(notes);
+    expect(text).toContain('Confidence  5/5  nothing blocking');
+    expect(text).toContain('  no findings');
+    expect(text).toContain('2 notes on syntax and style, not counted in the score');
+    expect(text).toContain('  style  src/a.ts:3  Name does not match');
+
+    const comment = toComment(notes);
+    expect(comment).toContain('Nothing blocking. 2 of 2 files reviewed.');
+    expect(comment).toContain('No findings.');
+    expect(comment).toContain('<summary>2 notes on syntax and style, not counted in the score</summary>');
+    expect(comment).toContain('- syntax: src/a.ts:9 **Deprecated call**');
+    // A note is model-written too.
+    expect(comment).not.toContain('<b>');
+    expect(comment).not.toContain('@all');
+  });
+
+  it('sit under the findings that count, which keep the table to themselves', () => {
+    const mixed = result({ score: 3, findings: [finding(), ...notes.findings] });
+    expect(toText(mixed)).toContain('Confidence  3/5  1 blocking finding');
+    const comment = toComment(mixed);
+    expect(comment.match(/^\| /gm)).toHaveLength(3);
+    expect(comment.indexOf('Order is lost')).toBeLessThan(comment.indexOf('<summary>2 notes'));
+  });
+});

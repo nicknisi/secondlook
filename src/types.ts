@@ -5,6 +5,9 @@ export type Priority = 'P0' | 'P1' | 'P2';
 
 export type Score = 1 | 2 | 3 | 4 | 5;
 
+/** What a finding is about: a bug, a misuse of the language or one of its libraries, or a matter of form. */
+export type FindingType = 'logic' | 'syntax' | 'style';
+
 export interface Usage {
   tokens?: number;
   usd?: number;
@@ -34,10 +37,14 @@ export interface Host {
 export interface Lens {
   name: string;
   instructions: string;
+  /** The types this lens may report. A finding that names none of them gets the first. Defaults to `logic`. */
+  types?: readonly FindingType[];
 }
 
 export interface Finding {
   priority: Priority;
+  /** Only `logic` findings count toward the score. Absent means `logic`, as in results written before findings had a type. */
+  type?: FindingType;
   path: string;
   /** A line on the new side of the diff. */
   line: number;
@@ -80,8 +87,10 @@ export interface Input {
   /** `git -c core.quotePath=false diff <base>..<head>`, with the default a/ and b/ prefixes. */
   diff: string;
   head: string;
-  /** Defaults to one general lens. */
+  /** Defaults to the built-in review: one lens for bugs, and one for syntax and style notes. */
   lenses?: readonly Lens[];
+  /** What the built-in review looks for. Defaults to all three. Not used when `lenses` is given. */
+  types?: readonly FindingType[];
   /** The last Result for this change, to review only what moved since. */
   prior?: Result;
   /** Rule ids to leave out of prompts, for rules a CI lint check already enforces. */

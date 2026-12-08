@@ -78,11 +78,12 @@ describe('main', () => {
     expect(git).toContainEqual(['merge-base', 'origin/HEAD', HEAD]);
     // No head in the range: the sessions read files from disk, so the diff is of the working tree.
     expect(git.find((args) => args.includes('diff'))?.at(-1)).toBe(BASE);
-    expect(sessions).toHaveLength(1);
+    // One session looks for bugs, one for syntax and style notes.
+    expect(sessions).toHaveLength(2);
     expect(sessions[0]).toMatchObject({ tools: ['read', 'grep', 'find'], cwd: '/repo', model: undefined });
     expect(sessions[0]?.prompt).toContain('queue.push(job);');
     expect(out[0]).toContain('Confidence  5/5  nothing blocking');
-    expect(out[0]).toContain('$0.01');
+    expect(out[0]).toContain('$0.02');
   });
 
   it('exits 1 only when the score is under --min-score', async () => {
@@ -198,16 +199,33 @@ describe('main', () => {
     expect(sessions).toHaveLength(0);
   });
 
+  it('looks only for the types named in --types, and refuses a name it does not know', async () => {
+    const { deps, sessions } = fake();
+    await main(['--types', 'logic'], deps);
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]?.prompt).toContain('Find defects this change introduces');
+
+    const notes = fake();
+    await main(['--types', 'style, syntax'], notes.deps);
+    expect(notes.sessions).toHaveLength(1);
+    expect(notes.sessions[0]?.prompt).toContain('Find smaller problems');
+
+    await expect(main(['--types', 'logic,typos'], fake().deps)).rejects.toThrow(
+      '--types takes a list of logic, syntax, style',
+    );
+    await expect(main(['--types', ''], fake().deps)).rejects.toThrow('--types takes a list of');
+  });
+
   it('keeps the result in --state and reviews only what moved the next time', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     const state = join(dir, 'state.json');
     const first = fake({ reply: blocker });
-    await main(['--state', state], first.deps);
+    await main(['--state', state, '--types', 'logic'], first.deps);
     expect(first.sessions).toHaveLength(2);
     expect(JSON.parse(await readFile(state, 'utf8'))).toMatchObject({ version: 1, score: 3 });
 
     const second = fake({ reply: blocker });
-    await main(['--state', state, '--json'], second.deps);
+    await main(['--state', state, '--json', '--types', 'logic'], second.deps);
     expect(second.sessions).toHaveLength(0);
     expect(JSON.parse(second.out[0] ?? '')).toMatchObject({ score: 3, coverage: { cached: 1, reviewed: 0 } });
   });
