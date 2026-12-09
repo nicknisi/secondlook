@@ -59,10 +59,12 @@ describe('createSpinner', () => {
     expect(first).toContain('\u001b[?25l');
     expect(first).toContain('\u001b]9;4;3;0\u0007');
     expect(first).toContain('\u001b[38;2;');
+    expect(stripAnsi(first)).toContain('(◑_◑) secondlook\n');
     expect(stripAnsi(first)).toContain('⠋ reviewing 3 files (general)  0.0s');
     expect(stripAnsi(first)).toMatch(/[─━╸]{10,}/);
 
     h.advance(1_200);
+    expect(stripAnsi(h.writes[1] ?? '')).not.toContain('(◑_◑) secondlook');
     expect(stripAnsi(h.writes[1] ?? '')).toContain('⠙ reviewing 3 files (general)  1.2s');
 
     h.spinner.emit({ stage: 'review', label: 'reviewed 3 files (general)', state: 'done' });
@@ -108,7 +110,9 @@ describe('createSpinner', () => {
     const out = narrow.writes[0] ?? '';
     expect(out).not.toContain('\u001b[38;2;');
     expect(out).toContain('\u001b[1;36m');
-    const [line1 = '', line2 = ''] = stripAnsi(out).split('\n');
+    const lines = stripAnsi(out).split('\n');
+    const [header = '', line1 = '', line2 = ''] = lines;
+    expect(header).toBe('  (◑_◑) secondlook');
     expect(line1).toContain('…');
     expect(line1.length).toBeLessThanOrEqual(40);
     expect(line2.length).toBeLessThanOrEqual(40);

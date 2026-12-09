@@ -1,4 +1,8 @@
-# secondlook
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/banner-light.svg" />
+  <img alt="secondlook: code review that checks its own work" src="./assets/banner-light.svg" width="420" />
+</picture>
 
 A local code review. It reviews a branch against its base, double-checks anything it would block on, and gives the change a 1 to 5 score with findings. It always runs a built-in review, and adds what the repository already says about itself: `AGENTS.md` and `CLAUDE.md`, `.greptile/` rules, and a `.coderabbit.yaml`. It has no config folder of its own.
 

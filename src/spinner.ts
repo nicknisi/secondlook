@@ -20,6 +20,7 @@ type Rgb = readonly [number, number, number];
 const SKY: Rgb = [56, 189, 248]; // #38bdf8
 const INDIGO: Rgb = [129, 140, 248]; // #818cf8
 const VIOLET: Rgb = [192, 132, 252]; // #c084fc
+const WHITE: Rgb = [248, 250, 252]; // #f8fafc
 const ICE: Rgb = [224, 242, 254]; // #e0f2fe
 const SLATE: Rgb = [148, 163, 184]; // #94a3b8
 const MUTED: Rgb = [100, 116, 139]; // #64748b
@@ -28,6 +29,15 @@ const EMERALD: Rgb = [74, 222, 128]; // #4ade80
 const CORAL: Rgb = [248, 113, 113]; // #f87171
 
 const fgRgb = ([r, g, b]: Rgb, text: string): string => `\u001b[38;2;${r};${g};${b}m${text}\u001b[0m`;
+const boldRgb = ([r, g, b]: Rgb, text: string): string => `\u001b[1;38;2;${r};${g};${b}m${text}\u001b[0m`;
+
+/** Compact skeptical side-eye mark paired with the secondlook wordmark for the spinner header. */
+function brandHeader(color: boolean, truecolor: boolean): string {
+  if (!color) return '  (◑_◑) secondlook';
+  if (!truecolor) return '  \u001b[36m(◑_◑)\u001b[0m \u001b[1msecond\u001b[36mlook\u001b[0m';
+  const mark = `${fgRgb(INDIGO, '(')}${fgRgb(ICE, '◑')}${fgRgb(INDIGO, '_')}${fgRgb(ICE, '◑')}${fgRgb(INDIGO, ')')}`;
+  return `  ${mark} ${boldRgb(WHITE, 'second')}${boldRgb(SKY, 'look')}`;
+}
 
 const lerp = (a: Rgb, b: Rgb, t: number): Rgb => [
   Math.round(a[0] + (b[0] - a[0]) * t),
@@ -140,6 +150,7 @@ export function createSpinner(io: SpinnerIO): ProgressReporter {
   let tick = 0;
   let drawnLines = 0;
   let completedCount = 0;
+  let headerShown = false;
   let cursorHidden = false;
   let oscActive = false;
 
@@ -187,6 +198,10 @@ export function createSpinner(io: SpinnerIO): ProgressReporter {
 
   const draw = (permanentLine?: string): void => {
     let chunk = SYNC_START + eraseActive();
+    if (!headerShown) {
+      headerShown = true;
+      chunk += `${brandHeader(io.color, io.truecolor)}\n`;
+    }
     if (permanentLine !== undefined) chunk += `${permanentLine}\n`;
     if (active.size > 0) {
       if (!cursorHidden) {
