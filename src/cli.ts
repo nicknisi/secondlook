@@ -547,10 +547,12 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
         ),
       readBase: async (path) => {
         try {
-          return await deps.git(['show', `${target.base}:${path}`], target.gitDir);
+          // `cat-file blob`, not `git show`: for a missing path with glob characters like `[id]`, `git show`
+          // falls back to pathspec matching and exits 0 with empty stdout.
+          return await deps.git(['cat-file', 'blob', `${target.base}:${path}`], target.gitDir);
         } catch (error) {
-          // Only a file that isn't there means "no such file". Any other git failure must not pass as a repo without rules.
-          if (/does not exist in|exists on disk, but not in/.test(message(error))) return undefined;
+          // Only a missing file (or a non-blob such as a directory) means "no such file". Any other git failure must not pass as a repo without rules.
+          if (/does not exist in|exists on disk, but not in|: bad file/.test(message(error))) return undefined;
           throw error;
         }
       },

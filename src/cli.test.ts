@@ -59,12 +59,12 @@ function fake(over: Fake = {}) {
       if (args[0] === 'merge-base') return `${BASE}\n`;
       if (args.includes('diff')) return typeof over.diff === 'function' ? over.diff() : (over.diff ?? DIFF);
       if (args[0] === 'status') return over.status ?? '';
-      if (args[0] === 'show') {
-        if (over.showFails) throw new Error(`Command failed: git show\n${over.showFails}`);
-        const path = (args[1] ?? '').slice(BASE.length + 1);
+      if (args[0] === 'cat-file' && args[1] === 'blob') {
+        if (over.showFails) throw new Error(`Command failed: git cat-file\n${over.showFails}`);
+        const path = (args[2] ?? '').slice(BASE.length + 1);
         const file = over.files?.[path];
         if (file === undefined)
-          throw new Error(`Command failed: git show\nfatal: path '${path}' does not exist in '${BASE}'`);
+          throw new Error(`Command failed: git cat-file\nfatal: path '${path}' does not exist in '${BASE}'`);
         return file;
       }
       throw new Error(`unexpected git ${args.join(' ')}`);
@@ -202,7 +202,7 @@ describe('main', () => {
     });
     const { deps, sessions, git } = fake({ files: { '.greptile/config.json': config } });
     await main([], deps);
-    expect(git).toContainEqual(['show', `${BASE}:.greptile/config.json`]);
+    expect(git).toContainEqual(['cat-file', 'blob', `${BASE}:.greptile/config.json`]);
     expect(sessions[0]?.prompt).toContain('A cancelled job must never be queued again.');
   });
 
@@ -481,7 +481,7 @@ describe('secondlook --pr', () => {
         }
         if (args[0] === 'worktree') return '';
         if (args.includes('diff')) return DIFF;
-        if (args[0] === 'show') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+        if (args[0] === 'cat-file') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
         throw new Error(`unexpected git ${args.join(' ')}`);
       },
       reply: (session) =>
@@ -524,7 +524,7 @@ describe('secondlook --pr', () => {
           if (args[0] === 'fetch' || args[0] === 'checkout') return '';
           if (args[0] === 'merge-base') return `${BASE}\n`;
           if (args.includes('diff')) return DIFF;
-          if (args[0] === 'show') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+          if (args[0] === 'cat-file') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
           throw new Error(`unexpected git ${args.join(' ')}`);
         },
         ...(reply ? { reply } : {}),
@@ -615,6 +615,27 @@ describe.skipIf(process.platform === 'win32')('realDeps', () => {
       write: () => {},
     });
     expect(prompts[0]).toContain('+two');
+  });
+
+  it('handles missing rule files under paths containing brackets such as Next.js dynamic routes', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    git('init', '-q');
+    await mkdir(join(dir, 'app', '(private)', '[environmentId]'), { recursive: true });
+    await writeFile(join(dir, 'app', '(private)', '[environmentId]', 'page.ts'), 'export const x = 1;\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    await writeFile(join(dir, 'app', '(private)', '[environmentId]', 'page.ts'), 'export const x = 2;\n');
+
+    const out: string[] = [];
+    expect(
+      await main(['--base', 'HEAD', '--json', '--types', 'logic'], {
+        ...realDeps(dir),
+        session: async () => ({ text: '{"findings":[]}' }),
+        write: (text) => out.push(text),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(out[0] ?? '')).toMatchObject({ score: 5 });
   });
 
   it('starts pi with read-only tools and nothing loaded, and reads a reply split in the middle of a character', async () => {
