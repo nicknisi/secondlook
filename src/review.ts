@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { anchored, parseDiff, type ChangedFile } from './diff.js';
+import { anchored, annotateDiff, parseDiff, type ChangedFile } from './diff.js';
 import { impactOf, raised, rubricPrompt, RUBRIC_SCHEMA } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
@@ -108,7 +108,7 @@ function unitsOf(files: readonly ChangedFile[], max: number): Unit[] {
       size = file.text.length;
     }
   }
-  return groups.map((group) => ({ files: group, text: group.map((file) => file.text).join('') }));
+  return groups.map((group) => ({ files: group, text: group.map((file) => annotateDiff(file.text)).join('') }));
 }
 
 /** The rules, prose and context files that apply to a unit, each named once. */
@@ -184,7 +184,7 @@ function lensPrompt(
     // Without this a second pass could just miss a real finding, and a push to any file would be a way to clear it.
     earlier.length > 0 &&
       `An earlier review of this change reported the findings below. The change has moved since. Check each one against the code as it is now, and report it again, with its current line, unless it no longer holds.\n${listed(earlier)}`,
-    'Report only problems you can point to. Each finding needs the file path and a line number on the new side of the diff, at or next to a changed line.',
+    'Report only problems you can point to. Each diff line is prefixed with [OLD:n], [NEW:n] or [OLD:n,NEW:m]. Each finding needs the file path and a NEW line number copied from those tags, at or next to a changed line (for a deleted file, use an OLD line number).',
     'Priority: P0 is data loss, a security hole or an outage. P1 is a bug or rule violation that should block the merge. P2 is worth fixing but should not block.',
     FENCE,
     'Reply with JSON only, in this shape. An empty list is a valid answer.\n{"findings":[{"priority":"P1","path":"src/file.ts","line":42,"title":"short name of the problem","why":"what breaks, and what you read to confirm it"}]}',

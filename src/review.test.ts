@@ -67,7 +67,8 @@ describe('review', () => {
     });
     expect(result.files.map((file) => file.path)).toEqual(['src/a.ts', 'src/b.ts']);
     expect(calls.map((call) => call.lens)).toEqual(['general']);
-    expect(calls[0]?.prompt).toContain('+const b = 2;');
+    expect(calls[0]?.prompt).toContain('[NEW:11] +const b = 2;');
+    expect(calls[0]?.prompt).toContain('[OLD:10,NEW:10]  const a = 1;');
     expect(calls[0]?.prompt).toContain('read-only tools: read');
   });
 
@@ -84,6 +85,7 @@ describe('review', () => {
     expect(result.findings[0]).not.toHaveProperty('was');
     expect(calls.map((call) => call.lens)).toEqual(['general', 'verify']);
     expect(calls[1]?.prompt).toContain('1. [P1] src/a.ts:11 Breaks the caller');
+    expect(calls[1]?.prompt).toContain('[NEW:11] +const b = 2;');
   });
 
   it('downgrades a blocker the second look rejects, and one it gives no verdict on', async () => {

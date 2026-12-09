@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchored, parseDiff } from './diff.js';
+import { anchored, annotateDiff, parseDiff } from './diff.js';
 
 const MODIFIED = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -97,6 +97,55 @@ describe('parseDiff', () => {
     expect(hash(chmod)).not.toBe(hash(MODIFIED));
     // A binary file has no hunks, so its blob ids are all that tell two versions apart.
     expect(hash(BINARY.replace('6666666', '7777777'))).not.toBe(hash(BINARY));
+  });
+});
+
+describe('annotateDiff', () => {
+  it('prefixes added, removed and context lines across hunks without touching headers', () => {
+    const annotated = annotateDiff(MODIFIED);
+    expect(annotated).toContain(
+      'diff --git a/src/app.ts b/src/app.ts\nindex 1111111..2222222 100644\n--- a/src/app.ts\n+++ b/src/app.ts',
+    );
+    expect(annotated).toContain(
+      [
+        '@@ -10,4 +10,5 @@ export function run() {',
+        '[OLD:10,NEW:10]  const a = 1;',
+        '[OLD:11] --- a removed line that looks like a header',
+        '[NEW:11] +const b = 2;',
+        '[NEW:12] +const c = 3;',
+        '[OLD:12,NEW:13]  return a;',
+      ].join('\n'),
+    );
+    expect(annotated).toContain(
+      ['@@ -40 +41,2 @@', '[OLD:40] -old();', '[NEW:41] +next();', '[NEW:42] +more();'].join('\n'),
+    );
+  });
+
+  it('handles added, deleted, binary, renamed and no-newline markers cleanly', () => {
+    expect(annotateDiff(ADDED)).toContain('[NEW:1] +export const x = 1;\n[NEW:2] +export const y = 2;');
+    expect(annotateDiff(DELETED)).toContain('[OLD:1] -export const x = 1;\n[OLD:2] -export const y = 2;');
+    expect(annotateDiff(RENAMED + BINARY)).toBe(RENAMED + BINARY);
+
+    const noNewline = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-old',
+      '\\ No newline at end of file',
+      '+new',
+      '\\ No newline at end of file',
+      '',
+    ].join('\n');
+    expect(annotateDiff(noNewline)).toContain(
+      ['[OLD:1] -old', '\\ No newline at end of file', '[NEW:1] +new', '\\ No newline at end of file'].join('\n'),
+    );
+  });
+
+  it('resets hunk state between files in a multi-file diff', () => {
+    const multi = annotateDiff(MODIFIED + RENAMED + ADDED);
+    expect(multi).toContain('rename from src/old name.ts\nrename to src/new name.ts');
+    expect(multi).toContain('[NEW:1] +export const x = 1;');
   });
 });
 

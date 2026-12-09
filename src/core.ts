@@ -8,7 +8,7 @@ export { impactOf } from './impact.js';
 export { fromThreads, THREADS_QUERY } from './threads.js';
 export { toComment, toText } from './format.js';
 export { loadRules, inScope, ignores, type DocRef, type FileRules, type Rule } from './rules.js';
-export { parseDiff, anchored, type ChangedFile, type Hunk } from './diff.js';
+export { parseDiff, annotateDiff, anchored, type ChangedFile, type Hunk } from './diff.js';
 export type {
   Coverage,
   Finding,
