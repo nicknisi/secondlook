@@ -29,7 +29,7 @@ const blocker = (session: Session): string =>
 
 interface Fake {
   cwd?: string;
-  gh?: (args: readonly string[]) => string;
+  gh?: (args: readonly string[], stdin?: string) => string;
   git?: (args: readonly string[], cwd?: string) => string;
   diff?: string | (() => string);
   files?: Record<string, string>;
@@ -46,10 +46,10 @@ function fake(over: Fake = {}) {
   const ghCalls: string[][] = [];
   const deps: Deps = {
     cwd: over.cwd ?? '/repo',
-    gh: async (args) => {
+    gh: async (args, stdin) => {
       ghCalls.push([...args]);
       if (over.gh === undefined) throw new Error(`unexpected gh ${args.join(' ')}`);
-      return over.gh(args);
+      return over.gh(args, stdin);
     },
     git: async (args, dir) => {
       git.push([...args]);
@@ -551,6 +551,170 @@ describe('secondlook --pr', () => {
     expect(out[0]).toContain('alignment     good    matches PR');
     // The temporary directory was cleaned up after the review finished.
     await expect(readFile(wtAdd?.[3] ?? '/missing', 'utf8')).rejects.toThrow('ENOENT');
+  });
+
+  it('supports --version, threads --help, --json/--comment conflict, --no-color, --quiet, and bare PR numbers', async () => {
+    const ver = fake();
+    expect(await main(['--version'], ver.deps)).toBe(0);
+    expect(ver.out[0]).toMatch(/^\d+\.\d+\.\d+/);
+
+    const help = fake();
+    expect(await main(['threads', '--help'], help.deps)).toBe(0);
+    expect(help.out[0]).toContain('Usage: secondlook threads');
+
+    await expect(main(['--json', '--comment'], fake().deps)).rejects.toThrow(
+      '--json and --comment cannot be used together',
+    );
+    await expect(main(['--post=bogus'], fake().deps)).rejects.toThrow('--post takes summary or inline');
+
+    const quietLogs: unknown[] = [];
+    const quiet = fake({ reply: blocker });
+    await main(['--quiet', '--no-color'], {
+      ...quiet.deps,
+      progress: { emit: (e) => quietLogs.push(e), stop: () => {} },
+      tty: { color: true, width: 80 },
+    });
+    expect(quietLogs).toEqual([]);
+    expect(quiet.out[0]).not.toContain('\u001b');
+
+    // Bare positional PR number `secondlook 42` works just like `--pr 42`.
+    const bare = fake({
+      gh: () => prMeta,
+      git: (args) => {
+        if (args[0] === 'rev-parse') return '/repo\n';
+        if (args[0] === 'remote') return 'origin\tgit@github.com:nicknisi/secondlook.git (fetch)\n';
+        if (args[0] === 'merge-base') return `${BASE}\n`;
+        if (args[0] === 'worktree') return '';
+        if (args.includes('diff')) return DIFF;
+        if (args[0] === 'cat-file') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+        throw new Error(`unexpected git ${args.join(' ')}`);
+      },
+    });
+    expect(await main(['42'], bare.deps)).toBe(0);
+    expect(bare.ghCalls[0]).toContain('42');
+  });
+
+  it('posts sticky summary with --post and inline PR review with --post inline / --inline, and refuses dirty or unpushed local trees', async () => {
+    // Dirty working tree fails before running any model session.
+    const dirty = fake({ status: ' M src/a.ts\n' });
+    await expect(main(['--post'], dirty.deps)).rejects.toThrow('cannot post from a dirty working tree');
+    expect(dirty.sessions).toHaveLength(0);
+
+    // Unpushed commit (local HEAD differs from PR headRefOid) fails before running any model session.
+    const unpushed = fake({
+      gh: () =>
+        JSON.stringify({
+          number: 42,
+          url: 'https://github.com/nicknisi/secondlook/pull/42',
+          headRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        }),
+    });
+    await expect(main(['--post'], unpushed.deps)).rejects.toThrow('differs from PR head');
+    expect(unpushed.sessions).toHaveLength(0);
+
+    // `--pr 42 --post` posts a sticky summary comment and invokes onResult.
+    const postedStdin: string[] = [];
+    let gotPostedUrl = '';
+    const sum = fake({
+      reply: blocker,
+      gh: (args, stdin) => {
+        if (stdin) postedStdin.push(stdin);
+        if (args[0] === 'pr') return prMeta;
+        if (args[1] === 'user') return 'nick\n';
+        if (args.includes('--paginate')) return '[]';
+        return JSON.stringify({ html_url: 'https://github.com/nicknisi/secondlook/pull/42#issuecomment-5' });
+      },
+      git: (args) => {
+        if (args[0] === 'rev-parse') return '/repo\n';
+        if (args[0] === 'remote') return 'origin\tgit@github.com:nicknisi/secondlook.git (fetch)\n';
+        if (args[0] === 'merge-base') return `${BASE}\n`;
+        if (args[0] === 'worktree') return '';
+        if (args.includes('diff')) return DIFF;
+        if (args[0] === 'cat-file') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+        throw new Error(`unexpected git ${args.join(' ')}`);
+      },
+    });
+    expect(
+      await main(['--pr', '42', '--post'], {
+        ...sum.deps,
+        onResult: (_res, posted) => {
+          gotPostedUrl = posted?.url ?? '';
+        },
+      }),
+    ).toBe(0);
+    expect(gotPostedUrl).toBe('https://github.com/nicknisi/secondlook/pull/42#issuecomment-5');
+    expect(sum.out.at(-1)).toContain(
+      'posted summary comment: https://github.com/nicknisi/secondlook/pull/42#issuecomment-5',
+    );
+    expect(postedStdin[0]).toContain('<!-- secondlook -->');
+
+    // `--pr 42 --inline` posts inline review comments.
+    const inlinePayloads: string[] = [];
+    const inl = fake({
+      reply: blocker,
+      gh: (args, stdin) => {
+        if (stdin) inlinePayloads.push(stdin);
+        if (args[0] === 'pr') return prMeta;
+        if (args[1] === 'graphql') {
+          return JSON.stringify({
+            data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        return JSON.stringify({ html_url: 'https://github.com/nicknisi/secondlook/pull/42#pullrequestreview-9' });
+      },
+      git: (args) => {
+        if (args[0] === 'rev-parse') return '/repo\n';
+        if (args[0] === 'remote') return 'origin\tgit@github.com:nicknisi/secondlook.git (fetch)\n';
+        if (args[0] === 'merge-base') return `${BASE}\n`;
+        if (args[0] === 'worktree') return '';
+        if (args.includes('diff')) return DIFF;
+        if (args[0] === 'cat-file') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+        throw new Error(`unexpected git ${args.join(' ')}`);
+      },
+    });
+    expect(await main(['--pr', '42', '--inline'], inl.deps)).toBe(0);
+    expect(inl.out.at(-1)).toContain('posted 1 inline comment');
+    const reviewBody = JSON.parse(inlinePayloads[0] ?? '{}') as { comments: { path: string; line: number }[] };
+    expect(reviewBody.comments).toHaveLength(1);
+    expect(reviewBody.comments[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
+  });
+
+  it('auto-opens TUI on TTY only when findings exist and --plain/--json/--comment/--post are not set', async () => {
+    let tuiCalls = 0;
+    // Clean 5/5 skips TUI even when deps.tui is present.
+    const cleanRun = fake();
+    await main([], {
+      ...cleanRun.deps,
+      tui: async () => {
+        tuiCalls += 1;
+        return {};
+      },
+    });
+    expect(tuiCalls).toBe(0);
+
+    // Findings present -> opens TUI, then prints summary to scrollback.
+    const withFindings = fake({ reply: blocker });
+    await main([], {
+      ...withFindings.deps,
+      tui: async () => {
+        tuiCalls += 1;
+        return { lastPost: { mode: 'summary', url: 'https://github.com/o/r/pull/1#issuecomment-1', updated: false } };
+      },
+    });
+    expect(tuiCalls).toBe(1);
+    expect(withFindings.out[0]).toContain('Confidence  3/5');
+    expect(withFindings.out[1]).toContain('posted summary comment: https://github.com/o/r/pull/1#issuecomment-1');
+
+    // --plain skips TUI even with findings.
+    const plainRun = fake({ reply: blocker });
+    await main(['--plain'], {
+      ...plainRun.deps,
+      tui: async () => {
+        tuiCalls += 1;
+        return {};
+      },
+    });
+    expect(tuiCalls).toBe(1);
   });
 
   it('partial-clones into a temp dir when reviewing a PR URL from outside that repository, and cleans up on error', async () => {

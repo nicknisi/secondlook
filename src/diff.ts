@@ -112,3 +112,70 @@ export function anchored(file: ChangedFile, line: number, slack = 10): boolean {
     (hunk) => line >= hunk.start - slack && line <= hunk.start + Math.max(hunk.lines, 1) - 1 + slack,
   );
 }
+
+/**
+ * True only when `line` sits strictly inside a new-side diff hunk (with zero slack).
+ * Matches GitHub's inline PR review API requirement for `side: "RIGHT"` comments.
+ */
+export function inDiffHunk(file: ChangedFile, line: number): boolean {
+  if (!Number.isInteger(line) || line < 1 || file.deleted || file.hunks.length === 0) return false;
+  return file.hunks.some((hunk) => hunk.lines > 0 && line >= hunk.start && line < hunk.start + hunk.lines);
+}
+
+export interface DiffSnippetLine {
+  oldLine?: number;
+  newLine?: number;
+  kind: 'add' | 'del' | 'ctx';
+  text: string;
+  isTarget: boolean;
+}
+
+/** Extract up to `radius` diff lines before and after `targetLine` (new-side) from a file's unified diff. */
+export function diffSnippet(file: ChangedFile, targetLine: number, radius = 4): DiffSnippetLine[] {
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+  const rows: DiffSnippetLine[] = [];
+  for (const raw of file.text.split('\n')) {
+    if (raw.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    const match = HUNK.exec(raw);
+    if (match) {
+      oldLine = Number(match[1]);
+      newLine = Number(match[2]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (raw.startsWith('+')) {
+      const line = newLine++;
+      rows.push({ newLine: line, kind: 'add', text: raw.slice(1), isTarget: line === targetLine });
+    } else if (raw.startsWith('-')) {
+      rows.push({ oldLine: oldLine++, kind: 'del', text: raw.slice(1), isTarget: false });
+    } else if (raw.startsWith(' ')) {
+      const line = newLine++;
+      rows.push({ oldLine: oldLine++, newLine: line, kind: 'ctx', text: raw.slice(1), isTarget: line === targetLine });
+    }
+  }
+  if (rows.length === 0) return [];
+  let pivot = rows.findIndex((row) => row.isTarget);
+  if (pivot === -1) {
+    // Pick the row closest to targetLine so context findings near a hunk still show relevant code.
+    let bestDist = Infinity;
+    rows.forEach((row, index) => {
+      const num = row.newLine ?? row.oldLine;
+      if (num === undefined) return;
+      const dist = Math.abs(num - targetLine);
+      if (dist < bestDist) {
+        bestDist = dist;
+        pivot = index;
+      }
+    });
+  }
+  if (pivot === -1) pivot = 0;
+  const start = Math.max(0, pivot - radius);
+  const end = Math.min(rows.length, pivot + radius + 1);
+  return rows.slice(start, end);
+}

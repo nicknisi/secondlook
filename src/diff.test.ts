@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchored, annotateDiff, parseDiff } from './diff.js';
+import { anchored, annotateDiff, diffSnippet, inDiffHunk, parseDiff } from './diff.js';
 
 const MODIFIED = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -179,5 +179,26 @@ describe('anchored', () => {
       expect(anchored(file, 7)).toBe(true);
       expect(anchored(file, 0)).toBe(false);
     }
+  });
+});
+
+describe('inDiffHunk and diffSnippet', () => {
+  const [file] = parseDiff(MODIFIED);
+  const [gone] = parseDiff(DELETED);
+
+  it('requires lines strictly inside a new-side hunk for inline PR comments', () => {
+    if (!file || !gone) throw new Error('fixture did not parse');
+    expect(inDiffHunk(file, 10)).toBe(true);
+    expect(inDiffHunk(file, 11)).toBe(true);
+    expect(inDiffHunk(file, 9)).toBe(false);
+    expect(inDiffHunk(file, 25)).toBe(false);
+    expect(inDiffHunk(gone, 1)).toBe(false);
+  });
+
+  it('extracts a bounded diff snippet centered around the target line', () => {
+    if (!file) throw new Error('fixture did not parse');
+    const lines = diffSnippet(file, 11, 2);
+    expect(lines.some((line) => line.isTarget && line.newLine === 11)).toBe(true);
+    expect(lines.length).toBeLessThanOrEqual(5);
   });
 });

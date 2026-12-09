@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { counts } from './score.js';
 import type { Finding, Impact, Result } from './types.js';
 
@@ -231,12 +232,36 @@ export function toText(result: Result, options: TextOptions = {}): string {
   return lines.join('\n');
 }
 
-/**
- * A Result as a pull request comment. The first line is `Confidence Score: N/5` and the second names the commit,
- * the two things tools that read Greptile's summary comment look for. Both come before any model-written text,
- * so a finding can't pose as either.
- */
-export function toComment(result: Result): string {
+export interface CommentOptions {
+  /** Include second-look confirmation text on kept blockers. Defaults to false. */
+  verbose?: boolean;
+}
+
+/** Stable 12-char fingerprint identifying a finding for inline PR comment deduplication. */
+export function findingFingerprint(finding: Finding): string {
+  return createHash('sha256')
+    .update(`${oneLine(finding.path)}\0${finding.line}\0${oneLine(finding.title)}`)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+/** Hidden HTML marker embedded in each inline PR review comment so re-runs skip duplicates. */
+export const inlineMarker = (finding: Finding): string => `<!-- secondlook:${findingFingerprint(finding)} -->`;
+
+/** Untrusted finding rendered as a safe GitHub inline PR review comment body. */
+export function toInlineBody(finding: Finding, options: CommentOptions = {}): string {
+  const verbose = options.verbose ?? false;
+  const priority = finding.priority === 'P2' ? 'P2' : `**${finding.priority}**`;
+  const tag = finding.was ? ` (was ${finding.was})` : finding.check ? ' `[verified]`' : '';
+  const typeTag = !counts(finding) && finding.type ? ` (${cell(finding.type)})` : '';
+  const parts = [`${inlineMarker(finding)}\n${priority}${typeTag}${tag} **${cell(finding.title)}**`];
+  const why = cell(finding.why);
+  if (why) parts.push(why);
+  if (finding.check && (finding.was || verbose)) parts.push(`_Second look:_ ${cell(finding.check)}`);
+  return parts.join('\n\n');
+}
+
+function commentHeaderAndImpact(result: Result): string[] {
   const parts = [
     `## Confidence Score: ${result.score}/5\n<sub>Last reviewed commit: ${result.head}</sub>`,
     `${capital(reason(result))}. ${result.origin === undefined ? capital(covered(result)) : `Scored from ${cell(result.origin)}, not from a review by secondlook`}.`,
@@ -261,18 +286,21 @@ export function toComment(result: Result): string {
     // What is at stake if the change is wrong. It is separate from the score and never changes it.
     parts.push([`**Impact: ${impact.level}/5 (${impact.band}).**${failed}`, ...items].join('\n'));
   }
-  const counted = result.findings.filter(counts);
-  const notes = result.findings.filter((finding) => !counts(finding));
-  if (counted.length === 0) parts.push('No findings.');
-  else {
-    const rows = ordered(counted).map((finding) => {
-      const priority = finding.priority === 'P2' ? 'P2' : `**${finding.priority}**`;
-      const was = finding.was ? ` (was ${finding.was})` : '';
-      const check = finding.check ? `<br>Second look: ${cell(finding.check)}` : '';
-      return `| ${priority} | ${cell(finding.path)}:${finding.line} | **${cell(finding.title)}**${was}<br>${cell(finding.why)}${check} |`;
-    });
-    parts.push(['| | Where | Finding |', '| --- | --- | --- |', ...rows].join('\n'));
-  }
+  return parts;
+}
+
+function findingsTable(findings: readonly Finding[], verbose: boolean): string {
+  const rows = ordered(findings).map((finding) => {
+    const priority = finding.priority === 'P2' ? 'P2' : `**${finding.priority}**`;
+    const tag = finding.was ? ` (was ${finding.was})` : finding.check ? ' `[verified]`' : '';
+    const check = finding.check && (finding.was || verbose) ? `<br>Second look: ${cell(finding.check)}` : '';
+    return `| ${priority} | ${cell(finding.path)}:${finding.line} | **${cell(finding.title)}**${tag}<br>${cell(finding.why)}${check} |`;
+  });
+  return ['| | Where | Finding |', '| --- | --- | --- |', ...rows].join('\n');
+}
+
+function commentFooter(result: Result, notes: readonly Finding[]): string[] {
+  const parts: string[] = [];
   if (notes.length > 0) {
     const items = ordered(notes).map(
       (note) =>
@@ -296,5 +324,46 @@ export function toComment(result: Result): string {
     );
   }
   if (result.sources.length > 0) parts.push(`<sub>Rules from: ${result.sources.map(cell).join(', ')}</sub>`);
+  return parts;
+}
+
+/**
+ * A Result as a pull request comment. The first line is `Confidence Score: N/5` and the second names the commit,
+ * the two things tools that read Greptile's summary comment look for. Both come before any model-written text,
+ * so a finding can't pose as either.
+ */
+export function toComment(result: Result, options: CommentOptions = {}): string {
+  const verbose = options.verbose ?? false;
+  const parts = commentHeaderAndImpact(result);
+  const counted = result.findings.filter(counts);
+  const notes = result.findings.filter((finding) => !counts(finding));
+  if (counted.length === 0) parts.push('No findings.');
+  else parts.push(findingsTable(counted, verbose));
+  parts.push(...commentFooter(result, notes));
+  return parts.join('\n\n');
+}
+
+/**
+ * Summary body for a GitHub PR review when attachable findings are posted as inline comments.
+ * Only findings that could not attach to a diff hunk appear in the fallback table.
+ */
+export function toReviewSummary(
+  result: Result,
+  inlinePosted: number,
+  skippedDuplicates: number,
+  fallback: readonly Finding[],
+  options: CommentOptions = {},
+): string {
+  const verbose = options.verbose ?? false;
+  const parts = commentHeaderAndImpact(result);
+  const notes: string[] = [];
+  if (inlinePosted > 0) notes.push(`Posted ${plural(inlinePosted, 'inline comment')}.`);
+  if (skippedDuplicates > 0) notes.push(`Skipped ${plural(skippedDuplicates, 'already-open thread')}.`);
+  if (notes.length > 0) parts.push(notes.join(' '));
+  const fallbackCounted = fallback.filter(counts);
+  const fallbackNotes = fallback.filter((finding) => !counts(finding));
+  if (fallbackCounted.length > 0) parts.push(findingsTable(fallbackCounted, verbose));
+  else if (inlinePosted === 0 && skippedDuplicates === 0 && fallbackNotes.length === 0) parts.push('No findings.');
+  parts.push(...commentFooter(result, fallbackNotes));
   return parts.join('\n\n');
 }
