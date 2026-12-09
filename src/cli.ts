@@ -16,6 +16,7 @@ import {
   type Tool,
   type Usage,
 } from './core.js';
+import { stderrSpinner, type ProgressReporter } from './spinner.js';
 
 const USAGE = `Usage: secondlook [options] [<pr-url | owner/repo#number>]
 
@@ -89,8 +90,8 @@ export interface Deps {
   /** One model session: the prompt in, the final text out. */
   session(session: Session): Promise<{ text: string; usage?: Usage }>;
   write(text: string): void;
-  /** Live progress lines while a review runs (written to stderr on a TTY). */
-  log?(text: string): void;
+  /** Animated live progress reporter while a review runs (stderr spinner on an interactive TTY). */
+  progress?: ProgressReporter;
   /** Terminal formatting defaults (color and wrap width) when printing plain text. */
   tty?: Pick<TextOptions, 'color' | 'width'>;
 }
@@ -198,7 +199,7 @@ const run = promisify(execFile);
 /** The real git and the real pi, with git run in `cwd`. */
 export function realDeps(cwd: string = process.cwd()): Deps {
   const noColor = Boolean(process.env['NO_COLOR']);
-  const stderrColor = Boolean(process.stderr.isTTY) && !noColor;
+  const progress = stderrSpinner();
   return {
     cwd,
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
@@ -207,9 +208,7 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     gh: async (args) => (await run('gh', [...args], { cwd, maxBuffer: 1 << 26 })).stdout,
     session: piSession,
     write: (text) => process.stdout.write(`${text}\n`),
-    ...(process.stderr.isTTY
-      ? { log: (text: string) => process.stderr.write(stderrColor ? `\u001b[2m${text}\u001b[0m\n` : `${text}\n`) }
-      : {}),
+    ...(progress ? { progress } : {}),
     tty: {
       color: Boolean(process.stdout.isTTY) && !noColor,
       width: process.stdout.columns ? Math.min(process.stdout.columns, 100) : 100,
@@ -339,16 +338,26 @@ interface Target {
 
 /** Resolve and check out a GitHub pull request into a temporary directory, leaving the caller's working tree untouched. */
 async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
-  deps.log?.(`fetching pull request #${pr.number}${pr.repo ? ` (${pr.repo})` : ''}...`);
-  const viewArgs = [
-    'pr',
-    'view',
-    pr.number,
-    ...(pr.repo ? ['-R', pr.repo] : []),
-    '--json',
-    'number,title,body,baseRefName,baseRefOid,headRefOid,url',
-  ];
-  const meta = JSON.parse(await deps.gh(viewArgs)) as PrMeta;
+  deps.progress?.emit({
+    stage: 'pr',
+    label: `fetching pull request #${pr.number}${pr.repo ? ` (${pr.repo})` : ''}`,
+    state: 'start',
+  });
+  let meta: PrMeta;
+  try {
+    const viewArgs = [
+      'pr',
+      'view',
+      pr.number,
+      ...(pr.repo ? ['-R', pr.repo] : []),
+      '--json',
+      'number,title,body,baseRefName,baseRefOid,headRefOid,url',
+    ];
+    meta = JSON.parse(await deps.gh(viewArgs)) as PrMeta;
+  } catch (error) {
+    deps.progress?.emit({ stage: 'pr', label: `failed to fetch pull request #${pr.number}`, state: 'fail' });
+    throw error;
+  }
   const head = meta.headRefOid?.trim() ?? '';
   const baseOid = meta.baseRefOid?.trim() ?? '';
   const baseRefName = meta.baseRefName?.trim() ?? '';
@@ -362,6 +371,11 @@ async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
   if (!repo) throw new Error(`could not determine repository for pull request #${pr.number}`);
 
   const context = [meta.title?.trim(), meta.body?.trim()].filter(Boolean).join('\n\n') || undefined;
+  deps.progress?.emit({
+    stage: 'pr',
+    label: `checking out ${repo}#${pr.number} (${head.slice(0, 12)})`,
+    state: 'start',
+  });
   const tmp = await mkdtemp(join(tmpdir(), 'secondlook-pr-'));
   const checkout = join(tmp, 'repo');
 
@@ -411,7 +425,11 @@ async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
     }
 
     const diff = await deps.git([...DIFF_FLAGS, base, head], checkout);
-    deps.log?.(`checked out ${head.slice(0, 12)} (${repo}#${pr.number})`);
+    deps.progress?.emit({
+      stage: 'pr',
+      label: `checked out ${repo}#${pr.number} (${head.slice(0, 12)})`,
+      state: 'done',
+    });
     return {
       cwd: checkout,
       gitDir: checkout,
@@ -424,6 +442,7 @@ async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
       cleanup,
     };
   } catch (error) {
+    deps.progress?.emit({ stage: 'pr', label: `failed to check out ${repo}#${pr.number}`, state: 'fail' });
     await cleanup();
     throw error;
   }
@@ -447,22 +466,31 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
     throw new Error('pass a pull request once, with --pr or as an argument');
   }
   const min = minOf(values['min-score']);
-  const raw =
-    values.pr ?? positionals[0] ?? (await deps.gh(['pr', 'view', '--json', 'number', '--jq', '.number'])).trim();
-  const pr = parsePr(raw, true);
-  if (!pr) throw new Error(`"${raw}" is not a pull request number or URL`);
-  // gh fills in {owner} and {repo} from the repository it is run in, or from GH_REPO, unless the PR ref named a repo.
-  const [owner, name] = pr.repo ? pr.repo.split('/') : ['{owner}', '{repo}'];
-  const fields = ['-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${pr.number}`];
-  const result = fromThreads(JSON.parse(await deps.gh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, ...fields])));
-  deps.write(
-    values.json
-      ? JSON.stringify(result, null, 2)
-      : values.comment
-        ? toComment(result)
-        : toText(result, { ...deps.tty, verbose: values.verbose }),
-  );
-  return min !== undefined && result.score < min ? 1 : 0;
+  try {
+    deps.progress?.emit({ stage: 'threads', label: 'reading CodeRabbit review threads', state: 'start' });
+    const raw =
+      values.pr ?? positionals[0] ?? (await deps.gh(['pr', 'view', '--json', 'number', '--jq', '.number'])).trim();
+    const pr = parsePr(raw, true);
+    if (!pr) throw new Error(`"${raw}" is not a pull request number or URL`);
+    // gh fills in {owner} and {repo} from the repository it is run in, or from GH_REPO, unless the PR ref named a repo.
+    const [owner, name] = pr.repo ? pr.repo.split('/') : ['{owner}', '{repo}'];
+    const fields = ['-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${pr.number}`];
+    const result = fromThreads(
+      JSON.parse(await deps.gh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, ...fields])),
+    );
+    deps.progress?.emit({ stage: 'threads', label: `read pull request #${pr.number} threads`, state: 'done' });
+    deps.progress?.stop();
+    deps.write(
+      values.json
+        ? JSON.stringify(result, null, 2)
+        : values.comment
+          ? toComment(result)
+          : toText(result, { ...deps.tty, verbose: values.verbose }),
+    );
+    return min !== undefined && result.score < min ? 1 : 0;
+  } finally {
+    deps.progress?.stop();
+  }
 }
 
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
@@ -526,37 +554,43 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   if (baseRef.startsWith('-')) throw new Error(`"${baseRef}" is not a ref`);
 
   let target: Target;
-  if (pr) {
-    target = await preparePr(pr, deps);
-  } else {
-    const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
-    const cwd = await one(['rev-parse', '--show-toplevel']);
-    const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
-    // The merge base, so the review covers what this change adds and reads its rules from before the change.
-    const base = await one(['merge-base', baseRef, commit]);
-    // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
-    const working = [...DIFF_FLAGS, base];
-    const diff = await deps.git(working);
-    const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
-    const untracked = status.filter((line) => line.startsWith('??')).length;
-    const head = status.length > untracked ? `${commit}-dirty` : commit;
-    target = {
-      cwd,
-      gitDir: deps.cwd,
-      base,
-      head,
-      diff,
-      emptyMessage: `nothing to review: no changes against ${baseRef}`,
-      untracked,
-      checkMoved: async () => (await deps.git(working)) !== diff,
-      cleanup: async () => {},
-    };
+  try {
+    if (pr) {
+      target = await preparePr(pr, deps);
+    } else {
+      const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
+      const cwd = await one(['rev-parse', '--show-toplevel']);
+      const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
+      // The merge base, so the review covers what this change adds and reads its rules from before the change.
+      const base = await one(['merge-base', baseRef, commit]);
+      // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
+      const working = [...DIFF_FLAGS, base];
+      const diff = await deps.git(working);
+      const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
+      const untracked = status.filter((line) => line.startsWith('??')).length;
+      const head = status.length > untracked ? `${commit}-dirty` : commit;
+      target = {
+        cwd,
+        gitDir: deps.cwd,
+        base,
+        head,
+        diff,
+        emptyMessage: `nothing to review: no changes against ${baseRef}`,
+        untracked,
+        checkMoved: async () => (await deps.git(working)) !== diff,
+        cleanup: async () => {},
+      };
+    }
+  } catch (error) {
+    deps.progress?.stop();
+    throw error;
   }
 
   try {
     // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
     const leftOut = `not reviewed: ${target.untracked} new ${target.untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`;
     if (!target.diff.trim()) {
+      deps.progress?.stop();
       // These formats have no way to say that, and a plain line would be taken for a result.
       if (values.json || values.comment) throw new Error(target.emptyMessage);
       deps.write(target.emptyMessage);
@@ -567,7 +601,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     const slot = limited(SESSIONS_AT_ONCE);
     const host: Host = {
       tools: values['no-tools'] ? [] : TOOLS,
-      ...(deps.log ? { progress: (text: string) => deps.log?.(text) } : {}),
+      ...(deps.progress ? { progress: (event) => deps.progress?.emit(event) } : {}),
       run: (request) =>
         slot(() =>
           deps.session({
@@ -616,6 +650,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
     if (moved && (values.json || values.comment)) throw new Error(stale);
 
+    deps.progress?.stop();
     deps.write(
       values.json
         ? JSON.stringify(result, null, 2)
@@ -627,6 +662,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     if (target.untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
     return min !== undefined && result.score < min ? 1 : 0;
   } finally {
+    deps.progress?.stop();
     await target.cleanup();
   }
 }

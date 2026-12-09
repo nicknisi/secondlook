@@ -23,6 +23,15 @@ export interface RunRequest {
   schema: object;
 }
 
+export interface ProgressEvent {
+  /** Stage key, e.g. `pr`, `review`, `verify`, `impact`. */
+  stage: string;
+  /** Short human label while running, or summary when done/failed. */
+  label: string;
+  /** `start` begins or updates a stage; `done` finishes it; `fail` marks it failed. */
+  state: 'start' | 'done' | 'fail';
+}
+
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
   /** Run one read-only model session and return its final text. The core starts every session at once, so a host that needs a limit queues here. */
@@ -31,8 +40,8 @@ export interface Host {
   readBase(path: string): Promise<string | undefined>;
   /** Read-only tools this host grants its review sessions. May be empty. */
   tools: readonly Tool[];
-  /** Optional status updates as stages start (for example to print progress on a terminal). */
-  progress?(message: string): void;
+  /** Optional status updates as stages start and finish (for example to drive a terminal spinner). */
+  progress?(event: ProgressEvent): void;
 }
 
 /** One angle of review: its own instructions, run over every unit of the diff. */

@@ -18,6 +18,7 @@ export type {
   Input,
   Lens,
   Priority,
+  ProgressEvent,
   Result,
   RubricCategory,
   RubricVerdict,

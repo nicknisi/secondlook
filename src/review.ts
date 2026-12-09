@@ -356,7 +356,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     const hadAlignment = hasRubric && priorRubric.some((entry) => entry.category === 'alignment');
     // Re-run whenever context is passed so a PR description edit refreshes Alignment without invalidating cached files.
     if (still && was?.by === 'model' && sameFloor && hasRubric && !withAlignment && !hadAlignment) return was;
-    host.progress?.('evaluating impact rubric...');
+    host.progress?.({ stage: 'impact', label: 'evaluating impact rubric', state: 'start' });
     usage.runs += 1;
     try {
       const prompt = rubricPrompt(files, floor, host.tools, input.unitChars ?? UNIT_CHARS, FENCE, context);
@@ -364,29 +364,36 @@ export async function review(input: Input, host: Host): Promise<Result> {
       usage.tokens += reply.usage?.tokens ?? 0;
       usage.usd += reply.usage?.usd ?? 0;
       // A failed pass leaves the floor standing, and says so. It is not a failed review, so it does not cap the score.
-      return (
-        raised(floor, jsonObject(reply.text), withAlignment) ?? {
-          ...floor,
-          error: 'the reply was not the JSON asked for',
-        }
-      );
+      const evaluated = raised(floor, jsonObject(reply.text), withAlignment);
+      if (evaluated) {
+        host.progress?.({ stage: 'impact', label: `impact ${evaluated.level}/5 (${evaluated.band})`, state: 'done' });
+        return evaluated;
+      }
+      host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
+      return { ...floor, error: 'the reply was not the JSON asked for' };
     } catch (error) {
+      host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
       return { ...floor, error: error instanceof Error ? error.message : String(error) };
     }
   };
   const staked = stake();
 
   const units = unitsOf(fresh, input.unitChars ?? UNIT_CHARS);
+  const lensNames = lenses.map((lens) => lens.name).join(', ');
+  const cachedNote = cached.length > 0 ? `, ${cached.length} cached` : '';
+  const unitNote = units.length > 1 ? ` in ${units.length} batches` : '';
+  const fileWord = fresh.length === 1 ? 'file' : 'files';
   if (units.length > 0) {
-    const lensNames = lenses.map((lens) => lens.name).join(', ');
-    const cachedNote = cached.length > 0 ? `, ${cached.length} cached` : '';
-    const unitNote = units.length > 1 ? ` in ${units.length} batches` : '';
-    host.progress?.(
-      `reviewing ${fresh.length} ${fresh.length === 1 ? 'file' : 'files'} (${lensNames}${unitNote}${cachedNote})...`,
-    );
+    host.progress?.({
+      stage: 'review',
+      label: `reviewing ${fresh.length} ${fileWord} (${lensNames}${unitNote}${cachedNote})`,
+      state: 'start',
+    });
   }
+  let reviewedUnits = 0;
+  let allLensesComplete = true;
   const perUnit = await Promise.all(
-    units.map(async (unit) => {
+    units.map(async (unit, unitIndex) => {
       const paths = new Set(unit.files.map((file) => file.path));
       const earlier = (prior?.findings ?? []).filter((finding) => paths.has(finding.path));
       const replies = await Promise.all(
@@ -405,6 +412,15 @@ export async function review(input: Input, host: Host): Promise<Result> {
         }),
       );
       let complete = replies.every((reply) => reply !== undefined);
+      if (!complete) allLensesComplete = false;
+      reviewedUnits += 1;
+      if (reviewedUnits === units.length) {
+        host.progress?.({
+          stage: 'review',
+          label: `reviewed ${fresh.length} ${fileWord} (${lensNames}${cachedNote})`,
+          state: allLensesComplete ? 'done' : 'fail',
+        });
+      }
 
       // A pass that did not finish can't let an earlier finding go, so those stand. Copied: a second look edits a finding.
       // So do findings from a lens that is not running this time: nobody was asked about them.
@@ -435,10 +451,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
 
       const blockers = kept.filter((finding) => finding.priority !== 'P2');
       if (blockers.length > 0) {
-        host.progress?.(`verifying ${blockers.length} blocking ${blockers.length === 1 ? 'finding' : 'findings'}...`);
+        const verifyStage = units.length > 1 ? `verify-${unitIndex + 1}` : 'verify';
+        const blockerWord = blockers.length === 1 ? 'blocking finding' : 'blocking findings';
+        host.progress?.({ stage: verifyStage, label: `verifying ${blockers.length} ${blockerWord}`, state: 'start' });
         const text = await ask('verify', verifyPrompt(blockers, unit, host.tools, input.context), VERDICTS_SCHEMA);
         const verdicts = text === undefined ? undefined : jsonObject(text)?.['verdicts'];
         if (Array.isArray(verdicts)) {
+          let keptCount = 0;
           blockers.forEach((finding, index) => {
             const verdict = verdicts.filter(isRecord).find((item) => Number(item['n']) === index + 1);
             finding.check = typeof verdict?.['why'] === 'string' ? verdict['why'] : 'the second look gave no verdict';
@@ -446,11 +465,19 @@ export async function review(input: Input, host: Host): Promise<Result> {
             if (verdict?.['keep'] !== true) {
               finding.was = finding.priority;
               finding.priority = 'P2';
+            } else {
+              keptCount += 1;
             }
+          });
+          host.progress?.({
+            stage: verifyStage,
+            label: `verified ${blockers.length} ${blockerWord} (${keptCount} kept)`,
+            state: 'done',
           });
         } else {
           // The second look itself broke, so the blockers stand unchecked and the unit is reviewed again next time.
           if (text !== undefined) failed.push({ lens: 'verify', error: 'the reply was not the JSON asked for' });
+          host.progress?.({ stage: verifyStage, label: 'second look failed', state: 'fail' });
           complete = false;
         }
       }

@@ -89,14 +89,14 @@ describe('review', () => {
   });
 
   it('passes change context into both review and second-look prompts with an untrusted fence', async () => {
-    const events: string[] = [];
+    const events: { stage: string; label: string; state: string }[] = [];
     const { host, calls } = fake({
       general: { findings: [p1('src/a.ts', 11)] },
       verify: { verdicts: [{ n: 1, keep: false, why: 'dev-only preview' }] },
     });
     const result = await bugs(
       { diff: A, head: 'abc', context: 'Dev-only prototype, no backend writes yet.' },
-      { ...host, progress: (message) => events.push(message) },
+      { ...host, progress: (event) => events.push(event) },
     );
     expect(result.score).toBe(5);
     expect(calls[0]?.prompt).toContain('<description>\nDev-only prototype, no backend writes yet.\n</description>');
@@ -104,7 +104,12 @@ describe('review', () => {
     expect(calls[0]?.prompt).toContain('Keep "why" concise');
     expect(calls[1]?.prompt).toContain('<description>\nDev-only prototype, no backend writes yet.\n</description>');
     expect(calls[1]?.prompt).toContain('Keep "why" to 1 short sentence');
-    expect(events).toEqual(['reviewing 1 file (general)...', 'verifying 1 blocking finding...']);
+    expect(events).toEqual([
+      { stage: 'review', label: 'reviewing 1 file (general)', state: 'start' },
+      { stage: 'review', label: 'reviewed 1 file (general)', state: 'done' },
+      { stage: 'verify', label: 'verifying 1 blocking finding', state: 'start' },
+      { stage: 'verify', label: 'verified 1 blocking finding (0 kept)', state: 'done' },
+    ]);
   });
 
   it('downgrades a blocker the second look rejects, and one it gives no verdict on', async () => {

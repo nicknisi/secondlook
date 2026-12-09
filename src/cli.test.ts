@@ -237,11 +237,27 @@ describe('main', () => {
     await expect(main(['--types', ''], fake().deps)).rejects.toThrow('--types takes a list of');
   });
 
-  it('forwards progress to deps.log, tty styling to plain output, and --verbose for confirmed second-look text', async () => {
-    const logs: string[] = [];
+  it('forwards progress events and stop() to deps.progress, tty styling to plain output, and --verbose for confirmed second-look text', async () => {
+    const events: { stage: string; label: string; state: string }[] = [];
+    let stopped = 0;
     const compact = fake({ reply: blocker });
-    await main([], { ...compact.deps, log: (text) => logs.push(text), tty: { color: true, width: 80 } });
-    expect(logs).toEqual(['reviewing 1 file (general)...', 'verifying 1 blocking finding...']);
+    await main([], {
+      ...compact.deps,
+      progress: {
+        emit: (event) => events.push(event),
+        stop: () => {
+          stopped += 1;
+        },
+      },
+      tty: { color: true, width: 80 },
+    });
+    expect(events).toEqual([
+      { stage: 'review', label: 'reviewing 1 file (general)', state: 'start' },
+      { stage: 'review', label: 'reviewed 1 file (general)', state: 'done' },
+      { stage: 'verify', label: 'verifying 1 blocking finding', state: 'start' },
+      { stage: 'verify', label: 'verified 1 blocking finding (1 kept)', state: 'done' },
+    ]);
+    expect(stopped).toBeGreaterThanOrEqual(1);
     expect(compact.out[0]).toContain('[verified]');
     expect(compact.out[0]).toContain('\u001b[1;33m3/5\u001b[0m');
     expect(compact.out[0]).not.toContain('second look: Line 11 pushes it.');
