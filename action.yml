@@ -24,7 +24,7 @@ inputs:
     default: ''
   command:
     description: How to start secondlook. Point it at an installed copy to skip npx
-    default: npx --yes secondlook@latest
+    default: npx --yes @nicknisi/secondlook@latest
   state-dir:
     description: Where results are kept between runs, so a new push reviews only what moved. Needs a runner that keeps its disk
     default: ''

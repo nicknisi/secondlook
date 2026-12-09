@@ -1,5 +1,5 @@
 {
-  "name": "secondlook",
+  "name": "@nicknisi/secondlook",
   "version": "0.0.0",
   "description": "Local code review with a 1 to 5 score. Reviews a branch through read-only model sessions, double-checks anything it would block on, and runs as a command line, a GitHub Action, or /review in pi",
   "keywords": [
@@ -32,6 +32,9 @@
       "types": "./dist/core.d.ts",
       "default": "./dist/core.js"
     }
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "rm -rf dist && tsgo -p tsconfig.build.json",

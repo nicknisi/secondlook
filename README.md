@@ -6,15 +6,15 @@ There are three ways to run it, all on the same engine:
 
 - **`/review`** in a pi session.
 - **`secondlook`** on the command line, for scripts and CI. A [GitHub Action](#github-action) wraps it for pull requests.
-- **`import { review } from 'secondlook'`** as a library, for another host. The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
+- **`import { review } from '@nicknisi/secondlook'`** as a library, for another host. The engine does not run models, read files, or touch git itself. The caller passes in a `Host` that does those things, so pi, another agent harness, an eval harness and a unit test can all use the same engine without depending on each other.
 
 > **Status: new.** It is unit-tested and has been run end to end on small changes. No recall or precision numbers are published for it yet.
 
 ## Install
 
 ```bash
-pi install npm:secondlook     # /review in pi
-npm install -g secondlook     # the secondlook command
+pi install npm:@nicknisi/secondlook     # /review in pi
+npm install -g @nicknisi/secondlook     # the secondlook command
 ```
 
 Both need the [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) CLI on the machine, because review sessions run through it. The library does not: it imports nothing from pi, and a test (`boundary.test.ts`) fails if that changes.
@@ -38,7 +38,7 @@ The review sessions are separate `pi -p` processes that load none of your extens
 ## Library
 
 ```ts
-import { review, type Host } from 'secondlook';
+import { review, type Host } from '@nicknisi/secondlook';
 
 const host: Host = {
   // Read-only tools your review sessions get. `[]` is allowed.
@@ -153,17 +153,17 @@ jobs:
           min-score: 5
 ```
 
-| Input       | Default                        | Meaning                                                                                                                            |
-| ----------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `source`    | `review`                       | `review` runs secondlook's own review. `coderabbit` [scores CodeRabbit's open threads](#a-score-from-coderabbits-threads) instead. |
-| `pr`        | the event's pull request       | The pull request number, for events that do not carry one.                                                                         |
-| `base`      | the pull request's base commit | What the change is compared against.                                                                                               |
-| `model`     | pi's default                   | Model for the review sessions.                                                                                                     |
-| `min-score` | none                           | Fail the job when the score is below this. The comment is posted either way.                                                       |
-| `impact`    | none                           | `signals` or `model`, to add the [impact level](#impact) to the comment.                                                           |
-| `context`   | pull request title and body    | What the pull request is meant to do, passed as `--context` when `impact` is `model`.                                              |
-| `command`   | `npx --yes secondlook@latest`  | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                                            |
-| `state-dir` | `~/.cache/secondlook`          | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk.               |
+| Input       | Default                                 | Meaning                                                                                                                            |
+| ----------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `source`    | `review`                                | `review` runs secondlook's own review. `coderabbit` [scores CodeRabbit's open threads](#a-score-from-coderabbits-threads) instead. |
+| `pr`        | the event's pull request                | The pull request number, for events that do not carry one.                                                                         |
+| `base`      | the pull request's base commit          | What the change is compared against.                                                                                               |
+| `model`     | pi's default                            | Model for the review sessions.                                                                                                     |
+| `min-score` | none                                    | Fail the job when the score is below this. The comment is posted either way.                                                       |
+| `impact`    | none                                    | `signals` or `model`, to add the [impact level](#impact) to the comment.                                                           |
+| `context`   | pull request title and body             | What the pull request is meant to do, passed as `--context` when `impact` is `model`.                                              |
+| `command`   | `npx --yes @nicknisi/secondlook@latest` | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                                            |
+| `state-dir` | `~/.cache/secondlook`                   | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk.               |
 
 The comment is written with the workflow token, so its author is `github-actions[bot]`. It starts with `Confidence Score: N/5` and names the reviewed commit, so a tool that reads Greptile's summary comment can read this one once it is told that author's name. Later runs update the same comment.
 
@@ -367,7 +367,7 @@ interface Result {
 ### Showing a result
 
 ```ts
-import { toComment, toText } from 'secondlook';
+import { toComment, toText } from '@nicknisi/secondlook';
 
 console.log(toText(result)); // for a terminal
 await postComment(toComment(result)); // Markdown for a pull request, posted by the host
