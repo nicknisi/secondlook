@@ -22,12 +22,14 @@ Both need the [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-age
 ## `/review` in pi
 
 ```
-/review                 review this branch against origin/HEAD
-/review main            against another base
+/review                                          review this branch against origin/HEAD
+/review main                                     against another base
+/review --pr 42                                  review pull request #42 in this repo
+/review https://github.com/owner/repo/pull/42    review a pull request by URL
 /review main --model anthropic/claude-sonnet-4-5 --no-tools
 ```
 
-A first word that is not an option is the base. Everything else is passed on as [command line](#command-line) options. The command runs in the session's directory.
+A first word that is a GitHub pull request URL or `owner/repo#number` is treated as `--pr`; any other bare first word is the base. Everything else is passed on as [command line](#command-line) options. The command runs in the session's directory.
 
 It reviews the branch as it is on disk, so edits you have not committed are included. A new file needs a `git add` first. Asked for while the agent is working, it waits for that turn to end.
 
@@ -91,25 +93,28 @@ The engine starts every session at once (lenses times units). A host that needs 
 ## Command line
 
 ```sh
-secondlook --base origin/main              # review this branch against main
-secondlook --base origin/main --comment    # print the pull request comment instead
+secondlook --base origin/main                        # review this branch against main
+secondlook --pr 42                                   # review PR #42 in this repo (leaves working tree untouched)
+secondlook https://github.com/owner/repo/pull/42     # review any GitHub PR by URL
+secondlook --base origin/main --comment              # print the pull request comment instead
 secondlook --base "$BASE_SHA" --state review.json --min-score 5
 ```
 
-`secondlook` reviews the current branch as it is on disk against a base: its commits, plus uncommitted changes to files git tracks. It takes the diff and the base's files from git, and runs each review session through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
+`secondlook` reviews the current branch as it is on disk against a base (its commits plus uncommitted changes to files git tracks), or reviews any GitHub pull request via `--pr` (or a PR URL / `owner/repo#number` argument). For a PR, it uses `gh` to read the PR's base/head commits, title, and description, checks out the PR head into a temporary worktree (if you are in a clone of that repo) or temporary partial clone, reviews it without touching your working tree, and cleans up afterwards. Each review session runs through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
 
-| Option                               | Meaning                                                                                                                                        |
-| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`.                          |
-| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                                             |
-| `--no-tools`                         | Review from the diff alone.                                                                                                                    |
-| `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit. |
-| `--impact <signals\|model>`          | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.        |
-| `--context <text>`                   | What this change is meant to do. Adds Alignment to the rubric when `--impact model` is used.                                                   |
-| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                |
-| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                            |
-| `--json`                             | Print the `Result` as JSON.                                                                                                                    |
-| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                                            |
+| Option                               | Meaning                                                                                                                                               |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--pr <ref>`                         | Review a GitHub pull request: number, `owner/repo#number`, or URL. Needs `gh`. Uses the PR title and body as `--context` unless `--context` is given. |
+| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`. Cannot be used with `--pr`.     |
+| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                                                    |
+| `--no-tools`                         | Review from the diff alone.                                                                                                                           |
+| `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit.        |
+| `--impact <signals\|model>`          | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.               |
+| `--context <text>`                   | What this change is meant to do. Adds Alignment to the rubric when `--impact model` is used.                                                          |
+| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                       |
+| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                                   |
+| `--json`                             | Print the `Result` as JSON.                                                                                                                           |
+| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                                                   |
 
 Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in. With `--json` or `--comment` it also includes nothing to review, and files that changed during the run.
 
@@ -196,7 +201,7 @@ Only threads CodeRabbit started and that are still unresolved count. Resolving a
 
 **It gives no score until CodeRabbit has finished reviewing the head commit.** No open threads on a commit nobody looked at would otherwise read as a 5. CodeRabbit skips a push when it is rate limited, and on pull requests whose base is not the default branch, and its check on the commit says so. In those cases the command exits 2 with the reason.
 
-It takes `--comment`, `--json` and `--min-score` like a review does, and needs the `gh` CLI. Without `--pr` it uses the current branch's pull request.
+It takes `--comment`, `--json` and `--min-score` like a review does, and needs the `gh` CLI. `--pr` (or a positional argument) accepts a number, `owner/repo#number`, or GitHub pull request URL. Without one it uses the current branch's pull request.
 
 To post it, use the action with `source: coderabbit`. No model runs, so this needs no self-hosted runner. It runs when a review comes in or a thread is resolved:
 

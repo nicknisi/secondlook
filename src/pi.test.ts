@@ -67,8 +67,16 @@ const repo: Deps['git'] = async (args) => {
 };
 
 describe('argvOf', () => {
-  it('reads a first bare word as the base', () => {
+  it('reads a first bare word as the base, unless it is a pull request URL or owner/repo#number', () => {
     expect(argvOf('  main --no-tools ')).toEqual(['--base', 'main', '--no-tools']);
+    expect(argvOf('https://github.com/nicknisi/secondlook/pull/1 --impact model')).toEqual([
+      '--pr',
+      'https://github.com/nicknisi/secondlook/pull/1',
+      '--impact',
+      'model',
+    ]);
+    expect(argvOf('nicknisi/secondlook#1')).toEqual(['--pr', 'nicknisi/secondlook#1']);
+    expect(argvOf('--pr 12')).toEqual(['--pr', '12']);
     expect(argvOf('--base main')).toEqual(['--base', 'main']);
     expect(argvOf('')).toEqual([]);
   });

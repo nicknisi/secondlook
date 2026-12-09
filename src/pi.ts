@@ -1,18 +1,21 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { main, realDeps, type Deps } from './cli.js';
+import { main, parsePr, realDeps, type Deps } from './cli.js';
 
 const STATUS = 'review';
 
-/** `/review main` means `/review --base main`: a first word that is not an option is the base. */
+/** `/review main` means `--base main`; a PR URL or `owner/repo#number` means `--pr`. */
 export function argvOf(args: string): string[] {
   const words = args.trim().split(/\s+/).filter(Boolean);
-  return words[0] && !words[0].startsWith('-') ? ['--base', ...words] : words;
+  const first = words[0];
+  if (!first || first.startsWith('-')) return words;
+  return [parsePr(first, false) ? '--pr' : '--base', ...words];
 }
 
 /** The /review command. It runs the same code as the `secondlook` command line, in the session's directory. */
 export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = realDeps): void {
   pi.registerCommand('review', {
-    description: 'Review this branch against a base and score it 1 to 5: /review [base] [--model id] [--no-tools]',
+    description:
+      'Review this branch or a pull request and score it 1 to 5: /review [base | pr-url] [--pr ref] [--model id]',
     handler: async (args, ctx) => {
       const out: string[] = [];
       if (ctx.hasUI) ctx.ui.setStatus(STATUS, 'reviewing…');

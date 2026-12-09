@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
-import { resolve as resolvePath } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve as resolvePath } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import {
   fromThreads,
@@ -15,11 +16,15 @@ import {
   type Usage,
 } from './core.js';
 
-const USAGE = `Usage: secondlook [options]
+const USAGE = `Usage: secondlook [options] [<pr-url | owner/repo#number>]
 
-Reviews this branch as it is on disk against a base: its commits, plus uncommitted
-changes to files git tracks. The review sessions run through the pi CLI, with read-only tools.
+Reviews this branch as it is on disk against a base (its commits plus uncommitted changes
+to files git tracks), or reviews a GitHub pull request in an isolated temporary checkout.
+The review sessions run through the pi CLI, with read-only tools.
 
+  --pr <ref>          Review a pull request: number, owner/repo#number, or GitHub URL.
+                      Needs the gh CLI. Leaves your working tree untouched and uses the PR
+                      title and description as --context unless --context is also given
   --base <ref>        What the change is compared against (default: origin/HEAD)
   --model <id>        Model for the sessions, as pi names it (default: pi's own)
   --thinking <level>  Thinking level for the sessions
@@ -34,7 +39,7 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
   --json              Print the result as JSON
   --min-score <n>     Exit 1 when the score is below n
 
-secondlook threads [--pr <number>] [--comment | --json] [--min-score <n>]
+secondlook threads [--pr <ref>] [--comment | --json] [--min-score <n>]
 
 Scores a pull request from the review threads CodeRabbit has open on it, with the same
 score table and no model. It gives no score until CodeRabbit has finished reviewing the
@@ -43,6 +48,19 @@ head commit. Needs the gh CLI. Without --pr it takes the current branch's pull r
 
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
 const TYPES: readonly FindingType[] = ['logic', 'syntax', 'style'];
+// Flags that undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
+// and filters (external diff, textconv) that can show a changed file as unchanged.
+const DIFF_FLAGS = [
+  '-c',
+  'core.quotePath=false',
+  'diff',
+  '--no-color',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-relative',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+] as const;
 
 // shortcut: fixed limits, make them flags if a machine or a plan needs other numbers.
 const SESSIONS_AT_ONCE = 3;
@@ -60,9 +78,9 @@ export interface Session {
 export interface Deps {
   /** The directory being reviewed. A relative --state path is kept here, since a host such as pi can review a directory other than the process's own. */
   cwd: string;
-  /** stdout of `git <args>`. Rejects with git's own message when git fails. */
-  git(args: readonly string[]): Promise<string>;
-  /** stdout of `gh <args>`, for the pull request's review threads. */
+  /** stdout of `git <args>`, run in `cwd` (defaults to `deps.cwd`). Rejects with git's own message when git fails. */
+  git(args: readonly string[], cwd?: string): Promise<string>;
+  /** stdout of `gh <args>`, for pull request metadata, cloning, and review threads. */
   gh(args: readonly string[]): Promise<string>;
   /** One model session: the prompt in, the final text out. */
   session(session: Session): Promise<{ text: string; usage?: Usage }>;
@@ -174,8 +192,8 @@ export function realDeps(cwd: string = process.cwd()): Deps {
   return {
     cwd,
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
-    git: async (args) =>
-      (await run('git', [...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
+    git: async (args, dir = cwd) =>
+      (await run('git', [...args], { cwd: dir, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout,
     gh: async (args) => (await run('gh', [...args], { cwd, maxBuffer: 1 << 26 })).stdout,
     session: piSession,
     write: (text) => process.stdout.write(`${text}\n`),
@@ -230,10 +248,173 @@ function minOf(value: string | undefined): number | undefined {
   return min;
 }
 
+export interface PrRef {
+  number: string;
+  /** `owner/name`, when named by a URL or `owner/name#number`. */
+  repo?: string;
+}
+
+const SLUG_PART = /^[A-Za-z0-9._-]+$/;
+const validRepo = (repo: string): boolean => {
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  return parts.every((part) => SLUG_PART.test(part) && part !== '.' && part !== '..' && !part.startsWith('-'));
+};
+
+/**
+ * Parse a pull request reference: a GitHub URL, `owner/repo#number`, or (when `allowBareNumber` is true) a number.
+ * Returns undefined for anything else so invalid input never reaches `gh` or `git`.
+ */
+export function parsePr(input: string, allowBareNumber = true): PrRef | undefined {
+  const text = input.trim();
+  const url = /^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)(?:[/?#].*)?$/.exec(text);
+  if (url?.[1] && url[2] && validRepo(url[1])) return { repo: url[1], number: url[2] };
+  const short = /^([^/\s#]+\/[^/\s#]+)#([1-9]\d*)$/.exec(text);
+  if (short?.[1] && short[2] && validRepo(short[1])) return { repo: short[1], number: short[2] };
+  if (allowBareNumber) {
+    const bare = /^#?([1-9]\d*)$/.exec(text);
+    if (bare?.[1]) return { number: bare[1] };
+  }
+  return undefined;
+}
+
+const REMOTE_REPO = /github\.com[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?$/i;
+const COMMIT_SHA = /^[0-9a-f]{40}$/i;
+
+/** The fetch remote in `git remote -v` output pointing at `repo` (`owner/name`), preferring `origin`. */
+function matchingRemote(remotes: string, repo: string): string | undefined {
+  const want = repo.toLowerCase();
+  let found: string | undefined;
+  for (const line of remotes.split('\n')) {
+    const match = /^(\S+)\t(\S+)\s+\(fetch\)$/.exec(line);
+    if (!match) continue;
+    const [, name, url] = match;
+    if (!name || !url || name.startsWith('-')) continue;
+    const slug = REMOTE_REPO.exec(url)?.[1];
+    if (slug?.toLowerCase() !== want) continue;
+    if (name === 'origin') return name;
+    found ??= name;
+  }
+  return found;
+}
+
+interface PrMeta {
+  title?: string;
+  body?: string;
+  baseRefName?: string;
+  baseRefOid?: string;
+  headRefOid?: string;
+  url?: string;
+}
+
+interface Target {
+  cwd: string;
+  gitDir: string;
+  base: string;
+  head: string;
+  diff: string;
+  emptyMessage: string;
+  context?: string;
+  untracked: number;
+  checkMoved?: () => Promise<boolean>;
+  cleanup: () => Promise<void>;
+}
+
+/** Resolve and check out a GitHub pull request into a temporary directory, leaving the caller's working tree untouched. */
+async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
+  const viewArgs = [
+    'pr',
+    'view',
+    pr.number,
+    ...(pr.repo ? ['-R', pr.repo] : []),
+    '--json',
+    'number,title,body,baseRefName,baseRefOid,headRefOid,url',
+  ];
+  const meta = JSON.parse(await deps.gh(viewArgs)) as PrMeta;
+  const head = meta.headRefOid?.trim() ?? '';
+  const baseOid = meta.baseRefOid?.trim() ?? '';
+  const baseRefName = meta.baseRefName?.trim() ?? '';
+  if (!COMMIT_SHA.test(head) || !COMMIT_SHA.test(baseOid)) {
+    throw new Error(`pull request #${pr.number} did not report valid base and head commits`);
+  }
+  if (!baseRefName || baseRefName.startsWith('-')) {
+    throw new Error(`pull request #${pr.number} has an invalid base branch "${baseRefName}"`);
+  }
+  const repo = pr.repo ?? (meta.url ? parsePr(meta.url, false)?.repo : undefined);
+  if (!repo) throw new Error(`could not determine repository for pull request #${pr.number}`);
+
+  const context = [meta.title?.trim(), meta.body?.trim()].filter(Boolean).join('\n\n') || undefined;
+  const tmp = await mkdtemp(join(tmpdir(), 'secondlook-pr-'));
+  const checkout = join(tmp, 'repo');
+
+  const fetchPr = async (dir: string, remote: string): Promise<string> => {
+    try {
+      await deps.git(['fetch', '--no-tags', remote, baseOid, `refs/pull/${pr.number}/head`], dir);
+      return baseOid;
+    } catch {
+      // Fallback for servers that refuse bare SHA fetches: fetch base branch tip and PR head without updating local refs.
+      await deps.git(['fetch', '--no-tags', remote, `refs/heads/${baseRefName}`], dir);
+      const baseTip = (await deps.git(['rev-parse', 'FETCH_HEAD^{commit}'], dir)).trim();
+      await deps.git(['fetch', '--no-tags', remote, `refs/pull/${pr.number}/head`], dir);
+      return baseTip;
+    }
+  };
+
+  let cleanup: () => Promise<void> = () => rm(tmp, { recursive: true, force: true });
+  try {
+    let localTop: string | undefined;
+    let remote: string | undefined;
+    try {
+      localTop = (await deps.git(['rev-parse', '--show-toplevel'])).trim();
+      remote = matchingRemote(await deps.git(['remote', '-v'], localTop), repo);
+    } catch {
+      localTop = undefined;
+    }
+
+    let base: string;
+    if (localTop && remote) {
+      try {
+        base = (await deps.git(['merge-base', baseOid, head], localTop)).trim();
+      } catch {
+        const fetchedBase = await fetchPr(localTop, remote);
+        base = (await deps.git(['merge-base', fetchedBase, head], localTop)).trim();
+      }
+      await deps.git(['worktree', 'add', '--detach', checkout, head], localTop);
+      const worktreeHost = localTop;
+      cleanup = async () => {
+        await deps.git(['worktree', 'remove', '--force', checkout], worktreeHost).catch(() => {});
+        await rm(tmp, { recursive: true, force: true });
+      };
+    } else {
+      await deps.gh(['repo', 'clone', repo, checkout, '--', '--filter=blob:none', '--no-checkout']);
+      const fetchedBase = await fetchPr(checkout, 'origin');
+      base = (await deps.git(['merge-base', fetchedBase, head], checkout)).trim();
+      await deps.git(['checkout', '--detach', head], checkout);
+    }
+
+    const diff = await deps.git([...DIFF_FLAGS, base, head], checkout);
+    return {
+      cwd: checkout,
+      gitDir: checkout,
+      base,
+      head,
+      diff,
+      emptyMessage: `nothing to review: pull request #${pr.number} has no changes`,
+      ...(context ? { context } : {}),
+      untracked: 0,
+      cleanup,
+    };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
 /** `secondlook threads`: a score from the review threads another bot has open, for repositories it already reviews. */
 async function threads(argv: readonly string[], deps: Deps): Promise<number> {
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: [...argv],
+    allowPositionals: true,
     options: {
       pr: { type: 'string' },
       comment: { type: 'boolean', default: false },
@@ -241,11 +422,18 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
       'min-score': { type: 'string' },
     },
   });
+  if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
+  if (positionals[0] !== undefined && values.pr !== undefined) {
+    throw new Error('pass a pull request once, with --pr or as an argument');
+  }
   const min = minOf(values['min-score']);
-  const number = values.pr ?? (await deps.gh(['pr', 'view', '--json', 'number', '--jq', '.number'])).trim();
-  if (!/^\d+$/.test(number)) throw new Error(`"${number}" is not a pull request number`);
-  // gh fills in {owner} and {repo} from the repository it is run in, or from GH_REPO.
-  const fields = ['-F', 'owner={owner}', '-F', 'name={repo}', '-F', `number=${number}`];
+  const raw =
+    values.pr ?? positionals[0] ?? (await deps.gh(['pr', 'view', '--json', 'number', '--jq', '.number'])).trim();
+  const pr = parsePr(raw, true);
+  if (!pr) throw new Error(`"${raw}" is not a pull request number or URL`);
+  // gh fills in {owner} and {repo} from the repository it is run in, or from GH_REPO, unless the PR ref named a repo.
+  const [owner, name] = pr.repo ? pr.repo.split('/') : ['{owner}', '{repo}'];
+  const fields = ['-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${pr.number}`];
   const result = fromThreads(JSON.parse(await deps.gh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, ...fields])));
   deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
   return min !== undefined && result.score < min ? 1 : 0;
@@ -254,10 +442,12 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
 export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
   if (argv[0] === 'threads') return threads(argv.slice(1), deps);
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: [...argv],
+    allowPositionals: true,
     options: {
-      base: { type: 'string', default: 'origin/HEAD' },
+      pr: { type: 'string' },
+      base: { type: 'string' },
       model: { type: 'string' },
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
@@ -275,6 +465,17 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     deps.write(USAGE);
     return 0;
   }
+  if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
+  let pr: PrRef | undefined;
+  if (positionals[0] !== undefined) {
+    if (values.pr !== undefined) throw new Error('pass a pull request once, with --pr or as an argument');
+    pr = parsePr(positionals[0], false);
+    if (!pr) throw new Error(`unexpected argument "${positionals[0]}"`);
+  } else if (values.pr !== undefined) {
+    pr = parsePr(values.pr, true);
+    if (!pr) throw new Error(`"${values.pr}" is not a pull request number or URL`);
+  }
+  if (pr && values.base !== undefined) throw new Error('--pr and --base cannot be used together');
   const min = minOf(values['min-score']);
 
   const named = values.types?.split(',').map((type) => type.trim()) ?? TYPES;
@@ -288,94 +489,103 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
 
+  const baseRef = values.base ?? 'origin/HEAD';
   // A ref is handed to git as an argument, so one that looks like an option must not get that far.
-  if (values.base.startsWith('-')) throw new Error(`"${values.base}" is not a ref`);
+  if (baseRef.startsWith('-')) throw new Error(`"${baseRef}" is not a ref`);
 
-  const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
-  const cwd = await one(['rev-parse', '--show-toplevel']);
-  const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
-  // The merge base, so the review covers what this change adds and reads its rules from before the change.
-  const base = await one(['merge-base', values.base, commit]);
-  // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
-  // The flags undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
-  // and filters (external diff, textconv) that can show a changed file as unchanged.
-  const working = [
-    '-c',
-    'core.quotePath=false',
-    'diff',
-    '--no-color',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--no-relative',
-    '--src-prefix=a/',
-    '--dst-prefix=b/',
-    base,
-  ];
-  const diff = await deps.git(working);
-  const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
-  const untracked = status.filter((line) => line.startsWith('??')).length;
-  // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
-  const leftOut = `not reviewed: ${untracked} new ${untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`;
-  if (!diff.trim()) {
-    const nothing = `nothing to review: no changes against ${values.base}`;
-    // These formats have no way to say that, and a plain line would be taken for a result.
-    if (values.json || values.comment) throw new Error(nothing);
-    deps.write(nothing);
-    if (untracked > 0) deps.write(leftOut);
-    return 0;
-  }
-  const head = status.length > untracked ? `${commit}-dirty` : commit;
-
-  const slot = limited(SESSIONS_AT_ONCE);
-  const host: Host = {
-    tools: values['no-tools'] ? [] : TOOLS,
-    run: (request) =>
-      slot(() =>
-        deps.session({
-          prompt: request.prompt,
-          tools: request.tools,
-          cwd,
-          model: values.model,
-          thinking: values.thinking,
-        }),
-      ),
-    readBase: async (path) => {
-      try {
-        return await deps.git(['show', `${base}:${path}`]);
-      } catch (error) {
-        // Only a file that isn't there means "no such file". Any other git failure must not pass as a repo without rules.
-        if (/does not exist in|exists on disk, but not in/.test(message(error))) return undefined;
-        throw error;
-      }
-    },
-  };
-  const state = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
-  const prior = state === undefined ? undefined : await priorFrom(state);
-  const result = await review(
-    {
-      diff,
+  let target: Target;
+  if (pr) {
+    target = await preparePr(pr, deps);
+  } else {
+    const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
+    const cwd = await one(['rev-parse', '--show-toplevel']);
+    const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
+    // The merge base, so the review covers what this change adds and reads its rules from before the change.
+    const base = await one(['merge-base', baseRef, commit]);
+    // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
+    const working = [...DIFF_FLAGS, base];
+    const diff = await deps.git(working);
+    const status = (await deps.git(['status', '--porcelain'])).split('\n').filter(Boolean);
+    const untracked = status.filter((line) => line.startsWith('??')).length;
+    const head = status.length > untracked ? `${commit}-dirty` : commit;
+    target = {
+      cwd,
+      gitDir: deps.cwd,
+      base,
       head,
-      types,
-      ...(impact ? { impact } : {}),
-      ...(values.context ? { context: values.context } : {}),
-      ...(prior ? { prior } : {}),
-    },
-    host,
-  );
-  // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
-  const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
-  if (result.usage.runs > 0 && broke >= result.usage.runs) {
-    throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
+      diff,
+      emptyMessage: `nothing to review: no changes against ${baseRef}`,
+      untracked,
+      checkMoved: async () => (await deps.git(working)) !== diff,
+      cleanup: async () => {},
+    };
   }
-  // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.
-  const moved = (await deps.git(working)) !== diff;
-  // Such a result is not kept: a later run would carry it over for a diff it may not have been made from.
-  if (state !== undefined && !moved) await writeFile(state, `${JSON.stringify(result, null, 2)}\n`);
-  const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
-  if (moved && (values.json || values.comment)) throw new Error(stale);
 
-  deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
-  if (moved) deps.write(`note: ${stale}`);
-  if (untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
-  return min !== undefined && result.score < min ? 1 : 0;
+  try {
+    // shortcut: files git does not track yet are left out, diff them with --no-index if people expect them reviewed.
+    const leftOut = `not reviewed: ${target.untracked} new ${target.untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`;
+    if (!target.diff.trim()) {
+      // These formats have no way to say that, and a plain line would be taken for a result.
+      if (values.json || values.comment) throw new Error(target.emptyMessage);
+      deps.write(target.emptyMessage);
+      if (target.untracked > 0) deps.write(leftOut);
+      return 0;
+    }
+
+    const slot = limited(SESSIONS_AT_ONCE);
+    const host: Host = {
+      tools: values['no-tools'] ? [] : TOOLS,
+      run: (request) =>
+        slot(() =>
+          deps.session({
+            prompt: request.prompt,
+            tools: request.tools,
+            cwd: target.cwd,
+            model: values.model,
+            thinking: values.thinking,
+          }),
+        ),
+      readBase: async (path) => {
+        try {
+          return await deps.git(['show', `${target.base}:${path}`], target.gitDir);
+        } catch (error) {
+          // Only a file that isn't there means "no such file". Any other git failure must not pass as a repo without rules.
+          if (/does not exist in|exists on disk, but not in/.test(message(error))) return undefined;
+          throw error;
+        }
+      },
+    };
+    const state = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
+    const prior = state === undefined ? undefined : await priorFrom(state);
+    const context = values.context ?? target.context;
+    const result = await review(
+      {
+        diff: target.diff,
+        head: target.head,
+        types,
+        ...(impact ? { impact } : {}),
+        ...(context ? { context } : {}),
+        ...(prior ? { prior } : {}),
+      },
+      host,
+    );
+    // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
+    const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
+    if (result.usage.runs > 0 && broke >= result.usage.runs) {
+      throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
+    }
+    // The sessions read files from disk, so an edit made while they ran can leave part of the review resting on another version.
+    const moved = target.checkMoved ? await target.checkMoved() : false;
+    // Such a result is not kept: a later run would carry it over for a diff it may not have been made from.
+    if (state !== undefined && !moved) await writeFile(state, `${JSON.stringify(result, null, 2)}\n`);
+    const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
+    if (moved && (values.json || values.comment)) throw new Error(stale);
+
+    deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+    if (moved) deps.write(`note: ${stale}`);
+    if (target.untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
+    return min !== undefined && result.score < min ? 1 : 0;
+  } finally {
+    await target.cleanup();
+  }
 }

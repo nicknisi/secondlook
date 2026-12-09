@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { main, piReply, realDeps, type Deps, type Session } from './cli.js';
+import { main, parsePr, piReply, realDeps, type Deps, type Session } from './cli.js';
 
 const HEAD = 'a1b2c3d4'.repeat(5);
 const BASE = 'b'.repeat(40);
@@ -30,6 +30,7 @@ const blocker = (session: Session): string =>
 interface Fake {
   cwd?: string;
   gh?: (args: readonly string[]) => string;
+  git?: (args: readonly string[], cwd?: string) => string;
   diff?: string | (() => string);
   files?: Record<string, string>;
   reply?: (session: Session) => string;
@@ -41,6 +42,7 @@ function fake(over: Fake = {}) {
   const sessions: Session[] = [];
   const out: string[] = [];
   const git: string[][] = [];
+  const gitDirs: (string | undefined)[] = [];
   const ghCalls: string[][] = [];
   const deps: Deps = {
     cwd: over.cwd ?? '/repo',
@@ -49,8 +51,10 @@ function fake(over: Fake = {}) {
       if (over.gh === undefined) throw new Error(`unexpected gh ${args.join(' ')}`);
       return over.gh(args);
     },
-    git: async (args) => {
+    git: async (args, dir) => {
       git.push([...args]);
+      gitDirs.push(dir);
+      if (over.git) return over.git(args, dir);
       if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
       if (args[0] === 'merge-base') return `${BASE}\n`;
       if (args.includes('diff')) return typeof over.diff === 'function' ? over.diff() : (over.diff ?? DIFF);
@@ -71,7 +75,7 @@ function fake(over: Fake = {}) {
     },
     write: (text) => out.push(text),
   };
-  return { deps, sessions, out, git, ghCalls };
+  return { deps, sessions, out, git, gitDirs, ghCalls };
 }
 
 let dir: string | undefined;
@@ -417,6 +421,142 @@ describe('secondlook threads', () => {
     const { deps, ghCalls } = fake({ gh: () => '' });
     await expect(main(['threads', '--pr', '7 -F evil=1'], deps)).rejects.toThrow('is not a pull request number');
     expect(ghCalls).toEqual([]);
+  });
+
+  it('accepts a GitHub pull request URL or owner/repo#number and passes explicit owner and name', async () => {
+    const { deps, ghCalls } = fake({ gh: () => answer('SUCCESS', []) });
+    expect(await main(['threads', 'https://github.com/nicknisi/secondlook/pull/14/files'], deps)).toBe(0);
+    expect(ghCalls[0]).toContain('owner=nicknisi');
+    expect(ghCalls[0]).toContain('name=secondlook');
+    expect(ghCalls[0]).toContain('number=14');
+
+    const shorthand = fake({ gh: () => answer('SUCCESS', []) });
+    expect(await main(['threads', '--pr', 'nicknisi/secondlook#15'], shorthand.deps)).toBe(0);
+    expect(shorthand.ghCalls[0]).toContain('owner=nicknisi');
+    expect(shorthand.ghCalls[0]).toContain('number=15');
+  });
+});
+
+describe('parsePr', () => {
+  it('parses numbers, shorthand and GitHub URLs and rejects invalid input', () => {
+    expect(parsePr('42')).toEqual({ number: '42' });
+    expect(parsePr('#42')).toEqual({ number: '42' });
+    expect(parsePr('42', false)).toBeUndefined();
+    expect(parsePr('owner/repo#42', false)).toEqual({ repo: 'owner/repo', number: '42' });
+    expect(parsePr('https://github.com/owner/repo/pull/42/files?w=1#diff-1', false)).toEqual({
+      repo: 'owner/repo',
+      number: '42',
+    });
+    for (const bad of ['0', '-5', '7 -F x=1', '../repo#1', 'a/-b#1', 'https://example.com/owner/repo/pull/1']) {
+      expect(parsePr(bad), bad).toBeUndefined();
+    }
+  });
+});
+
+describe('secondlook --pr', () => {
+  const prMeta = JSON.stringify({
+    number: 42,
+    title: 'Fix cancel queue',
+    body: 'Stops cancelled jobs from being pushed back.',
+    baseRefName: 'main',
+    baseRefOid: BASE,
+    headRefOid: HEAD,
+    url: 'https://github.com/nicknisi/secondlook/pull/42',
+  });
+
+  it('uses a detached local worktree when cwd is a clone of the PR repo, passes PR context, and cleans up', async () => {
+    let fetched = false;
+    const { deps, sessions, git, ghCalls, out } = fake({
+      gh: () => prMeta,
+      git: (args) => {
+        if (args[0] === 'rev-parse') return '/repo\n';
+        if (args[0] === 'remote') return 'origin\tgit@github.com:nicknisi/secondlook.git (fetch)\n';
+        if (args[0] === 'merge-base') {
+          if (!fetched) throw new Error('fatal: Not a valid object name');
+          return `${BASE}\n`;
+        }
+        if (args[0] === 'fetch') {
+          fetched = true;
+          return '';
+        }
+        if (args[0] === 'worktree') return '';
+        if (args.includes('diff')) return DIFF;
+        if (args[0] === 'show') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+        throw new Error(`unexpected git ${args.join(' ')}`);
+      },
+      reply: (session) =>
+        session.prompt.startsWith('You are judging how much is at stake')
+          ? '{"alignment":{"verdict":1,"why":"matches PR"},"impact":{"verdict":1,"why":"small"},"verification":{"verdict":1,"why":"tested"},"rollback":{"verdict":1,"why":"easy"},"detection":{"verdict":1,"why":"loud"}}'
+          : clean(),
+    });
+
+    expect(await main(['--pr', '42', '--impact', 'model', '--types', 'logic'], deps)).toBe(0);
+    expect(ghCalls[0]).toEqual([
+      'pr',
+      'view',
+      '42',
+      '--json',
+      'number,title,body,baseRefName,baseRefOid,headRefOid,url',
+    ]);
+    expect(git).toContainEqual(['fetch', '--no-tags', 'origin', BASE, 'refs/pull/42/head']);
+    const wtAdd = git.find((args) => args[0] === 'worktree' && args[1] === 'add');
+    const wtRemove = git.find((args) => args[0] === 'worktree' && args[1] === 'remove');
+    expect(wtAdd?.[2]).toBe('--detach');
+    expect(wtAdd?.[4]).toBe(HEAD);
+    expect(wtRemove).toEqual(['worktree', 'remove', '--force', wtAdd?.[3]]);
+    expect(sessions[0]?.cwd).toBe(wtAdd?.[3]);
+    expect(git.find((args) => args.includes('diff'))?.slice(-2)).toEqual([BASE, HEAD]);
+    const impactSession = sessions.find((s) => s.prompt.startsWith('You are judging how much is at stake'));
+    expect(impactSession?.prompt).toContain(
+      '<description>\nFix cancel queue\n\nStops cancelled jobs from being pushed back.\n</description>',
+    );
+    expect(out[0]).toContain('alignment     good    matches PR');
+    // The temporary directory was cleaned up after the review finished.
+    await expect(readFile(wtAdd?.[3] ?? '/missing', 'utf8')).rejects.toThrow('ENOENT');
+  });
+
+  it('partial-clones into a temp dir when reviewing a PR URL from outside that repository, and cleans up on error', async () => {
+    const runWith = (reply?: (session: Session) => string) =>
+      fake({
+        gh: (args) => (args[0] === 'pr' ? prMeta : ''),
+        git: (args) => {
+          if (args[0] === 'rev-parse') throw new Error('fatal: not a git repository');
+          if (args[0] === 'fetch' || args[0] === 'checkout') return '';
+          if (args[0] === 'merge-base') return `${BASE}\n`;
+          if (args.includes('diff')) return DIFF;
+          if (args[0] === 'show') throw new Error(`fatal: path 'x' does not exist in '${BASE}'`);
+          throw new Error(`unexpected git ${args.join(' ')}`);
+        },
+        ...(reply ? { reply } : {}),
+      });
+
+    const ok = runWith();
+    expect(await main(['https://github.com/nicknisi/secondlook/pull/42', '--types', 'logic'], ok.deps)).toBe(0);
+    expect(ok.ghCalls[0]).toContain('-R');
+    expect(ok.ghCalls[0]).toContain('nicknisi/secondlook');
+    const clone = ok.ghCalls.find((args) => args[0] === 'repo' && args[1] === 'clone');
+    expect(clone?.slice(0, 3)).toEqual(['repo', 'clone', 'nicknisi/secondlook']);
+    expect(clone?.slice(4)).toEqual(['--', '--filter=blob:none', '--no-checkout']);
+    expect(ok.sessions[0]?.cwd).toBe(clone?.[3]);
+    expect(ok.git).toContainEqual(['checkout', '--detach', HEAD]);
+
+    const failing = runWith(() => {
+      throw new Error('pi down');
+    });
+    await expect(main(['nicknisi/secondlook#42', '--types', 'logic'], failing.deps)).rejects.toThrow(
+      'no review ran: pi down',
+    );
+    const failedDir = failing.ghCalls.find((args) => args[1] === 'clone')?.[3] ?? '';
+    await expect(readFile(failedDir, 'utf8')).rejects.toThrow('ENOENT');
+  });
+
+  it('rejects --pr combined with --base, duplicate PR args, and bad PR references', async () => {
+    await expect(main(['--pr', '42', '--base', 'main'], fake().deps)).rejects.toThrow(
+      '--pr and --base cannot be used together',
+    );
+    await expect(main(['--pr', '42', 'owner/repo#42'], fake().deps)).rejects.toThrow('pass a pull request once');
+    await expect(main(['not-a-pr'], fake().deps)).rejects.toThrow('unexpected argument "not-a-pr"');
+    await expect(main(['--pr', 'bad ref'], fake().deps)).rejects.toThrow('is not a pull request number or URL');
   });
 });
 
