@@ -95,8 +95,30 @@ exit "\${FAKE_STATUS:-0}"
   });
 
   it('passes the model and the impact setting through', async () => {
-    const { posted } = run({ MODEL: 'some/model', IMPACT: 'signals' });
-    expect(await posted).toContain('--model some/model --impact signals');
+    const { posted } = run({ MODEL: 'some/model', IMPACT: 'signals', PR_TITLE: 'Ignored for signals' });
+    const body = await posted;
+    expect(body).toContain('--model some/model --impact signals');
+    expect(body).not.toContain('--context');
+  });
+
+  it('passes the pull request title and body as --context when impact is model, without expanding shell syntax', async () => {
+    const marker = join(dir, 'ran');
+    const { posted } = run({
+      IMPACT: 'model',
+      PR_TITLE: '- Fix auth $(touch "' + marker + '")',
+      PR_BODY: 'Details with `backticks` and "quotes"',
+    });
+    const body = await posted;
+    expect(body).toContain(`--context=- Fix auth $(touch "${marker}")\n\nDetails with \`backticks\` and "quotes"`);
+    await expect(readFile(marker, 'utf8')).rejects.toThrow('ENOENT');
+
+    const explicit = await run({
+      IMPACT: 'model',
+      PR_TITLE: 'Default title',
+      CONTEXT: 'Custom goal',
+    }).posted;
+    expect(explicit).toContain('--context=Custom goal');
+    expect(explicit).not.toContain('Default title');
   });
 
   it("scores from CodeRabbit's threads when asked to, with the token and without a base", async () => {

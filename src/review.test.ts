@@ -567,6 +567,40 @@ describe('review', () => {
       const prior = { ...first, impact: { level: 1, band: 'low', by: 'model' } } as unknown as Result;
       const result = await bugs({ diff: A, head: 'one', impact: 'model', prior }, fake({ impact: rubric }).host);
       expect(result.impact).toMatchObject({ level: 3, by: 'model' });
+
+      const badRubric = {
+        ...first,
+        impact: { level: 1, band: 'low', by: 'model', reasons: [], rubric: [null] },
+      } as unknown as Result;
+      const rerun = await bugs(
+        { diff: A, head: 'one', impact: 'model', prior: badRubric },
+        fake({ impact: rubric }).host,
+      );
+      expect(rerun.impact?.rubric).toHaveLength(4);
+    });
+
+    it('adds alignment when context is given, and re-checks impact on re-run without re-running cached files', async () => {
+      const withAlign = { alignment: { verdict: 2, why: 'also tweaks an unrelated helper' }, ...rubric };
+      const firstRun = fake({ impact: withAlign });
+      const first = await bugs({ diff: A, head: 'one', impact: 'model', context: 'Fix pricing bug' }, firstRun.host);
+      const impactCall = firstRun.calls.find((call) => call.lens === 'impact');
+      expect(impactCall?.prompt).toContain('<description>\nFix pricing bug\n</description>');
+      expect(first.impact?.rubric?.[0]).toEqual({
+        category: 'alignment',
+        verdict: 2,
+        label: 'decent',
+        why: 'also tweaks an unrelated helper',
+      });
+
+      // Re-running with edited context refreshes Alignment while the unchanged file stays cached.
+      const secondRun = fake({ impact: { ...withAlign, alignment: { verdict: 1, why: 'matches updated title' } } });
+      const second = await bugs(
+        { diff: A, head: 'one', impact: 'model', context: 'Fix pricing bug and helper', prior: first },
+        secondRun.host,
+      );
+      expect(secondRun.calls.map((call) => call.lens)).toEqual(['impact']);
+      expect(second.coverage).toMatchObject({ reviewed: 0, cached: 1 });
+      expect(second.impact?.rubric?.[0]).toMatchObject({ category: 'alignment', verdict: 1, label: 'good' });
     });
   });
 

@@ -30,11 +30,23 @@ const cell = (text: string): string =>
     .replace(/[\\`*_[\]<>|~]/g, '\\$&')
     .replace(/[@#]/g, '$&\u200b');
 
-/** `4/5  high` and what raised it, one reason a line. */
-const stake = (impact: Impact): string[] => [
-  `${impact.level}/5  ${impact.band}${impact.error === undefined ? '' : `  (from the diff alone: the model pass failed, ${oneLine(impact.error)})`}`,
-  ...impact.reasons.map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`),
-];
+/** `4/5  high`, the diff signals, and every rubric verdict when the model pass ran. */
+const stake = (impact: Impact): string[] => {
+  const head = `${impact.level}/5  ${impact.band}${impact.error === undefined ? '' : `  (from the diff alone: the model pass failed, ${oneLine(impact.error)})`}`;
+  if (impact.rubric && impact.rubric.length > 0) {
+    const signals = impact.reasons
+      .filter((reason) => reason.from === 'signals')
+      .map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`);
+    const verdicts = impact.rubric.map((entry) => {
+      const detail = oneLine(entry.why);
+      const name = oneLine(entry.category).padEnd(12);
+      const label = oneLine(entry.label);
+      return detail ? `${name}  ${label.padEnd(6)}  ${detail}` : `${name}  ${label}`;
+    });
+    return [head, ...signals, ...verdicts];
+  }
+  return [head, ...impact.reasons.map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`)];
+};
 
 /** Why the score is what it is. Follows score(): an incomplete review with nothing blocking is capped at 3. */
 function reason(result: Result): string {
@@ -111,9 +123,21 @@ export function toComment(result: Result): string {
     const { impact } = result;
     const failed =
       impact.error === undefined ? '' : ` From the diff alone: the model pass failed (${cell(impact.error)}).`;
-    const reasons = impact.reasons.map((each) => `- ${cell(each.signal)}: ${cell(each.detail)}`);
+    const items =
+      impact.rubric && impact.rubric.length > 0
+        ? [
+            ...impact.reasons
+              .filter((each) => each.from === 'signals')
+              .map((each) => `- ${cell(each.signal)}: ${cell(each.detail)}`),
+            ...impact.rubric.map((entry) => {
+              const label = entry.verdict > 1 ? `**${cell(entry.label)}**` : cell(entry.label);
+              const detail = cell(entry.why);
+              return `- ${cell(entry.category)} (${label})${detail ? `: ${detail}` : ''}`;
+            }),
+          ]
+        : impact.reasons.map((each) => `- ${cell(each.signal)}: ${cell(each.detail)}`);
     // What is at stake if the change is wrong. It is separate from the score and never changes it.
-    parts.push([`**Impact: ${impact.level}/5 (${impact.band}).**${failed}`, ...reasons].join('\n'));
+    parts.push([`**Impact: ${impact.level}/5 (${impact.band}).**${failed}`, ...items].join('\n'));
   }
   const counted = result.findings.filter(counts);
   const notes = result.findings.filter((finding) => !counts(finding));

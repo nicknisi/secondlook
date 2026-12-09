@@ -28,6 +28,7 @@ changes to files git tracks. The review sessions run through the pi CLI, with re
                       Only logic findings count toward the score
   --impact <how>      Also say how much is at stake if the change is wrong, 1 to 5.
                       signals: from the diff, by code. model: one more session that can only raise it
+  --context <text>    What this change is meant to do (adds Alignment to --impact model)
   --state <file>      Keep the last result here, so a re-run reviews only what moved
   --comment           Print a pull request comment instead of terminal text
   --json              Print the result as JSON
@@ -262,6 +263,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
       'no-tools': { type: 'boolean', default: false },
       types: { type: 'string' },
       impact: { type: 'string' },
+      context: { type: 'string' },
       state: { type: 'string' },
       comment: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
@@ -349,7 +351,17 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   };
   const state = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
   const prior = state === undefined ? undefined : await priorFrom(state);
-  const result = await review({ diff, head, types, ...(impact ? { impact } : {}), ...(prior ? { prior } : {}) }, host);
+  const result = await review(
+    {
+      diff,
+      head,
+      types,
+      ...(impact ? { impact } : {}),
+      ...(values.context ? { context: values.context } : {}),
+      ...(prior ? { prior } : {}),
+    },
+    host,
+  );
   // pi missing or signed out fails every session. That is a review that did not run, not a low score to print or keep.
   const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
   if (result.usage.runs > 0 && broke >= result.usage.runs) {

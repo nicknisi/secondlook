@@ -19,6 +19,9 @@ inputs:
   impact:
     description: Also say how much is at stake if the change is wrong. signals is free, model adds one session. Empty leaves it out
     default: ''
+  context:
+    description: What the pull request is meant to do, for Alignment when impact is model. Defaults to the pull request title and description
+    default: ''
   command:
     description: How to start secondlook. Point it at an installed copy to skip npx
     default: npx --yes secondlook@latest
@@ -38,6 +41,9 @@ runs:
         MODEL: ${{ inputs.model }}
         MIN_SCORE: ${{ inputs.min-score }}
         IMPACT: ${{ inputs.impact }}
+        CONTEXT: ${{ inputs.context }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_BODY: ${{ github.event.pull_request.body }}
         COMMAND: ${{ inputs.command }}
         STATE_DIR: ${{ inputs.state-dir }}
       run: bash "$GITHUB_ACTION_PATH/action.sh"

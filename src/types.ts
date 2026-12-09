@@ -57,6 +57,15 @@ export interface Finding {
   was?: Priority;
 }
 
+export type RubricCategory = 'alignment' | 'impact' | 'verification' | 'rollback' | 'detection';
+
+export interface RubricVerdict {
+  category: RubricCategory;
+  verdict: 1 | 2 | 3;
+  label: string;
+  why: string;
+}
+
 /** How much is at stake if the change is wrong, whatever the review found. For deciding whether a person should look, not whether the code is right. */
 export interface Impact {
   /** 1 to 5. */
@@ -67,6 +76,8 @@ export interface Impact {
   by: 'signals' | 'model';
   /** What raised the level. Those from `signals` set the floor, and those from `model` can only add to it. */
   reasons: { signal: string; detail: string; from: 'signals' | 'model' }[];
+  /** Every category the model pass rated, including the ones that passed. Present when `by` is `model`. */
+  rubric?: RubricVerdict[];
   /** Why the model pass gave nothing, when it was asked for. The level is then the floor alone. */
   error?: string;
 }
@@ -115,6 +126,8 @@ export interface Input {
   prior?: Result;
   /** Also say how much is at stake: `signals` is plain code and costs nothing, `model` adds one session that can only raise it. Off by default. */
   impact?: 'signals' | 'model';
+  /** What this change is meant to do, such as a pull request title and description. Adds Alignment to the impact rubric when `impact` is `model`. */
+  context?: string;
   /** Rule ids to leave out of prompts, for rules a CI lint check already enforces. */
   skipRules?: readonly string[];
   /** Largest diff, in characters, sent to one session. Files are never split. */

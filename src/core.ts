@@ -19,6 +19,8 @@ export type {
   Lens,
   Priority,
   Result,
+  RubricCategory,
+  RubricVerdict,
   RunRequest,
   Score,
   Tool,

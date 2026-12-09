@@ -71,6 +71,7 @@ Produce the diff with `git -c core.quotePath=false diff <base>..<head>` and the 
 | `lenses`    | `Lens[]`               | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise. |
 | `types`     | `FindingType[]`        | all three           | What the built-in review looks for: `logic`, `syntax`, `style`. Not used when `lenses` is given.                                                |
 | `impact`    | `'signals' \| 'model'` | off                 | Also report an [impact level](#impact). `signals` is plain code. `model` adds one session.                                                      |
+| `context`   | `string`               | none                | What this change is meant to do (for example a pull request title and description). Adds Alignment to the rubric when `impact` is `model`.      |
 | `prior`     | `Result`               | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                             |
 | `skipRules` | `string[]`             | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                   |
 | `unitChars` | `number`               | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                 |
@@ -104,6 +105,7 @@ secondlook --base "$BASE_SHA" --state review.json --min-score 5
 | `--no-tools`                         | Review from the diff alone.                                                                                                                    |
 | `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit. |
 | `--impact <signals\|model>`          | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.        |
+| `--context <text>`                   | What this change is meant to do. Adds Alignment to the rubric when `--impact model` is used.                                                   |
 | `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                |
 | `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                            |
 | `--json`                             | Print the `Result` as JSON.                                                                                                                    |
@@ -159,6 +161,7 @@ jobs:
 | `model`     | pi's default                   | Model for the review sessions.                                                                                                     |
 | `min-score` | none                           | Fail the job when the score is below this. The comment is posted either way.                                                       |
 | `impact`    | none                           | `signals` or `model`, to add the [impact level](#impact) to the comment.                                                           |
+| `context`   | pull request title and body    | What the pull request is meant to do, passed as `--context` when `impact` is `model`.                                              |
 | `command`   | `npx --yes secondlook@latest`  | How to start `secondlook`. Point it at an installed copy to skip `npx`.                                                            |
 | `state-dir` | `~/.cache/secondlook`          | Where results are kept between runs, so a new push reviews only what moved. This needs a runner that keeps its disk.               |
 
@@ -269,7 +272,7 @@ The score says how sure the review is that the change is right. It says nothing 
 
 Files the review ignores still count here: a lock file is a dependency change whether or not anyone reads it.
 
-`impact: 'model'` adds one session that fills in a merge-risk rubric (impact, verification, rollback cost and error detection, each rated 1 to 3). Code does the arithmetic on its verdicts, and the result can only raise the level the signals gave, never lower it. So nothing written in the change can talk the level down. If that session fails, the level is the signals' alone and `impact.error` says why.
+`impact: 'model'` adds one session that fills in a merge-risk rubric (impact, verification, rollback cost and error detection, plus alignment when `context` is given, each rated 1 to 3). Code does the arithmetic on its verdicts, and the result can only raise the level the signals gave, never lower it. So nothing written in the change or its description can talk the level down. All category verdicts are kept in `impact.rubric` and shown in both output forms, including the ones that passed. If that session fails, the level is the signals' alone and `impact.error` says why.
 
 The signals, their points and the cut-offs are a first guess. They have not been fitted to which changes later needed a revert or a fix. A signal for files that were reverted before is not built, since it needs the repository's history.
 
@@ -345,7 +348,14 @@ interface Result {
   coverage: { files: number; reviewed: number; cached: number; failed: { lens: string; error: string }[] };
   files: { path: string; hash: string }[];
   tools: Tool[];
-  impact?: { level; band; by; reasons: { signal; detail; from }[]; error? }; // only when asked for
+  impact?: {
+    level;
+    band;
+    by;
+    reasons: { signal; detail; from }[];
+    rubric?: { category; verdict; label; why }[];
+    error?;
+  }; // only when asked for
   origin?: string; // set when the findings came from somewhere else, such as CodeRabbit's threads
   sources: string[]; // the rule and guidance files used
   usage: { ms: number; runs: number; tokens: number; usd: number };
@@ -369,7 +379,7 @@ Finding text is written by a model that read the code under review, so both func
 
 ## Other exports
 
-`loadRules`, `inScope`, `ignores`, `parseDiff`, `anchored`, `score`, `impactOf`, `fromThreads` and `THREADS_QUERY` are exported for hosts that want one piece, for example to show which rules apply to a path.
+`loadRules`, `inScope`, `ignores`, `parseDiff`, `annotateDiff`, `anchored`, `score`, `impactOf`, `fromThreads` and `THREADS_QUERY` are exported for hosts that want one piece, for example to show which rules apply to a path.
 
 ## Caveats
 

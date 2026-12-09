@@ -234,4 +234,43 @@ describe('impact', () => {
     );
     expect(toComment(failed)).toContain('From the diff alone: the model pass failed (rate limited).');
   });
+
+  it('shows every rubric verdict including passing ones without duplicating model reasons', () => {
+    const full = result({
+      impact: {
+        level: 4,
+        band: 'high',
+        by: 'model',
+        reasons: [
+          { signal: 'sensitive-area', detail: 'src/auth/login.ts', from: 'signals' },
+          { signal: 'impact', detail: 'every login goes through it', from: 'model' },
+          { signal: 'verification', detail: 'no tests for <b>token</b> @sec', from: 'model' },
+        ],
+        rubric: [
+          { category: 'alignment', verdict: 1, label: 'good', why: 'matches the PR title' },
+          { category: 'impact', verdict: 3, label: 'large', why: 'every login goes through it' },
+          { category: 'verification', verdict: 3, label: 'poor', why: 'no tests for <b>token</b> @sec' },
+          { category: 'rollback', verdict: 1, label: 'low', why: '' },
+          { category: 'detection', verdict: 2, label: 'decent', why: 'logs on failure' },
+        ],
+      },
+    });
+    const text = toText(full);
+    expect(text).toContain('            sensitive-area: src/auth/login.ts');
+    expect(text).toContain('            alignment     good    matches the PR title');
+    expect(text).toContain('            impact        large   every login goes through it');
+    expect(text).toContain('            verification  poor    no tests for <b>token</b> @sec');
+    expect(text).toContain('            rollback      low\n');
+    expect(text).toContain('            detection     decent  logs on failure');
+    expect(text.match(/every login goes through it/g)).toHaveLength(1);
+
+    const comment = toComment(full);
+    expect(comment).toContain('- sensitive-area: src/auth/login.ts');
+    expect(comment).toContain('- alignment (good): matches the PR title');
+    expect(comment).toContain('- impact (**large**): every login goes through it');
+    expect(comment).toContain('- verification (**poor**): no tests for \\<b\\>token\\</b\\> @\u200bsec');
+    expect(comment).toContain('- rollback (low)\n');
+    expect(comment).toContain('- detection (**decent**): logs on failure');
+    expect(comment.match(/every login goes through it/g)).toHaveLength(1);
+  });
 });

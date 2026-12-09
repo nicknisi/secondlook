@@ -242,7 +242,21 @@ describe('main', () => {
     await main(['--impact', 'model', '--types', 'logic'], asked.deps);
     expect(asked.sessions).toHaveLength(2);
     expect(asked.out[0]).toContain('Impact      3/5  medium');
-    expect(asked.out[0]).toContain('impact: every job goes through cancel()');
+    expect(asked.out[0]).toContain('impact        large   every job goes through cancel()');
+    expect(asked.out[0]).toContain('verification  good    contained');
+
+    const aligned = fake({
+      reply: (session) =>
+        session.prompt.startsWith('You are judging how much is at stake')
+          ? `{"alignment":{"verdict":1,"why":"matches the PR title"},"impact":${calm},"verification":${calm},"rollback":${calm},"detection":${calm}}`
+          : clean(),
+    });
+    await main(['--impact', 'model', '--context', 'Cancel stuck jobs', '--types', 'logic'], aligned.deps);
+    const impactSession = aligned.sessions.find((session) =>
+      session.prompt.startsWith('You are judging how much is at stake'),
+    );
+    expect(impactSession?.prompt).toContain('<description>\nCancel stuck jobs\n</description>');
+    expect(aligned.out[0]).toContain('alignment     good    matches the PR title');
 
     await expect(main(['--impact', 'guess'], fake().deps)).rejects.toThrow('--impact takes signals or model');
   });

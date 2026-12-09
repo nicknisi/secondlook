@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { anchored, annotateDiff, parseDiff, type ChangedFile } from './diff.js';
-import { impactOf, raised, rubricPrompt, RUBRIC_SCHEMA } from './impact.js';
+import { impactOf, raised, rubricPrompt, rubricSchema } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
 import type { Finding, FindingType, Host, Impact, Input, Lens, Priority, Result, Tool } from './types.js';
@@ -323,19 +323,35 @@ export async function review(input: Input, host: Host): Promise<Result> {
     if (!input.impact) return undefined;
     const floor = impactOf(changed);
     if (input.impact === 'signals' || files.length === 0) return floor;
+    const context = input.context?.trim() || undefined;
+    const withAlignment = context !== undefined;
     // From disk, so its shape is checked before it is read.
     const was = Array.isArray(prior?.impact?.reasons) ? prior.impact : undefined;
     const sameFloor =
       JSON.stringify(was?.reasons.filter((reason) => reason.from === 'signals')) === JSON.stringify(floor.reasons);
-    if (still && was?.by === 'model' && sameFloor) return was;
+    const priorRubric = Array.isArray(was?.rubric) ? was.rubric : undefined;
+    const hasRubric =
+      priorRubric !== undefined &&
+      priorRubric.length > 0 &&
+      priorRubric.every(
+        (entry) => isRecord(entry) && typeof entry['category'] === 'string' && typeof entry['label'] === 'string',
+      );
+    const hadAlignment = hasRubric && priorRubric.some((entry) => entry.category === 'alignment');
+    // Re-run whenever context is passed so a PR description edit refreshes Alignment without invalidating cached files.
+    if (still && was?.by === 'model' && sameFloor && hasRubric && !withAlignment && !hadAlignment) return was;
     usage.runs += 1;
     try {
-      const prompt = rubricPrompt(files, floor, host.tools, input.unitChars ?? UNIT_CHARS, FENCE);
-      const reply = await host.run({ lens: 'impact', prompt, tools: host.tools, schema: RUBRIC_SCHEMA });
+      const prompt = rubricPrompt(files, floor, host.tools, input.unitChars ?? UNIT_CHARS, FENCE, context);
+      const reply = await host.run({ lens: 'impact', prompt, tools: host.tools, schema: rubricSchema(withAlignment) });
       usage.tokens += reply.usage?.tokens ?? 0;
       usage.usd += reply.usage?.usd ?? 0;
       // A failed pass leaves the floor standing, and says so. It is not a failed review, so it does not cap the score.
-      return raised(floor, jsonObject(reply.text)) ?? { ...floor, error: 'the reply was not the JSON asked for' };
+      return (
+        raised(floor, jsonObject(reply.text), withAlignment) ?? {
+          ...floor,
+          error: 'the reply was not the JSON asked for',
+        }
+      );
     } catch (error) {
       return { ...floor, error: error instanceof Error ? error.message : String(error) };
     }
