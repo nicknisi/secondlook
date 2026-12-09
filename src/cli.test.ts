@@ -85,18 +85,22 @@ afterEach(async () => {
 });
 
 describe('main', () => {
-  it('reviews what is on disk against the merge base', async () => {
+  it('reviews what is on disk against the merge base, defaulting to logic only and medium thinking', async () => {
     const { deps, sessions, out, git } = fake();
     expect(await main([], deps)).toBe(0);
     expect(git).toContainEqual(['merge-base', 'origin/HEAD', HEAD]);
     // No head in the range: the sessions read files from disk, so the diff is of the working tree.
     expect(git.find((args) => args.includes('diff'))?.at(-1)).toBe(BASE);
-    // One session looks for bugs, one for syntax and style notes.
-    expect(sessions).toHaveLength(2);
-    expect(sessions[0]).toMatchObject({ tools: ['read', 'grep', 'find'], cwd: '/repo', model: undefined });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({
+      tools: ['read', 'grep', 'find'],
+      cwd: '/repo',
+      model: undefined,
+      thinking: 'medium',
+    });
     expect(sessions[0]?.prompt).toContain('queue.push(job);');
     expect(out[0]).toContain('Confidence  5/5  nothing blocking');
-    expect(out[0]).toContain('$0.02');
+    expect(out[0]).toContain('$0.01');
   });
 
   it('exits 1 only when the score is under --min-score', async () => {
@@ -212,11 +216,15 @@ describe('main', () => {
     expect(sessions).toHaveLength(0);
   });
 
-  it('looks only for the types named in --types, and refuses a name it does not know', async () => {
+  it('looks only for the types named in --types (including all), and refuses a name it does not know', async () => {
     const { deps, sessions } = fake();
     await main(['--types', 'logic'], deps);
     expect(sessions).toHaveLength(1);
     expect(sessions[0]?.prompt).toContain('Find defects this change introduces');
+
+    const all = fake();
+    await main(['--types', 'all'], all.deps);
+    expect(all.sessions).toHaveLength(2);
 
     const notes = fake();
     await main(['--types', 'style, syntax'], notes.deps);
@@ -227,6 +235,20 @@ describe('main', () => {
       '--types takes a list of logic, syntax, style',
     );
     await expect(main(['--types', ''], fake().deps)).rejects.toThrow('--types takes a list of');
+  });
+
+  it('forwards progress to deps.log, tty styling to plain output, and --verbose for confirmed second-look text', async () => {
+    const logs: string[] = [];
+    const compact = fake({ reply: blocker });
+    await main([], { ...compact.deps, log: (text) => logs.push(text), tty: { color: true, width: 80 } });
+    expect(logs).toEqual(['reviewing 1 file (general)...', 'verifying 1 blocking finding...']);
+    expect(compact.out[0]).toContain('[verified]');
+    expect(compact.out[0]).toContain('\u001b[1;33m3/5\u001b[0m');
+    expect(compact.out[0]).not.toContain('second look: Line 11 pushes it.');
+
+    const verbose = fake({ reply: blocker });
+    await main(['--verbose'], verbose.deps);
+    expect(verbose.out[0]).toContain('second look: Line 11 pushes it.');
   });
 
   it('adds the impact with --impact, and refuses a way of computing it that it does not know', async () => {

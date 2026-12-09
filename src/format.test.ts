@@ -50,21 +50,43 @@ describe('toText', () => {
     expect(toComment(result({ head: `${head}-dirty` }))).toContain(`${head}-dirty`);
   });
 
-  it('lists blockers first, with what the second look said', () => {
-    const text = toText(
-      result({
-        score: 3,
-        findings: [
-          finding({ priority: 'P2', path: 'src/b.ts', title: 'Null check', was: 'P1', check: 'The caller checks it.' }),
-          finding({ check: 'Lines 10 to 14 clear it.' }),
-        ],
-        usage: { ms: 58_000, runs: 4, tokens: 0, usd: 0.314 },
-      }),
-    );
+  it('lists blockers first, marks confirmed blockers [verified], and prints second-look text for downgrades or --verbose', () => {
+    const sample = result({
+      score: 3,
+      findings: [
+        finding({ priority: 'P2', path: 'src/b.ts', title: 'Null check', was: 'P1', check: 'The caller checks it.' }),
+        finding({ check: 'Lines 10 to 14 clear it.' }),
+      ],
+      usage: { ms: 58_000, runs: 4, tokens: 0, usd: 0.314 },
+    });
+    const text = toText(sample);
     expect(text).toContain('Confidence  3/5  1 blocking finding');
-    expect(text.indexOf('P1  src/a.ts:12')).toBeLessThan(text.indexOf('P2  src/b.ts:12  was P1'));
-    expect(text).toContain('second look: Lines 10 to 14 clear it.');
+    expect(text.indexOf('P1  src/a.ts:12  [verified]')).toBeLessThan(text.indexOf('P2  src/b.ts:12  was P1'));
+    // Default omits redundant confirmation prose on kept blockers, while keeping downgrade explanations.
+    expect(text).not.toContain('second look: Lines 10 to 14 clear it.');
+    expect(text).toContain('second look: The caller checks it.');
     expect(text).toContain('4 sessions  58s  $0.31');
+    // Findings are separated by a blank line.
+    expect(text).toContain('The queue is cleared first.\n\n  P2  src/b.ts:12  was P1');
+
+    const verbose = toText(sample, { verbose: true });
+    expect(verbose).toContain('second look: Lines 10 to 14 clear it.');
+  });
+
+  it('wraps long finding text to the requested width and adds ANSI color only when asked', () => {
+    const longWhy =
+      'This explanation is deliberately long enough that it should wrap cleanly across multiple lines with a hanging indent instead of spilling off the edge of the terminal.';
+    const sample = result({ score: 2, findings: [finding({ why: longWhy, check: 'Confirmed.' })] });
+    const wrapped = toText(sample, { width: 60 });
+    expect(wrapped).not.toContain('\u001b');
+    const bodyLines = wrapped.split('\n').filter((line) => line.startsWith('      This ') || line.startsWith('      '));
+    expect(bodyLines.length).toBeGreaterThan(2);
+    for (const line of bodyLines) expect(line.length).toBeLessThanOrEqual(60);
+
+    const colored = toText(sample, { color: true, width: 60 });
+    expect(colored).toContain('\u001b[1;31m2/5\u001b[0m');
+    expect(colored).toContain('\u001b[1;33mP1\u001b[0m');
+    expect(colored).toContain('\u001b[32m  [verified]\u001b[0m');
   });
 
   it('says why an unfinished review is held at 3, and what was set aside', () => {
@@ -161,12 +183,17 @@ describe('notes on syntax and style', () => {
     ],
   });
 
-  it('are listed apart from the findings in both forms, and are not called blocking or findings', () => {
+  it('are listed apart from the findings in both forms, compact in terminal by default and full with --verbose', () => {
     const text = toText(notes);
     expect(text).toContain('Confidence  5/5  nothing blocking');
     expect(text).toContain('  no findings');
-    expect(text).toContain('2 notes on syntax and style, not counted in the score');
-    expect(text).toContain('  style  src/a.ts:3  Name does not match');
+    expect(text).toContain('2 notes on syntax and style, not counted in the score (--verbose for details)');
+    expect(text).toContain('  style   src/a.ts:3  Name does not match');
+    expect(text).not.toContain('Others are camelCase.');
+
+    const verbose = toText(notes, { verbose: true });
+    expect(verbose).toContain('Others are camelCase.');
+    expect(verbose).not.toContain('--verbose for details');
 
     const comment = toComment(notes);
     expect(comment).toContain('Nothing blocking. 2 of 2 files reviewed.');

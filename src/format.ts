@@ -12,6 +12,55 @@ const plural = (count: number, one: string): string => `${count} ${one}${count =
 
 const NOTES = 'on syntax and style, not counted in the score';
 
+export interface TextOptions {
+  /** Wrap long lines to this width. Defaults to 100. Set 0 to disable wrapping. */
+  width?: number;
+  /** Add ANSI colors and emphasis for interactive terminals. Defaults to false. */
+  color?: boolean;
+  /** Include second-look confirmations on kept blockers and full bodies for syntax/style notes. Defaults to false. */
+  verbose?: boolean;
+}
+
+const ANSI = {
+  bold: '1',
+  dim: '2',
+  red: '31',
+  green: '32',
+  yellow: '33',
+  cyan: '36',
+  boldRed: '1;31',
+  boldGreen: '1;32',
+  boldYellow: '1;33',
+  boldCyan: '1;36',
+} as const;
+
+const style = (color: boolean, code: string, text: string): string =>
+  color ? `\u001b[${code}m${text}\u001b[0m` : text;
+
+/** Wrap single-line text onto lines of at most `width` chars, indenting every line (or continuations with `nextIndent`). */
+function wrap(text: string, width: number, indent: string, nextIndent: string = indent): string[] {
+  if (width <= 0) return [`${indent}${text}`];
+  const limit = Math.max(width, indent.length + 20);
+  const words = text.split(' ').filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let prefix = indent;
+  let line = '';
+  for (const word of words) {
+    if (!line) {
+      line = word;
+    } else if (prefix.length + line.length + 1 + word.length <= limit) {
+      line += ` ${word}`;
+    } else {
+      lines.push(`${prefix}${line}`);
+      prefix = nextIndent;
+      line = word;
+    }
+  }
+  if (line) lines.push(`${prefix}${line}`);
+  return lines;
+}
+
 // A full commit hash is cut for the terminal. The comment keeps it whole, for tools that match on it.
 /** A full commit id cut to 12 characters. What follows it, such as `-dirty`, stays. */
 const short = (head: string): string => head.replace(/^([0-9a-f]{12})[0-9a-f]{28}(?![0-9a-f])/i, '$1');
@@ -30,22 +79,45 @@ const cell = (text: string): string =>
     .replace(/[\\`*_[\]<>|~]/g, '\\$&')
     .replace(/[@#]/g, '$&\u200b');
 
+const scoreColor = (score: Result['score']): string =>
+  score === 5 ? ANSI.boldGreen : score === 4 ? ANSI.boldCyan : score === 3 ? ANSI.boldYellow : ANSI.boldRed;
+
+const bandColor = (band: Impact['band']): string =>
+  band === 'low' ? ANSI.green : band === 'medium' ? ANSI.yellow : ANSI.red;
+
+const priorityColor = (priority: Finding['priority']): string =>
+  priority === 'P0' ? ANSI.boldRed : priority === 'P1' ? ANSI.boldYellow : ANSI.cyan;
+
 /** `4/5  high`, the diff signals, and every rubric verdict when the model pass ran. */
-const stake = (impact: Impact): string[] => {
-  const head = `${impact.level}/5  ${impact.band}${impact.error === undefined ? '' : `  (from the diff alone: the model pass failed, ${oneLine(impact.error)})`}`;
+const stake = (impact: Impact, color: boolean, width: number): string[] => {
+  const level = style(color, bandColor(impact.band), `${impact.level}/5  ${impact.band}`);
+  const failed =
+    impact.error === undefined
+      ? ''
+      : style(color, ANSI.dim, `  (from the diff alone: the model pass failed, ${oneLine(impact.error)})`);
+  const head = `${level}${failed}`;
+  const signalLines = (reason: Impact['reasons'][number]): string[] =>
+    wrap(`${oneLine(reason.signal)}: ${oneLine(reason.detail)}`, width, '            ', '              ');
   if (impact.rubric && impact.rubric.length > 0) {
-    const signals = impact.reasons
-      .filter((reason) => reason.from === 'signals')
-      .map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`);
-    const verdicts = impact.rubric.map((entry) => {
-      const detail = oneLine(entry.why);
+    const signals = impact.reasons.filter((reason) => reason.from === 'signals').flatMap(signalLines);
+    const verdicts = impact.rubric.flatMap((entry) => {
       const name = oneLine(entry.category).padEnd(12);
-      const label = oneLine(entry.label);
-      return detail ? `${name}  ${label.padEnd(6)}  ${detail}` : `${name}  ${label}`;
+      const rawLabel = oneLine(entry.label);
+      const verdictColor = entry.verdict === 1 ? ANSI.green : entry.verdict === 2 ? ANSI.yellow : ANSI.red;
+      const clean = oneLine(entry.why);
+      if (!clean) return [`            ${name}  ${style(color, verdictColor, rawLabel)}`];
+      const pad = ' '.repeat(Math.max(0, 6 - rawLabel.length));
+      const tag = `${name}  ${style(color, verdictColor, rawLabel)}${pad}  `;
+      const plainLen = 12 + 12 + 2 + Math.max(6, rawLabel.length) + 2;
+      const wrapped = wrap(clean, width > 0 ? Math.max(width - plainLen, 20) : 0, '');
+      return [
+        `            ${tag}${wrapped[0] ?? ''}`,
+        ...wrapped.slice(1).map((line) => `${' '.repeat(plainLen)}${line}`),
+      ];
     });
     return [head, ...signals, ...verdicts];
   }
-  return [head, ...impact.reasons.map((reason) => `${oneLine(reason.signal)}: ${oneLine(reason.detail)}`)];
+  return [head, ...impact.reasons.flatMap(signalLines)];
 };
 
 /** Why the score is what it is. Follows score(): an incomplete review with nothing blocking is capped at 3. */
@@ -66,45 +138,95 @@ function covered(result: Result): string {
   return `${reviewed + cached} of ${plural(files, 'file')} reviewed${cached > 0 ? ` (${cached} carried over unchanged)` : ''}`;
 }
 
-/** A Result as plain text, for a terminal. */
-export function toText(result: Result): string {
-  const lines = [`Confidence  ${result.score}/5  ${reason(result)}`];
+/** A Result as plain (or ANSI-colored) text, for a terminal. */
+export function toText(result: Result, options: TextOptions = {}): string {
+  const color = options.color ?? false;
+  const width = options.width ?? 100;
+  const verbose = options.verbose ?? false;
+
+  const lines = [`Confidence  ${style(color, scoreColor(result.score), `${result.score}/5`)}  ${reason(result)}`];
   if (result.impact) {
-    const [top = '', ...reasons] = stake(result.impact);
-    lines.push(`Impact      ${top}`, ...reasons.map((line) => `            ${line}`));
+    const [top = '', ...details] = stake(result.impact, color, width);
+    lines.push(`Impact      ${top}`, ...details);
   }
   lines.push(
-    `${short(result.head)}  ${result.origin === undefined ? covered(result) : `from ${oneLine(result.origin)}, not from a review by secondlook`}`,
+    style(
+      color,
+      ANSI.dim,
+      `${short(result.head)}  ${result.origin === undefined ? covered(result) : `from ${oneLine(result.origin)}, not from a review by secondlook`}`,
+    ),
     '',
   );
-  const notes = result.findings.filter((finding) => !counts(finding));
-  for (const finding of ordered(result.findings.filter(counts))) {
-    lines.push(
-      `  ${finding.priority}  ${oneLine(finding.path)}:${finding.line}${finding.was ? `  was ${finding.was}` : ''}`,
-      `      ${oneLine(finding.title)}`,
-      `      ${oneLine(finding.why)}`,
-    );
-    if (finding.check) lines.push(`      second look: ${oneLine(finding.check)}`);
+
+  const counted = ordered(result.findings.filter(counts));
+  const notes = ordered(result.findings.filter((finding) => !counts(finding)));
+  counted.forEach((finding, index) => {
+    if (index > 0) lines.push('');
+    const badge = style(color, priorityColor(finding.priority), finding.priority);
+    const where = `${oneLine(finding.path)}:${finding.line}`;
+    const tag = finding.was
+      ? style(color, ANSI.dim, `  was ${finding.was}`)
+      : finding.check
+        ? style(color, ANSI.green, '  [verified]')
+        : '';
+    lines.push(`  ${badge}  ${where}${tag}`);
+    lines.push(...wrap(oneLine(finding.title), width, '      ').map((line) => style(color, ANSI.bold, line)));
+    const why = oneLine(finding.why);
+    if (why) lines.push(...wrap(why, width, '      '));
+    // Show second-look reasoning when it downgraded a blocker, or when --verbose is asked for (keeps confirmed findings concise).
+    if (finding.check && (finding.was || verbose)) {
+      lines.push(
+        ...wrap(`second look: ${oneLine(finding.check)}`, width, '      ', '        ').map((line) =>
+          style(color, ANSI.dim, line),
+        ),
+      );
+    }
+  });
+  if (counted.length === 0) lines.push(style(color, ANSI.dim, '  no findings'));
+
+  if (notes.length > 0) {
+    const hint = verbose ? '' : ' (--verbose for details)';
+    lines.push('', style(color, ANSI.dim, `  ${plural(notes.length, 'note')} ${NOTES}${hint}`));
+    for (const note of notes) {
+      const kind = oneLine(note.type ?? '').padEnd(6);
+      lines.push(`  ${style(color, ANSI.cyan, kind)}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`);
+      if (verbose) {
+        const why = oneLine(note.why);
+        if (why) lines.push(...wrap(why, width, '          ').map((line) => style(color, ANSI.dim, line)));
+      }
+    }
   }
-  if (notes.length === result.findings.length) lines.push('  no findings');
-  if (notes.length > 0) lines.push('', `  ${plural(notes.length, 'note')} ${NOTES}`);
-  for (const note of ordered(notes)) {
-    lines.push(
-      `  ${oneLine(note.type ?? '')}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`,
-      `      ${oneLine(note.why)}`,
-    );
-  }
+
   lines.push('');
   for (const failed of result.coverage.failed) {
-    lines.push(`session "${oneLine(failed.lens)}" failed: ${oneLine(failed.error)}`);
+    lines.push(style(color, ANSI.red, `session "${oneLine(failed.lens)}" failed: ${oneLine(failed.error)}`));
   }
   for (const { finding, reason: why } of result.dropped) {
-    lines.push(`set aside: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(why)})`);
+    lines.push(
+      ...wrap(
+        `set aside: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(why)})`,
+        width,
+        '',
+        '  ',
+      ).map((line) => style(color, ANSI.dim, line)),
+    );
   }
-  if (result.sources.length > 0) lines.push(`rules from: ${result.sources.map(oneLine).join(', ')}`);
+  if (result.sources.length > 0) {
+    lines.push(
+      ...wrap(`rules from: ${result.sources.map(oneLine).join(', ')}`, width, '', '  ').map((line) =>
+        style(color, ANSI.dim, line),
+      ),
+    );
+  }
   const { ms, runs, usd } = result.usage;
   if (result.origin === undefined) {
-    lines.push(`${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`);
+    lines.push(
+      style(
+        color,
+        ANSI.dim,
+        `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`,
+      ),
+    );
   }
   return lines.join('\n');
 }

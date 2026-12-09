@@ -31,6 +31,8 @@ export interface Host {
   readBase(path: string): Promise<string | undefined>;
   /** Read-only tools this host grants its review sessions. May be empty. */
   tools: readonly Tool[];
+  /** Optional status updates as stages start (for example to print progress on a terminal). */
+  progress?(message: string): void;
 }
 
 /** One angle of review: its own instructions, run over every unit of the diff. */
@@ -120,13 +122,13 @@ export interface Input {
   head: string;
   /** Defaults to the built-in review: one lens for bugs, and one for syntax and style notes. */
   lenses?: readonly Lens[];
-  /** What the built-in review looks for. Defaults to all three. Not used when `lenses` is given. */
+  /** What the built-in review looks for. Defaults to `['logic']`. Not used when `lenses` is given. */
   types?: readonly FindingType[];
   /** The last Result for this change, to review only what moved since. */
   prior?: Result;
   /** Also say how much is at stake: `signals` is plain code and costs nothing, `model` adds one session that can only raise it. Off by default. */
   impact?: 'signals' | 'model';
-  /** What this change is meant to do, such as a pull request title and description. Adds Alignment to the impact rubric when `impact` is `model`. */
+  /** What this change is meant to do, such as a pull request title and description. Gives reviewers the stated scope, and adds Alignment to the impact rubric when `impact` is `model`. */
   context?: string;
   /** Rule ids to leave out of prompts, for rules a CI lint check already enforces. */
   skipRules?: readonly string[];

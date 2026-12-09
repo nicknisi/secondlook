@@ -66,17 +66,17 @@ Produce the diff with `git -c core.quotePath=false diff <base>..<head>` and the 
 
 ### Input
 
-| Field       | Type                   | Default             | What it does                                                                                                                                    |
-| ----------- | ---------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `diff`      | `string`               | required            | The unified diff to review. A diff with no files throws instead of scoring clean.                                                               |
-| `head`      | `string`               | required            | The head commit. Copied into the result so a host can tell which commit a score belongs to.                                                     |
-| `lenses`    | `Lens[]`               | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise. |
-| `types`     | `FindingType[]`        | all three           | What the built-in review looks for: `logic`, `syntax`, `style`. Not used when `lenses` is given.                                                |
-| `impact`    | `'signals' \| 'model'` | off                 | Also report an [impact level](#impact). `signals` is plain code. `model` adds one session.                                                      |
-| `context`   | `string`               | none                | What this change is meant to do (for example a pull request title and description). Adds Alignment to the rubric when `impact` is `model`.      |
-| `prior`     | `Result`               | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                             |
-| `skipRules` | `string[]`             | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                   |
-| `unitChars` | `number`               | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                 |
+| Field       | Type                   | Default             | What it does                                                                                                                                                                    |
+| ----------- | ---------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `diff`      | `string`               | required            | The unified diff to review. A diff with no files throws instead of scoring clean.                                                                                               |
+| `head`      | `string`               | required            | The head commit. Copied into the result so a host can tell which commit a score belongs to.                                                                                     |
+| `lenses`    | `Lens[]`               | the built-in review | Each lens is a name plus instructions, and runs over every unit of the diff. A lens reports `logic` findings unless its `types` says otherwise.                                 |
+| `types`     | `FindingType[]`        | `['logic']`         | What the built-in review looks for: `logic`, `syntax`, `style`. Pass all three to opt into syntax/style notes. Not used when `lenses` is given.                                 |
+| `impact`    | `'signals' \| 'model'` | off                 | Also report an [impact level](#impact). `signals` is plain code. `model` adds one session.                                                                                      |
+| `context`   | `string`               | none                | What this change is meant to do (for example a pull request title and description). Sets stated scope for reviewers, and adds Alignment to the rubric when `impact` is `model`. |
+| `prior`     | `Result`               | none                | The last result for this change. Files whose review would be the same are carried over, not re-run.                                                                             |
+| `skipRules` | `string[]`             | `[]`                | Rule ids to leave out of prompts, for rules a CI lint check already enforces.                                                                                                   |
+| `unitChars` | `number`               | `150000`            | Largest diff sent to one session. Whole files are packed into units, and a file is never split.                                                                                 |
 
 ### Host
 
@@ -102,19 +102,21 @@ secondlook --base "$BASE_SHA" --state review.json --min-score 5
 
 `secondlook` reviews the current branch as it is on disk against a base (its commits plus uncommitted changes to files git tracks), or reviews any GitHub pull request via `--pr` (or a PR URL / `owner/repo#number` argument). For a PR, it uses `gh` to read the PR's base/head commits, title, and description, checks out the PR head into a temporary worktree (if you are in a clone of that repo) or temporary partial clone, reviews it without touching your working tree, and cleans up afterwards. Each review session runs through the `pi` CLI, so it uses whatever models pi is signed in to on that machine.
 
-| Option                               | Meaning                                                                                                                                               |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--pr <ref>`                         | Review a GitHub pull request: number, `owner/repo#number`, or URL. Needs `gh`. Uses the PR title and body as `--context` unless `--context` is given. |
-| `--base <ref>`                       | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`. Cannot be used with `--pr`.     |
-| `--model <id>`, `--thinking <level>` | Passed to pi for every session. Default: pi's own.                                                                                                    |
-| `--no-tools`                         | Review from the diff alone.                                                                                                                           |
-| `--types <list>`                     | What to look for: any of `logic`, `syntax`, `style`, separated by commas. Default: all three. `--types logic` runs one session fewer per unit.        |
-| `--impact <signals\|model>`          | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.               |
-| `--context <text>`                   | What this change is meant to do. Adds Alignment to the rubric when `--impact model` is used.                                                          |
-| `--state <file>`                     | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                       |
-| `--comment`                          | Print the pull request comment (Markdown) instead of terminal text.                                                                                   |
-| `--json`                             | Print the `Result` as JSON.                                                                                                                           |
-| `--min-score <n>`                    | Exit 1 when the score is below `n`.                                                                                                                   |
+| Option                      | Meaning                                                                                                                                               |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--pr <ref>`                | Review a GitHub pull request: number, `owner/repo#number`, or URL. Needs `gh`. Uses the PR title and body as `--context` unless `--context` is given. |
+| `--base <ref>`              | What the change is compared against. Default `origin/HEAD`. The review starts from the merge base of this and `HEAD`. Cannot be used with `--pr`.     |
+| `--model <id>`              | Passed to pi for every session. Default: pi's own.                                                                                                    |
+| `--thinking <level>`        | Thinking level passed to pi. Default: `medium`.                                                                                                       |
+| `--no-tools`                | Review from the diff alone.                                                                                                                           |
+| `--types <list>`            | What to look for: any of `logic`, `syntax`, `style`, or `all`. Default: `logic`. Adding `syntax` or `style` runs one extra session per unit.          |
+| `--impact <signals\|model>` | Also report an [impact level](#impact): how much is at stake if the change is wrong. `signals` costs nothing, `model` adds one session.               |
+| `--context <text>`          | What this change is meant to do. Gives reviewers the stated scope, and adds Alignment to the rubric when `--impact model` is used.                    |
+| `--state <file>`            | Read the last result from this file and write the new one to it, so a re-run reviews only the files that moved.                                       |
+| `--comment`                 | Print the pull request comment (Markdown) instead of terminal text.                                                                                   |
+| `--json`                    | Print the `Result` as JSON.                                                                                                                           |
+| `-v, --verbose`             | Show full second-look confirmations on kept blockers and bodies of syntax/style notes.                                                                |
+| `--min-score <n>`           | Exit 1 when the score is below `n`.                                                                                                                   |
 
 Exit codes: 0 when the review ran, 1 when the score is under `--min-score`, 2 when the review could not run. That includes every session failing, for example when pi is not signed in. With `--json` or `--comment` it also includes nothing to review, and files that changed during the run.
 
@@ -236,7 +238,7 @@ The built-in review needs no setup. It looks for the three kinds of problem Grep
 | `syntax` | The language or one of its libraries used against its contract or documented best practice.                                                                                                                                                | `notes`   | No                      |
 | `style`  | Naming, structure or layout that does not match the code around it.                                                                                                                                                                        | `notes`   | No                      |
 
-Syntax and style findings are notes. They are listed under the findings, they are always P2, they get no second look, and they never change the score, so a 5 keeps meaning that no bug is known. Looking for them is a session of its own so that it takes nothing from the search for bugs. `--types logic` (or `types: ['logic']`) turns the notes off.
+Syntax and style findings are notes, off by default so reviews stay fast and focused on bugs. Pass `--types all` (or `types: ['logic', 'syntax', 'style']`) to include them. Notes are listed under the findings, are always P2, get no second look, and never change the score, so a 5 keeps meaning that no bug is known. Looking for them runs in a separate session so it takes nothing from the search for bugs.
 
 ## How a review runs
 
@@ -374,7 +376,7 @@ interface Result {
 ```ts
 import { toComment, toText } from '@nicknisi/secondlook';
 
-console.log(toText(result)); // for a terminal
+console.log(toText(result, { color: true, width: 100 })); // for a terminal (pass verbose: true for full notes/confirmations)
 await postComment(toComment(result)); // Markdown for a pull request, posted by the host
 ```
 

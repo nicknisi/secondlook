@@ -12,6 +12,7 @@ import {
   type FindingType,
   type Host,
   type Result,
+  type TextOptions,
   type Tool,
   type Usage,
 } from './core.js';
@@ -27,16 +28,17 @@ The review sessions run through the pi CLI, with read-only tools.
                       title and description as --context unless --context is also given
   --base <ref>        What the change is compared against (default: origin/HEAD)
   --model <id>        Model for the sessions, as pi names it (default: pi's own)
-  --thinking <level>  Thinking level for the sessions
+  --thinking <level>  Thinking level for the sessions (default: medium)
   --no-tools          Review from the diff alone, without reading other files
-  --types <list>      What to look for: logic, syntax, style (default: all three).
+  --types <list>      What to look for: logic, syntax, style, or all (default: logic).
                       Only logic findings count toward the score
   --impact <how>      Also say how much is at stake if the change is wrong, 1 to 5.
                       signals: from the diff, by code. model: one more session that can only raise it
-  --context <text>    What this change is meant to do (adds Alignment to --impact model)
+  --context <text>    What this change is meant to do (sets scope, and adds Alignment to --impact model)
   --state <file>      Keep the last result here, so a re-run reviews only what moved
   --comment           Print a pull request comment instead of terminal text
   --json              Print the result as JSON
+  -v, --verbose       Show full second-look confirmations and syntax/style note details
   --min-score <n>     Exit 1 when the score is below n
 
 secondlook threads [--pr <ref>] [--comment | --json] [--min-score <n>]
@@ -48,6 +50,8 @@ head commit. Needs the gh CLI. Without --pr it takes the current branch's pull r
 
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
 const TYPES: readonly FindingType[] = ['logic', 'syntax', 'style'];
+const DEFAULT_TYPES: readonly FindingType[] = ['logic'];
+const DEFAULT_THINKING = 'medium';
 // Flags that undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
 // and filters (external diff, textconv) that can show a changed file as unchanged.
 const DIFF_FLAGS = [
@@ -85,6 +89,10 @@ export interface Deps {
   /** One model session: the prompt in, the final text out. */
   session(session: Session): Promise<{ text: string; usage?: Usage }>;
   write(text: string): void;
+  /** Live progress lines while a review runs (written to stderr on a TTY). */
+  log?(text: string): void;
+  /** Terminal formatting defaults (color and wrap width) when printing plain text. */
+  tty?: Pick<TextOptions, 'color' | 'width'>;
 }
 
 interface PiEvent {
@@ -189,6 +197,8 @@ const run = promisify(execFile);
 
 /** The real git and the real pi, with git run in `cwd`. */
 export function realDeps(cwd: string = process.cwd()): Deps {
+  const noColor = Boolean(process.env['NO_COLOR']);
+  const stderrColor = Boolean(process.stderr.isTTY) && !noColor;
   return {
     cwd,
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
@@ -197,6 +207,13 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     gh: async (args) => (await run('gh', [...args], { cwd, maxBuffer: 1 << 26 })).stdout,
     session: piSession,
     write: (text) => process.stdout.write(`${text}\n`),
+    ...(process.stderr.isTTY
+      ? { log: (text: string) => process.stderr.write(stderrColor ? `\u001b[2m${text}\u001b[0m\n` : `${text}\n`) }
+      : {}),
+    tty: {
+      color: Boolean(process.stdout.isTTY) && !noColor,
+      width: process.stdout.columns ? Math.min(process.stdout.columns, 100) : 100,
+    },
   };
 }
 
@@ -322,6 +339,7 @@ interface Target {
 
 /** Resolve and check out a GitHub pull request into a temporary directory, leaving the caller's working tree untouched. */
 async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
+  deps.log?.(`fetching pull request #${pr.number}${pr.repo ? ` (${pr.repo})` : ''}...`);
   const viewArgs = [
     'pr',
     'view',
@@ -393,6 +411,7 @@ async function preparePr(pr: PrRef, deps: Deps): Promise<Target> {
     }
 
     const diff = await deps.git([...DIFF_FLAGS, base, head], checkout);
+    deps.log?.(`checked out ${head.slice(0, 12)} (${repo}#${pr.number})`);
     return {
       cwd: checkout,
       gitDir: checkout,
@@ -419,6 +438,7 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
       pr: { type: 'string' },
       comment: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
+      verbose: { type: 'boolean', short: 'v', default: false },
       'min-score': { type: 'string' },
     },
   });
@@ -435,7 +455,13 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
   const [owner, name] = pr.repo ? pr.repo.split('/') : ['{owner}', '{repo}'];
   const fields = ['-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${pr.number}`];
   const result = fromThreads(JSON.parse(await deps.gh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, ...fields])));
-  deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+  deps.write(
+    values.json
+      ? JSON.stringify(result, null, 2)
+      : values.comment
+        ? toComment(result)
+        : toText(result, { ...deps.tty, verbose: values.verbose }),
+  );
   return min !== undefined && result.score < min ? 1 : 0;
 }
 
@@ -457,6 +483,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
       state: { type: 'string' },
       comment: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
+      verbose: { type: 'boolean', short: 'v', default: false },
       'min-score': { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
@@ -478,10 +505,15 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   if (pr && values.base !== undefined) throw new Error('--pr and --base cannot be used together');
   const min = minOf(values['min-score']);
 
-  const named = values.types?.split(',').map((type) => type.trim()) ?? TYPES;
+  const named =
+    values.types === undefined
+      ? DEFAULT_TYPES
+      : values.types.trim() === 'all'
+        ? TYPES
+        : values.types.split(',').map((type) => type.trim());
   const types = TYPES.filter((type) => named.includes(type));
   if (types.length !== named.length || types.length === 0) {
-    throw new Error(`--types takes a list of ${TYPES.join(', ')}, not "${values.types}"`);
+    throw new Error(`--types takes a list of ${TYPES.join(', ')} (or all), not "${values.types}"`);
   }
 
   const impact = values.impact;
@@ -535,6 +567,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     const slot = limited(SESSIONS_AT_ONCE);
     const host: Host = {
       tools: values['no-tools'] ? [] : TOOLS,
+      ...(deps.log ? { progress: (text: string) => deps.log?.(text) } : {}),
       run: (request) =>
         slot(() =>
           deps.session({
@@ -542,7 +575,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
             tools: request.tools,
             cwd: target.cwd,
             model: values.model,
-            thinking: values.thinking,
+            thinking: values.thinking ?? DEFAULT_THINKING,
           }),
         ),
       readBase: async (path) => {
@@ -583,7 +616,13 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
     const stale = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
     if (moved && (values.json || values.comment)) throw new Error(stale);
 
-    deps.write(values.json ? JSON.stringify(result, null, 2) : values.comment ? toComment(result) : toText(result));
+    deps.write(
+      values.json
+        ? JSON.stringify(result, null, 2)
+        : values.comment
+          ? toComment(result)
+          : toText(result, { ...deps.tty, verbose: values.verbose }),
+    );
     if (moved) deps.write(`note: ${stale}`);
     if (target.untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
     return min !== undefined && result.score < min ? 1 : 0;
