@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import { inlineMarker } from './format.js';
+import { postInline, postSummary, STICKY_MARKER, type GhRunner } from './post.js';
+import type { Finding, Result } from './types.js';
+
+const DIFF = [
+  'diff --git a/src/a.ts b/src/a.ts',
+  '--- a/src/a.ts',
+  '+++ b/src/a.ts',
+  '@@ -10,3 +10,4 @@',
+  ' const before = 1;',
+  '+const added = 2;',
+  ' const middle = 3;',
+  ' const after = 4;',
+  'diff --git a/src/gone.ts b/src/gone.ts',
+  'deleted file mode 100644',
+  '--- a/src/gone.ts',
+  '+++ /dev/null',
+  '@@ -1,2 +0,0 @@',
+  '-export const old = 1;',
+  '-export const old2 = 2;',
+  '',
+].join('\n');
+
+const finding = (over: Partial<Finding> = {}): Finding => ({
+  priority: 'P1',
+  path: 'src/a.ts',
+  line: 11,
+  title: 'Missing guard',
+  why: 'Throws when input is empty.',
+  lens: 'general',
+  check: 'Line 11 dereferences without checking.',
+  ...over,
+});
+
+const result = (findings: Finding[] = [finding()]): Result => ({
+  version: 1,
+  head: '1111111111111111111111111111111111111111',
+  score: findings.length > 0 ? 3 : 5,
+  findings,
+  dropped: [],
+  coverage: { files: 2, reviewed: 2, cached: 0, failed: [] },
+  files: [],
+  tools: ['read'],
+  sources: [],
+  usage: { ms: 1200, runs: 2, tokens: 0, usd: 0.05 },
+});
+
+describe('postSummary', () => {
+  it('posts a new sticky comment when the viewer has none yet, ignoring spoofed markers from other users', async () => {
+    const calls: { args: readonly string[]; stdin?: string }[] = [];
+    const gh: GhRunner = async (args, stdin) => {
+      calls.push({ args, ...(stdin !== undefined ? { stdin } : {}) });
+      if (args[0] === 'api' && args[1] === 'user') return 'alice\n';
+      if (args.includes('--paginate')) {
+        return JSON.stringify([
+          [{ id: 7, user: { login: 'mallory' }, body: `${STICKY_MARKER}\nspoofed` }],
+          [{ id: 8, user: { login: 'alice' }, body: 'unrelated comment' }],
+        ]);
+      }
+      return JSON.stringify({ html_url: 'https://github.com/o/r/pull/42#issuecomment-99' });
+    };
+
+    const posted = await postSummary({ repo: 'o/r', number: '42' }, result(), gh);
+    expect(posted).toEqual({ mode: 'summary', url: 'https://github.com/o/r/pull/42#issuecomment-99', updated: false });
+    const postCall = calls.at(-1);
+    expect(postCall?.args).toEqual(['api', '-X', 'POST', 'repos/o/r/issues/42/comments', '--input', '-']);
+    const body = (JSON.parse(postCall?.stdin ?? '{}') as { body: string }).body;
+    expect(body.startsWith(`${STICKY_MARKER}\n## Confidence Score: 3/5`)).toBe(true);
+    expect(body).toContain('`[verified]`');
+    expect(body).not.toContain('Second look: Line 11 dereferences');
+  });
+
+  it('updates the viewer latest sticky comment in place on re-runs', async () => {
+    const calls: { args: readonly string[]; stdin?: string }[] = [];
+    const gh: GhRunner = async (args, stdin) => {
+      calls.push({ args, ...(stdin !== undefined ? { stdin } : {}) });
+      if (args[1] === 'user') return 'alice\n';
+      if (args.includes('--paginate')) {
+        return JSON.stringify([
+          { id: 10, user: { login: 'alice' }, body: `${STICKY_MARKER}\nold 1` },
+          { id: 20, user: { login: 'alice' }, body: `${STICKY_MARKER}\nold 2` },
+        ]);
+      }
+      return JSON.stringify({ html_url: 'https://github.com/o/r/pull/42#issuecomment-20' });
+    };
+
+    const posted = await postSummary({ repo: 'o/r', number: '42' }, result([]), gh, { verbose: true });
+    expect(posted).toEqual({ mode: 'summary', url: 'https://github.com/o/r/pull/42#issuecomment-20', updated: true });
+    expect(calls.at(-1)?.args).toEqual(['api', '-X', 'PATCH', 'repos/o/r/issues/comments/20', '--input', '-']);
+  });
+});
+
+describe('postInline', () => {
+  it('posts hunk findings inline, skips already-open duplicates, and puts non-hunk findings in the review body', async () => {
+    const fInHunk = finding({ line: 11, title: 'In hunk bug' });
+    const fDup = finding({ line: 12, title: 'Already open bug' });
+    const fContext = finding({ line: 20, title: 'Outside hunk context bug' });
+    const fDeleted = finding({ path: 'src/gone.ts', line: 1, title: 'Deleted file bug' });
+
+    const calls: { args: readonly string[]; stdin?: string }[] = [];
+    const gh: GhRunner = async (args, stdin) => {
+      calls.push({ args, ...(stdin !== undefined ? { stdin } : {}) });
+      if (args[1] === 'graphql') {
+        return JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    { isResolved: false, comments: { nodes: [{ body: `${inlineMarker(fDup)}\nopen` }] } },
+                    // Resolved threads do not suppress re-posting if the bug returns.
+                    { isResolved: true, comments: { nodes: [{ body: `${inlineMarker(fInHunk)}\nresolved` }] } },
+                  ],
+                },
+              },
+            },
+          },
+        });
+      }
+      return JSON.stringify({ html_url: 'https://github.com/o/r/pull/42#pullrequestreview-77' });
+    };
+
+    const posted = await postInline(
+      { repo: 'o/r', number: '42' },
+      result([fInHunk, fDup, fContext, fDeleted]),
+      DIFF,
+      gh,
+    );
+    expect(posted).toEqual({
+      mode: 'inline',
+      url: 'https://github.com/o/r/pull/42#pullrequestreview-77',
+      posted: 1,
+      skipped: 1,
+      fallback: 2,
+    });
+
+    const reviewCall = calls.at(-1);
+    expect(reviewCall?.args).toEqual(['api', '-X', 'POST', 'repos/o/r/pulls/42/reviews', '--input', '-']);
+    const payload = JSON.parse(reviewCall?.stdin ?? '{}') as {
+      commit_id: string;
+      event: string;
+      body: string;
+      comments: { path: string; line: number; side: string; body: string }[];
+    };
+    expect(payload.commit_id).toBe('1111111111111111111111111111111111111111');
+    expect(payload.event).toBe('COMMENT');
+    expect(payload.comments).toHaveLength(1);
+    expect(payload.comments[0]).toMatchObject({ path: 'src/a.ts', line: 11, side: 'RIGHT' });
+    expect(payload.comments[0]?.body).toContain(inlineMarker(fInHunk));
+    expect(payload.comments[0]?.body).toContain('**P1** `[verified]` **In hunk bug**');
+    // Fallback findings appear in the review summary body; inline findings do not duplicate there.
+    expect(payload.body).toContain('Posted 1 inline comment. Skipped 1 already-open thread.');
+    expect(payload.body).toContain('Outside hunk context bug');
+    expect(payload.body).toContain('Deleted file bug');
+    expect(payload.body).not.toContain('In hunk bug');
+  });
+});

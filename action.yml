@@ -13,6 +13,12 @@ inputs:
   model:
     description: Model for the review sessions, as pi names it. Empty uses pi's default
     default: ''
+  thinking:
+    description: Thinking level for the review sessions (default in CLI is medium)
+    default: ''
+  types:
+    description: Finding types to look for (logic, syntax, style, or all; default in CLI is logic)
+    default: ''
   min-score:
     description: Fail the job when the score is below this. Empty never fails it
     default: ''
@@ -20,7 +26,7 @@ inputs:
     description: Also say how much is at stake if the change is wrong. signals is free, model adds one session. Empty leaves it out
     default: ''
   context:
-    description: What the pull request is meant to do, for Alignment when impact is model. Defaults to the pull request title and description
+    description: What the pull request is meant to do (sets reviewer scope, and adds Alignment when impact is model). Defaults to the pull request title and description
     default: ''
   command:
     description: How to start secondlook. Point it at an installed copy to skip npx
@@ -39,6 +45,8 @@ runs:
         PR: ${{ inputs.pr }}
         BASE: ${{ inputs.base }}
         MODEL: ${{ inputs.model }}
+        THINKING: ${{ inputs.thinking }}
+        TYPES: ${{ inputs.types }}
         MIN_SCORE: ${{ inputs.min-score }}
         IMPACT: ${{ inputs.impact }}
         CONTEXT: ${{ inputs.context }}

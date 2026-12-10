@@ -17,20 +17,20 @@ case "${SOURCE:-review}" in
     : "${BASE:?no base to compare against}"
     args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
     [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
+    [ -z "${THINKING:-}" ] || args+=(--thinking "$THINKING")
+    [ -z "${TYPES:-}" ] || args+=(--types "$TYPES")
     [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
     [ -z "${IMPACT:-}" ] || args+=(--impact "$IMPACT")
-    if [ "${IMPACT:-}" = "model" ]; then
-      context="${CONTEXT:-}"
-      if [ -z "$context" ]; then
-        if [ -n "${PR_TITLE:-}" ] && [ -n "${PR_BODY:-}" ]; then
-          context="${PR_TITLE}"$'\n\n'"${PR_BODY}"
-        else
-          context="${PR_TITLE:-}${PR_BODY:-}"
-        fi
+    context="${CONTEXT:-}"
+    if [ -z "$context" ]; then
+      if [ -n "${PR_TITLE:-}" ] && [ -n "${PR_BODY:-}" ]; then
+        context="${PR_TITLE}"$'\n\n'"${PR_BODY}"
+      else
+        context="${PR_TITLE:-}${PR_BODY:-}"
       fi
-      # `--context=...` keeps a title or body starting with `-` from looking like another option to parseArgs.
-      [ -z "$context" ] || args+=("--context=$context")
     fi
+    # `--context=...` keeps a title or body starting with `-` from looking like another option to parseArgs.
+    [ -z "$context" ] || args+=("--context=$context")
     # COMMAND is split on spaces on purpose: it is a command line written in the workflow file.
     # It runs without the workflow token: the review reads files a pull request can change, and what it writes is posted below.
     # shellcheck disable=SC2086

@@ -94,17 +94,23 @@ exit "\${FAKE_STATUS:-0}"
     expect(await posted).toContain('--min-score 5');
   });
 
-  it('passes the model and the impact setting through', async () => {
-    const { posted } = run({ MODEL: 'some/model', IMPACT: 'signals', PR_TITLE: 'Ignored for signals' });
+  it('passes model, thinking, types, impact, and PR context through even without impact=model', async () => {
+    const { posted } = run({
+      MODEL: 'some/model',
+      THINKING: 'high',
+      TYPES: 'all',
+      IMPACT: 'signals',
+      PR_TITLE: 'Dev preview prototype',
+    });
     const body = await posted;
-    expect(body).toContain('--model some/model --impact signals');
-    expect(body).not.toContain('--context');
+    expect(body).toContain(
+      '--model some/model --thinking high --types all --impact signals --context=Dev preview prototype',
+    );
   });
 
-  it('passes the pull request title and body as --context when impact is model, without expanding shell syntax', async () => {
+  it('passes the pull request title and body as --context without expanding shell syntax, and honors explicit CONTEXT', async () => {
     const marker = join(dir, 'ran');
     const { posted } = run({
-      IMPACT: 'model',
       PR_TITLE: '- Fix auth $(touch "' + marker + '")',
       PR_BODY: 'Details with `backticks` and "quotes"',
     });

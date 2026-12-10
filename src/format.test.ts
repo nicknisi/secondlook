@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { toComment, toText } from './format.js';
+import { inlineMarker, toComment, toInlineBody, toText } from './format.js';
 import type { Finding, Result } from './types.js';
 
 const finding = (over: Partial<Finding> = {}): Finding => ({
@@ -158,6 +158,30 @@ describe('toComment', () => {
     const body = toComment(result());
     expect(body).toContain('No findings.');
     expect(body).not.toContain('| --- |');
+  });
+
+  it('marks confirmed blockers [verified] concisely by default and shows full second-look text when downgraded or verbose', () => {
+    const sample = result({
+      score: 3,
+      findings: [
+        finding({ check: 'Line 12 proves it.' }),
+        finding({ priority: 'P2', line: 20, was: 'P1', check: 'Handled upstream.' }),
+      ],
+    });
+    const compact = toComment(sample);
+    expect(compact).toContain('**Order is lost** `[verified]`');
+    expect(compact).not.toContain('Second look: Line 12 proves it.');
+    expect(compact).toContain(
+      '**Order is lost** (was P1)<br>The queue is cleared first.<br>Second look: Handled upstream.',
+    );
+
+    const verbose = toComment(sample, { verbose: true });
+    expect(verbose).toContain('Second look: Line 12 proves it.');
+
+    const inline = toInlineBody(sample.findings[0]!);
+    expect(inline).toContain(inlineMarker(sample.findings[0]!));
+    expect(inline).toContain('**P1** `[verified]` **Order is lost**');
+    expect(inline).not.toContain('Second look:');
   });
 
   it('lists failed sessions and what was set aside', () => {
