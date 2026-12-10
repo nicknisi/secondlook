@@ -105,8 +105,49 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     return `\u001b[${bold ? '1;' : ''}38;2;${r};${g};${b}m${text}\u001b[0m`;
   };
   const scoreCode = result.score === 5 ? '1;32' : result.score === 4 ? '1;36' : result.score === 3 ? '1;33' : '1;31';
+  const scoreVibe =
+    result.score === 5
+      ? 'ship it'
+      : result.score === 4
+        ? 'minor nits'
+        : result.score === 3
+          ? 'hold up'
+          : result.score === 2
+            ? 'needs fixes'
+            : 'hard stop';
   const priorityCode = (priority: Finding['priority']): string =>
     priority === 'P0' ? '1;31' : priority === 'P1' ? '1;33' : '36';
+
+  /** Expressive mascot face that reacts to the current finding or action. */
+  const mascotFace = (current: Finding | undefined): string => {
+    let face = '(◑_◑)';
+    let eyeRgb: readonly [number, number, number] = [224, 242, 254];
+    if (busy) {
+      face = '(◉_◉)';
+      eyeRgb = [56, 189, 248];
+    } else if (status?.kind === 'ok') {
+      face = '(⌐■_■)';
+      eyeRgb = [74, 222, 128];
+    } else if (status?.kind === 'err') {
+      face = '(×_×)';
+      eyeRgb = [248, 113, 113];
+    } else if (pendingPost) {
+      face = '(•_•)?';
+      eyeRgb = [250, 204, 21];
+    } else if (showHelp) {
+      face = '(•_•)?';
+      eyeRgb = [56, 189, 248];
+    } else if (current && counts(current) && current.priority !== 'P2') {
+      face = '(ಠ_ಠ)';
+      eyeRgb = current.priority === 'P0' ? [248, 113, 113] : [250, 204, 21];
+    } else if (current?.was) {
+      face = '(◔_◔)';
+      eyeRgb = [148, 163, 184];
+    }
+    if (!io.color) return face;
+    if (!io.truecolor) return paint('1;36', face);
+    return rgb(eyeRgb[0], eyeRgb[1], eyeRgb[2], face, true);
+  };
 
   const detailLinesFor = (finding: Finding, cols: number): string[] => {
     const out: string[] = [];
@@ -133,14 +174,20 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const file = byPath.get(finding.path);
     const snippet = file ? diffSnippet(file, finding.line, 4) : [];
     if (snippet.length > 0) {
+      const boxWidth = Math.max(24, Math.min(width - 2, 92));
+      const label = ` diff: ${clip(oneLine(finding.path), Math.max(10, boxWidth - 12))} `;
+      const topFill = '─'.repeat(Math.max(1, boxWidth - label.length - 3));
+      const frameColor = (text: string): string => (io.truecolor ? rgb(71, 85, 105, text) : paint('2', text));
       out.push('');
-      out.push(paint('2', `  diff (${clip(oneLine(finding.path), Math.max(10, width - 10))})`));
+      out.push(`  ${frameColor(`╭─${label}${topFill}╮`)}`);
       for (const row of snippet) {
-        const num = String(row.newLine ?? row.oldLine ?? '').padStart(5);
-        const marker = row.isTarget ? (io.color ? rgb(56, 189, 248, '>', true) : '>') : ' ';
+        const num = String(row.newLine ?? row.oldLine ?? '').padStart(4);
+        const marker = row.isTarget ? (io.color ? rgb(56, 189, 248, '▸', true) : '>') : ' ';
         const sigil = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
-        const code = clip(row.text.replace(/\t/g, '  '), Math.max(10, width - 12));
-        const body = `${sigil} ${code}`;
+        const codeBudget = Math.max(8, boxWidth - 13);
+        const rawCode = clip(row.text.replace(/\t/g, '  '), codeBudget);
+        const pad = ' '.repeat(Math.max(0, codeBudget - [...rawCode].length));
+        const body = `${sigil} ${rawCode}${pad}`;
         const styledBody =
           row.kind === 'add'
             ? paint('32', body)
@@ -149,8 +196,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
               : row.isTarget
                 ? paint('1', body)
                 : paint('2', body);
-        out.push(`  ${marker} ${paint('2', num)} ${styledBody}`);
+        out.push(`  ${frameColor('│')} ${marker} ${paint('2', num)} ${styledBody} ${frameColor('│')}`);
       }
+      out.push(`  ${frameColor(`╰${'─'.repeat(boxWidth - 2)}╯`)}`);
     }
     return out;
   };
@@ -185,10 +233,12 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const rows = Math.max(14, rawRows);
     const rule = paint('2', '─'.repeat(cols));
 
-    const brand = io.truecolor
-      ? `${rgb(129, 140, 248, '(')}${rgb(224, 242, 254, '◑')}${rgb(129, 140, 248, '_')}${rgb(224, 242, 254, '◑')}${rgb(129, 140, 248, ')')} ${rgb(248, 250, 252, 'second', true)}${rgb(56, 189, 248, 'look', true)}`
-      : `${paint('36', '(◑_◑)')} ${paint('1', 'second')}${paint('1;36', 'look')}`;
-    const score = paint(scoreCode, `${result.score}/5`);
+    const current = items[cursor];
+    const wordmark = io.truecolor
+      ? `${rgb(248, 250, 252, 'second', true)}${rgb(56, 189, 248, 'look', true)}`
+      : `${paint('1', 'second')}${paint('1;36', 'look')}`;
+    const brand = `${mascotFace(current)} ${wordmark}`;
+    const score = `${paint(scoreCode, `${result.score}/5`)} ${paint('2', scoreVibe)}`;
     const metaPlain = [
       short(result.head),
       prLabel,
@@ -197,7 +247,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     ]
       .filter(Boolean)
       .join(' · ');
-    const header = `  ${brand}  ${score}  ${paint('2', clip(metaPlain, Math.max(12, cols - 28)))}`;
+    const header = `  ${brand}  ${score}  ${paint('2', clip(metaPlain, Math.max(12, cols - 38)))}`;
 
     // Reserve: 2 header lines + 1 mid rule + 1 bottom rule + 2 footer/status lines = 6 fixed lines.
     const available = Math.max(6, rows - 6);
@@ -221,13 +271,20 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       const badge = paint(priorityCode(item.priority), badgeText.padEnd(6));
       const where = `${oneLine(item.path)}:${item.line}`;
       const suffix = item.was ? ` (was ${item.was})` : item.check ? ' [verified]' : '';
-      const plainBudget = Math.max(14, cols - (onPost ? 17 : 13));
+      const plainBudget = Math.max(14, cols - (onPost ? 18 : 14));
       const summary = clip(`${where}  ${oneLine(item.title)}${suffix}`, plainBudget);
-      const line = `  ${pointer} ${box}${badge} ${isActive ? paint('1', summary) : summary}`;
-      listRows.push(line);
+      const rawLine = `  ${pointer} ${box}${badge} ${isActive ? paint('1', summary) : summary}`;
+      if (isActive && io.truecolor) {
+        const visibleLen = 4 + (onPost ? 4 : 0) + 7 + [...summary].length;
+        const padRight = ' '.repeat(Math.max(0, cols - visibleLen));
+        // Re-apply row background after inner resets so the highlight bar stays continuous across the row.
+        const bg = '\u001b[48;2;30;41;59m';
+        listRows.push(`${bg}${rawLine.replaceAll('\u001b[0m', `\u001b[0m${bg}`)}${padRight}\u001b[0m`);
+      } else {
+        listRows.push(rawLine);
+      }
     }
 
-    const current = items[cursor];
     const allDetail = showHelp
       ? helpLines(cols)
       : current

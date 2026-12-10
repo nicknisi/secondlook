@@ -88,15 +88,18 @@ describe('runTui', () => {
 
     expect(writes[0]).toContain('\u001b[?1049h');
     const firstFrame = stripAnsi(writes[1] ?? '');
-    expect(firstFrame).toContain('(◑_◑) secondlook');
+    expect(firstFrame).toContain('(ಠ_ಠ) secondlook');
+    expect(firstFrame).toContain('3/5 hold up');
     expect(firstFrame).toContain('Missing null guard');
     expect(firstFrame).toContain('Line 11 accesses payload.id directly.');
-    expect(firstFrame).toContain('>    11 + const added = 2;');
+    expect(firstFrame).toContain('╭─ diff: src/a.ts');
+    expect(firstFrame).toContain('▸   11 + const added = 2;');
     expect(firstFrame).toContain('1/2 checked [x] for inline PR comments on o/r#42');
     expect(firstFrame).toContain('[ ] style  src/a.ts:12');
 
     // Toggle help view with `?` and dismiss with `Esc`.
     sendKey?.('?');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('(•_•)? secondlook');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain('Keyboard shortcuts');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain('Post ONLY the [x] checked findings');
     sendKey?.('\u001b');
@@ -104,6 +107,7 @@ describe('runTui', () => {
 
     // Move down to the style note, check it with Space, press `i`, cancel with `n`, then confirm with `y`.
     sendKey?.('j');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('(◑_◑) secondlook');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain('Prefer camelCase');
     sendKey?.(' ');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain('2/2 checked [x]');
@@ -119,6 +123,7 @@ describe('runTui', () => {
     sendKey?.('y');
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(postedCalls).toEqual([{ mode: 'inline', titles: ['Missing null guard', 'Prefer camelCase'] }]);
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('(⌐■_■) secondlook');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain(
       '✓ posted 2 inline: https://github.com/o/r/pull/42#pullrequestreview-2',
     );

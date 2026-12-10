@@ -82,17 +82,29 @@ function shimmer(text: string, tick: number, truecolor: boolean, color: boolean)
   return `${out}\u001b[0m`;
 }
 
+/** Eyes on the rail that track the comet left/right and blink briefly every ~3 seconds. */
+function trackingEyes(phasePos: number, tick: number, truecolor: boolean, color: boolean): string {
+  const blinking = tick % 48 >= 46;
+  const eye = blinking ? '-' : phasePos < 0.35 ? '◐' : phasePos > 0.65 ? '◑' : '◔';
+  const raw = `(${eye}_${eye})`;
+  if (!color) return raw;
+  if (!truecolor) return `\u001b[36m${raw}\u001b[0m`;
+  return `${fgRgb(INDIGO, '(')}${fgRgb(blinking ? SLATE : ICE, eye)}${fgRgb(INDIGO, '_')}${fgRgb(blinking ? SLATE : ICE, eye)}${fgRgb(INDIGO, ')')}`;
+}
+
 /** A 28-cell hair-thin rail with a glowing cosine-eased comet gliding smoothly back and forth. */
 function cometRail(tick: number, width: number, truecolor: boolean, color: boolean): string {
-  const len = Math.max(8, Math.min(RAIL_WIDTH, width));
-  // Smooth bounce between 0 and len - 1 using cosine easing.
-  const center = ((1 - Math.cos(tick * 0.14)) / 2) * (len - 1);
+  const len = Math.max(8, Math.min(RAIL_WIDTH, width - 8));
+  // Smooth bounce between 0 and 1 using cosine easing.
+  const unitPos = (1 - Math.cos(tick * 0.14)) / 2;
+  const center = unitPos * (len - 1);
+  const eyes = trackingEyes(unitPos, tick, truecolor, color);
   if (!color) {
     let plain = '';
     for (let i = 0; i < len; i++) {
       plain += Math.abs(i - center) < 2.2 ? '━' : '─';
     }
-    return plain;
+    return `${eyes}  ${plain}`;
   }
   if (!truecolor) {
     let ansi = '';
@@ -100,7 +112,7 @@ function cometRail(tick: number, width: number, truecolor: boolean, color: boole
       const d = Math.abs(i - center);
       ansi += d < 2.2 ? '\u001b[36m━\u001b[0m' : '\u001b[2m─\u001b[0m';
     }
-    return ansi;
+    return `${eyes}  ${ansi}`;
   }
   const accent = accentAt(tick / 45);
   let out = '';
@@ -116,7 +128,7 @@ function cometRail(tick: number, width: number, truecolor: boolean, color: boole
       out += `\u001b[38;2;${RAIL_DIM[0]};${RAIL_DIM[1]};${RAIL_DIM[2]}m─`;
     }
   }
-  return `${out}\u001b[0m`;
+  return `${eyes}  ${out}\u001b[0m`;
 }
 
 export interface SpinnerIO {
