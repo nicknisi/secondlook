@@ -1,0 +1,119 @@
+---
+title: Quickstart
+description: Install secondlook and run your first verified code review on a local branch or GitHub pull request.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+import BrandBanner from '../../../components/BrandBanner.astro';
+
+<BrandBanner />
+
+**secondlook** reviews a branch or GitHub pull request through read-only model sessions, runs a second pass to verify every blocking finding against the actual code, and scores the change from 1 to 5.
+
+It always runs a built-in bug review and automatically picks up the rules your repository already has: `AGENTS.md`, `CLAUDE.md`, `.greptile/`, and `.coderabbit.yaml`. No extra config folder required.
+
+## Install
+
+<Tabs>
+  <TabItem label="npm">
+    ```bash
+    npm install -g @nicknisi/secondlook
+    ```
+  </TabItem>
+  <TabItem label="mise">
+    ```bash
+    mise use -g npm:@nicknisi/secondlook
+    ```
+  </TabItem>
+  <TabItem label="pi">
+    ```bash
+    pi install npm:@nicknisi/secondlook
+    ```
+  </TabItem>
+  <TabItem label="Library">
+    ```bash
+    pnpm add @nicknisi/secondlook
+    ```
+  </TabItem>
+</Tabs>
+
+Installing globally registers both `secondlook` and the shorthand alias `sl`.
+
+### Requirements
+
+- **Node.js >= 22**
+- **[`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)** signed in to your model provider (used by the standalone CLI and Pi extension; not imported by the TypeScript library)
+- **[`gh`](https://cli.github.com/)** authenticated with GitHub (needed only for `--pr`, `--post`, `--inline`, and `secondlook threads`)
+- **macOS or Linux** for the CLI (Windows installs `pi` as `pi.cmd`). The TypeScript library has no OS limit.
+
+## Run your first review
+
+### Review the current branch
+
+Run `secondlook` (or `sl`) inside any git repository to open the stateful TUI for your branch (including tracked uncommitted edits) compared against `origin/HEAD`:
+
+```bash
+sl
+```
+
+If a saved review already exists under `.git/secondlook/`, `sl` opens it immediately with zero model calls and tells you if files changed since. Otherwise it runs a live review right inside the TUI.
+
+To force a fresh run from the command line, compare against another base, or run without the TUI:
+
+```bash
+sl review --base main     # run an incremental review against main
+sl review --fresh         # ignore file cache and re-review everything
+sl --plain                # print plain terminal output instead of the TUI
+```
+
+### Check status, fix findings, or post later (0 model calls)
+
+Because every run saves state under `.git/secondlook/`, follow-up commands work without spending more tokens:
+
+```bash
+sl status                 # saved score, staleness, triage counts, and last post
+sl fix                    # launch interactive pi seeded with open findings
+sl fix 1 --editor         # open finding #1 at file:line in $VISUAL / $EDITOR
+sl post                   # upsert one sticky summary comment from saved state
+sl post inline            # post open findings as inline PR threads + summary
+```
+
+### Review a GitHub pull request
+
+Pass a PR number, `owner/repo#number`, or full GitHub URL. secondlook checks the PR head out into a temporary worktree or partial clone and cleans it up afterwards, leaving your working tree untouched:
+
+```bash
+secondlook 42
+secondlook owner/repo#42
+secondlook https://github.com/owner/repo/pull/42
+```
+
+When reviewing a PR, the PR title and description are automatically passed as `--context` unless you override it.
+
+### Post results to the PR
+
+```bash
+# Upsert one sticky summary comment on PR #42
+secondlook --pr 42 --post
+
+# Post hunk findings as inline review threads (deduped on re-runs) + summary
+secondlook --pr 42 --inline
+```
+
+### Score CodeRabbit threads with no model
+
+```bash
+secondlook threads --pr 42
+```
+
+## What happens next
+
+- **On an interactive TTY:** `sl` opens the stateful TUI immediately (including on clean 5/5 results). If no review is saved yet, it runs live inside the TUI with a stage checklist and OSC 9;4 terminal tab progress. From there you can filter (`All` / `Open` / `Handled`), inspect diff snippets and second-look proof, triage (`d` dismiss / `m` done), fix with `pi` (`f`) or `$EDITOR` (`e`), copy a fix prompt (`c`), re-review incrementally (`r`), or post straight to GitHub (`s` / `i`).
+- **Non-interactive (`--plain`, `--json`, `--comment`, `--post`):** Runs headlessly, saves state under `.git/secondlook/`, and writes directly to stdout.
+
+## Four ways to use secondlook
+
+1. [CLI & Interactive TUI](/guides/cli-and-tui/) for local branch and PR reviews from your terminal.
+2. [Pi Integration](/guides/pi-integration/) for `/review` and the `secondlook` tool inside pi sessions.
+3. [GitHub Action](/guides/github-action/) for automated PR comments on self-hosted runners (or `ubuntu-latest` for CodeRabbit threads).
+4. [TypeScript Library](/reference/library/) to embed the host-free `review()` engine into your own tooling.

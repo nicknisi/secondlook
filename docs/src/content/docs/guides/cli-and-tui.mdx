@@ -1,0 +1,104 @@
+---
+title: CLI & Interactive TUI
+description: Use secondlook (or sl) as a stateful multi-stage TUI to review, triage, fix with pi or $EDITOR, re-review incrementally, and post to GitHub PRs.
+---
+
+import TuiMock from '../../../components/TuiMock.astro';
+
+Installing `@nicknisi/secondlook` registers both `secondlook` and its shorthand alias `sl`. Both commands are identical.
+
+On an interactive terminal, running `sl` opens the stateful TUI immediately (unless `--plain`, `--json`, `--comment`, or `--post` is set) - including on clean 5/5 results and empty diffs.
+
+<TuiMock />
+
+## Resume-or-run workflow
+
+Every review automatically saves its state under `<git-common-dir>/secondlook/` (resolved via `git rev-parse --git-common-dir`), keyed by branch + base ref or PR target. It works across git worktrees and never shows up in `git status`.
+
+- **Saved review exists:** Running `sl` opens the TUI immediately with **zero model calls**, restoring your last score, diff snippets, local triage (`open`, `dismissed`, `addressed`), and PR post history.
+- **Live staleness detection:** If tracked files changed since the last review, the header switches from `✓ synced` to an amber banner (`⚠ N files changed since last review · press r to re-review incrementally, R for full`).
+- **No saved review yet:** The TUI starts a live review right inside the workspace with an animated tracking-eyes progress rail, per-stage checklist, and OSC 9;4 terminal tab progress.
+
+## Responsive TUI layout
+
+- **3-row header:**
+  1. Reactive mascot, wordmark, target branch/PR, 5-pip score meter (`●●●○○ 3/5 hold up`), impact badge, and synced/stale indicator.
+  2. Filter tabs (`1 All`, `2 Open`, `3 Handled`), severity breakdown (`P0`/`P1`/`P2`/notes), selection count, commit SHA, relative age, and session cost.
+  3. Hairline divider, or the amber staleness banner when local files moved.
+- **Wide terminals (`cols >= 100`):** Two framed panes side by side - a Findings list on the left (2-line cards with `[x]` checkboxes and a border scroll thumb) and an Inspector pane on the right (priority, verified, triage, and posted pills, title, `path:line`, explanation, `┃ Second Look` proof bar, and a tinted diff context box with a `▸` target marker).
+- **Compact terminals (`cols < 100`):** Automatically stacks the list above the inspector. Clean 5/5 reviews and empty diffs render a centered workspace summary card.
+- **Modals:** `?` opens a centered Keyboard Shortcuts card; `s` and `i` open a centered PR posting confirmation modal showing the target PR and checked finding titles.
+
+## TUI keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or `↑` / `↓` | Move between findings |
+| `g` / `G` (or `Home` / `End`) | Jump to the first or last finding |
+| `PgUp` / `PgDn`, `Ctrl-u` / `Ctrl-d`, `J` / `K` | Scroll the inspector pane |
+| `Tab` or `1` / `2` / `3` | Filter findings: `All`, `Open`, or `Handled` (`dismissed` + `addressed`) |
+| `Space` / `a` | Toggle `[x]` selection on the current finding, or all findings in the active filter (defaults to open `logic` findings) |
+| `d` | Toggle `dismissed` on the highlighted finding (saved immediately to `.git/secondlook/`) |
+| `m` | Toggle `addressed` (done) on the highlighted finding (saved immediately) |
+| `f` | Suspend the TUI and launch an interactive `pi` session seeded with checked (or highlighted) findings; resumes and refreshes staleness on exit (local branches only) |
+| `e` | Suspend the TUI and open the highlighted finding at `file:line` in `$VISUAL` / `$EDITOR` (with native jump flags for VS Code, Cursor, Zed, Vim/Neovim, Helix, etc.); resumes and refreshes staleness on exit (local branches only) |
+| `c` | Copy a structured fix prompt for checked (or highlighted) findings to the system clipboard (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip`) |
+| `s` / `i` | Post one sticky summary comment (`s`) or `[x]` checked inline PR review threads (`i`) after confirmation |
+| `r` / `R` | Re-run an incremental review (`r`) or a full uncached review (`R`) inside the TUI |
+| `?` | Toggle the Keyboard Shortcuts modal |
+| `q` / `Esc` | Close an open modal, or quit the TUI and print a concise summary to terminal scrollback |
+
+:::note
+Local triage survives re-runs intelligently: `dismissed` stays dismissed if a re-run still flags the same finding, while `addressed` resets to `open` if the issue is still present after your fix. `posted` fingerprints persist for still-present findings.
+:::
+
+## Stateful CLI subcommands
+
+You can also drive the exact same saved workspace from non-interactive commands without spending extra model tokens:
+
+```bash
+# Open stateful TUI (resumes saved review, or runs live if none exists)
+sl
+sl 42
+
+# Force a review run right now (incremental by default; --fresh ignores file cache)
+sl review
+sl review --fresh
+sl review --base main --impact signals
+
+# Check saved score, staleness, triage counts, and last PR post (0 model calls)
+sl status
+sl status --json
+
+# Address open saved findings without re-running a review (0 model calls)
+sl fix                  # launch interactive pi with all open logic findings
+sl fix 1                # launch pi for finding #1 (1-based)
+sl fix --copy           # copy structured fix prompt to clipboard
+sl fix --print          # print structured fix prompt to stdout
+sl fix 1 --editor       # open finding #1 at file:line in $VISUAL / $EDITOR
+
+# Post the last saved review to GitHub without calling a model
+sl post                 # upsert sticky summary comment
+sl post inline          # post open logic findings as inline PR threads + summary
+sl post --inline --all  # include syntax/style notes as well
+```
+
+## Non-interactive output and pipes
+
+Pass `--plain`, `--comment`, `--json`, or `--post` to skip the TUI and run headlessly (while still auto-saving state to `.git/secondlook/`):
+
+```bash
+# Print plain terminal report directly
+sl --plain --verbose
+
+# Emit GitHub-safe Markdown PR comment
+sl --comment
+
+# Emit full structured Result JSON
+sl --json
+
+# Fail with exit code 1 if score is below 5
+sl review --plain --min-score 5
+```
+
+See [CLI Flags & Exit Codes](/reference/cli/) for every subcommand flag and exit code.

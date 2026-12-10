@@ -1,0 +1,333 @@
+---
+interface Props {
+  mode?: 'summary' | 'inline';
+  author?: string;
+}
+const { mode = 'summary', author = 'nicknisi' } = Astro.props;
+---
+
+{
+  mode === 'summary' ? (
+    <figure class="gh-mock not-content" aria-label="Example GitHub sticky summary comment posted by secondlook">
+      <div class="gh-header">
+        <div class="gh-author">
+          <img src="/logo.svg" alt="" width="24" height="14" class="gh-avatar" />
+          <strong>{author}</strong>
+          <span class="gh-meta">commented &middot; updated in place via <code>&lt;!-- secondlook --&gt;</code></span>
+        </div>
+        <span class="gh-badge">Sticky Comment</span>
+      </div>
+      <div class="gh-body">
+        <div class="gh-h2">Confidence Score: 3/5</div>
+        <div class="gh-sub">Last reviewed commit: <code>a7c550d2b4e19c3e80f1d2a4b6c8e0f123456789</code></div>
+        <p class="gh-p">1 blocking finding. 4 of 4 files reviewed.</p>
+
+        <div class="gh-impact">
+          <strong>Impact: 4/5 (high).</strong>
+          <ul>
+            <li><code>sensitive-area</code>: src/auth/session.ts</li>
+            <li><code>no-test-change</code>: 2 source files changed, no test file</li>
+          </ul>
+        </div>
+
+        <div class="gh-table-wrap">
+          <table class="gh-table">
+            <thead>
+              <tr>
+                <th></th>
+                <th>Where</th>
+                <th>Finding</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong class="sev-p1">P1</strong></td>
+                <td><code>src/auth/session.ts:84</code></td>
+                <td>
+                  <strong>Expired refresh tokens accepted on null expiry</strong> <code class="tag-verified">[verified]</code>
+                  <br />
+                  <code>expiresAt</code> is optional on legacy rows, so <code>row.expiresAt &lt; now</code> is skipped and a fresh token is issued.
+                </td>
+              </tr>
+              <tr>
+                <td><span class="sev-p2">P2</span></td>
+                <td><code>src/auth/session.ts:112</code></td>
+                <td>
+                  <strong>Retry loop lacks upper bound on backoff</strong> <span class="tag-was">(was P1)</span>
+                  <br />
+                  Backoff doubles per attempt without an explicit cap.
+                  <br />
+                  <span class="tag-check">Second look: caller caps attempts at 3 on line 19, so delay stays under 4s.</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="gh-details">&#9656; 1 note on syntax and style, not counted in the score</div>
+        <div class="gh-footer">Rules from: AGENTS.md, .greptile/config.json</div>
+      </div>
+    </figure>
+  ) : (
+    <figure class="gh-mock not-content" aria-label="Example GitHub inline PR review thread posted by secondlook">
+      <div class="gh-header">
+        <div class="gh-author">
+          <code>src/auth/session.ts</code>
+          <span class="gh-meta">diff hunk &middot; <code>side: &quot;RIGHT&quot;</code></span>
+        </div>
+        <span class="gh-badge">Inline Thread</span>
+      </div>
+      <div class="gh-diff">
+        <div class="diff-row ctx"><span class="ln">82</span><span>  const row = await sessions.find(id);</span></div>
+        <div class="diff-row del"><span class="ln">83</span><span>- if (!row || row.expiresAt &lt; now) return null;</span></div>
+        <div class="diff-row add"><span class="ln">84</span><span>+ if (!row || (row.expiresAt &amp;&amp; row.expiresAt &lt; now)) return null;</span></div>
+      </div>
+      <div class="gh-inline-card">
+        <div class="gh-inline-head">
+          <img src="/logo.svg" alt="" width="22" height="13" class="gh-avatar" />
+          <strong>{author}</strong>
+          <span class="gh-meta">left an inline comment</span>
+          <span class="gh-dedupe">deduped via <code>&lt;!-- secondlook:8f3a9c21e04b --&gt;</code></span>
+        </div>
+        <div class="gh-inline-body">
+          <p>
+            <strong class="sev-p1">P1</strong> <code class="tag-verified">[verified]</code>{' '}
+            <strong>Expired refresh tokens accepted when clock skew check skips null expiry</strong>
+          </p>
+          <p class="gh-p">
+            <code>expiresAt</code> is optional on legacy rows, so guarding with <code>row.expiresAt &amp;&amp;</code> lets
+            missing timestamps bypass expiration and issue a new session.
+          </p>
+        </div>
+      </div>
+    </figure>
+  )
+}
+
+<style>
+  .gh-mock {
+    margin: 1.5rem 0;
+    border-radius: 0.75rem;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-black);
+    overflow: hidden;
+    font-size: 0.86rem;
+    line-height: 1.5;
+  }
+
+  .gh-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.65rem 1rem;
+    background: var(--sl-color-gray-6);
+    border-bottom: 1px solid var(--sl-color-gray-5);
+  }
+
+  .gh-author {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    color: var(--sl-color-white);
+  }
+
+  .gh-avatar {
+    display: inline-block;
+    vertical-align: middle;
+  }
+
+  .gh-meta {
+    color: var(--sl-color-gray-3);
+    font-size: 0.78rem;
+  }
+
+  .gh-badge {
+    font-family: var(--sl-font-mono);
+    font-size: 0.72rem;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid var(--sl-color-gray-5);
+    color: var(--sl-color-accent-high);
+    background: var(--sl-color-black);
+  }
+
+  .gh-body {
+    padding: 1rem 1.15rem;
+    color: var(--sl-color-gray-2);
+  }
+
+  .gh-h2 {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--sl-color-white);
+    padding-bottom: 0.35rem;
+    border-bottom: 1px solid var(--sl-color-gray-5);
+    margin-bottom: 0.35rem;
+  }
+
+  .gh-sub {
+    font-size: 0.75rem;
+    color: var(--sl-color-gray-3);
+    margin-bottom: 0.7rem;
+    word-break: break-all;
+  }
+
+  .gh-p {
+    margin: 0.4rem 0 0.75rem;
+  }
+
+  .gh-impact {
+    padding: 0.6rem 0.8rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--sl-color-gray-5);
+    background: var(--sl-color-gray-6);
+    margin-bottom: 0.85rem;
+  }
+
+  .gh-impact strong {
+    color: var(--sl-color-white);
+  }
+
+  .gh-impact ul {
+    margin: 0.35rem 0 0;
+    padding-left: 1.2rem;
+  }
+
+  .gh-impact li {
+    margin: 0.15rem 0;
+  }
+
+  .gh-table-wrap {
+    overflow-x: auto;
+    margin-bottom: 0.75rem;
+  }
+
+  .gh-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8rem;
+  }
+
+  .gh-table th,
+  .gh-table td {
+    border: 1px solid var(--sl-color-gray-5);
+    padding: 0.5rem 0.65rem;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .gh-table thead {
+    background: var(--sl-color-gray-6);
+  }
+
+  .sev-p1 {
+    color: #eab308;
+  }
+
+  .sev-p2 {
+    color: #0ea5e9;
+    font-weight: 600;
+  }
+
+  .tag-verified {
+    color: #22c55e;
+    font-size: 0.76rem;
+  }
+
+  .tag-was,
+  .tag-check {
+    color: var(--sl-color-gray-3);
+  }
+
+  .gh-details {
+    font-size: 0.8rem;
+    color: var(--sl-color-gray-3);
+    padding: 0.4rem 0.6rem;
+    border-radius: 0.4rem;
+    border: 1px solid var(--sl-color-gray-5);
+    margin-bottom: 0.65rem;
+  }
+
+  .gh-footer {
+    font-size: 0.75rem;
+    color: var(--sl-color-gray-3);
+  }
+
+  .gh-diff {
+    font-family: var(--sl-font-mono);
+    font-size: 0.76rem;
+    border-bottom: 1px solid var(--sl-color-gray-5);
+    background: #0b1120;
+    color: #e2e8f0;
+    overflow-x: auto;
+  }
+
+  .diff-row {
+    display: flex;
+    gap: 0.75rem;
+    padding: 0.12rem 0.85rem;
+    white-space: pre;
+  }
+
+  .diff-row .ln {
+    color: #64748b;
+    width: 2rem;
+    text-align: right;
+    user-select: none;
+    flex-shrink: 0;
+  }
+
+  .diff-row.ctx {
+    color: #94a3b8;
+  }
+
+  .diff-row.del {
+    background: rgba(248, 113, 113, 0.14);
+    color: #fca5a5;
+  }
+
+  .diff-row.add {
+    background: rgba(74, 222, 128, 0.14);
+    color: #86efac;
+  }
+
+  .gh-inline-card {
+    margin: 0.85rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.6rem;
+    overflow: hidden;
+  }
+
+  .gh-inline-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.5rem 0.75rem;
+    background: var(--sl-color-gray-6);
+    border-bottom: 1px solid var(--sl-color-gray-5);
+    font-size: 0.8rem;
+  }
+
+  .gh-dedupe {
+    margin-left: auto;
+    font-size: 0.72rem;
+    color: var(--sl-color-gray-3);
+  }
+
+  .gh-inline-body {
+    padding: 0.75rem 0.85rem;
+    color: var(--sl-color-gray-2);
+  }
+
+  .gh-inline-body p {
+    margin: 0 0 0.45rem;
+  }
+
+  .gh-inline-body p:last-child {
+    margin-bottom: 0;
+  }
+</style>

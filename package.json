@@ -9,7 +9,7 @@
     "pi-package",
     "review"
   ],
-  "homepage": "https://github.com/nicknisi/secondlook#readme",
+  "homepage": "https://secondlook.nisi.sh",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -45,6 +45,8 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "test": "vitest run",
+    "docs:dev": "pnpm --dir docs dev",
+    "docs:build": "pnpm --dir docs build",
     "changeset": "changeset",
     "version": "changeset version",
     "release": "pnpm typecheck && pnpm build && changeset publish"

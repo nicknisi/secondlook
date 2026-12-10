@@ -1,0 +1,613 @@
+---
+// Faithful visual mock of secondlook's stateful, two-pane interactive TUI (src/tui.ts).
+---
+
+<figure class="tui-mock not-content" aria-label="Mock of the secondlook stateful two-pane interactive TUI">
+  <div class="tui-chrome">
+    <span class="dot"></span>
+    <span class="dot"></span>
+    <span class="dot"></span>
+    <span class="chrome-title">sl &middot; feat/auth-refresh</span>
+    <span class="chrome-pill">saved in .git/secondlook/</span>
+  </div>
+
+  <div class="tui-screen">
+    <!-- Row 1: Header -->
+    <div class="tui-head-1">
+      <div class="head-left">
+        <span class="mascot">(ಠ_ಠ)</span>
+        <span class="wm">second<span class="wm-accent">look</span></span>
+        <span class="sep">&middot;</span>
+        <span class="target">feat/auth-refresh</span>
+        <span class="muted">owner/repo#42</span>
+      </div>
+      <div class="head-right">
+        <span class="meter" aria-label="Confidence score 3 out of 5">
+          <span class="pip on warn"></span>
+          <span class="pip on warn"></span>
+          <span class="pip on warn"></span>
+          <span class="pip"></span>
+          <span class="pip"></span>
+          <strong class="score-warn">3/5</strong>
+          <span class="muted">hold up</span>
+        </span>
+        <span class="impact-pill">impact 4/5 high</span>
+        <span class="sync-pill">&#10003; synced</span>
+      </div>
+    </div>
+
+    <!-- Row 2: Filter tabs + metadata -->
+    <div class="tui-head-2">
+      <div class="tabs">
+        <span class="tab active">1 All <em>3</em></span>
+        <span class="tab">2 Open <em>2</em></span>
+        <span class="tab">3 Handled <em>1</em></span>
+        <span class="sev-summary">1 P1 &middot; 1 P2 &middot; 1 note</span>
+      </div>
+      <div class="meta-right">2 selected &middot; a7c550d &middot; 2m ago &middot; $0.04</div>
+    </div>
+
+    <!-- Row 3: Stale notice preview -->
+    <div class="tui-banner">
+      <span class="banner-icon">&#9888;</span>
+      <span>1 file changed since last review &middot; press <strong>r</strong> to re-review incrementally, <strong>R</strong> for full</span>
+    </div>
+
+    <!-- Responsive Two-Pane Body -->
+    <div class="tui-panes">
+      <div class="pane pane-left">
+        <div class="pane-title">
+          <span>Findings</span>
+          <span class="muted">1/3</span>
+        </div>
+        <div class="finding-list">
+          <div class="f-card active">
+            <div class="f-top">
+              <span class="ptr">&#9656;</span>
+              <span class="chk on">[x]</span>
+              <span class="pill p1">P1</span>
+              <span class="f-loc">src/auth/session.ts:84</span>
+              <span class="tag-ok">[verified]</span>
+            </div>
+            <div class="f-title">Expired refresh tokens accepted on null expiry</div>
+          </div>
+
+          <div class="f-card">
+            <div class="f-top">
+              <span class="ptr">&nbsp;</span>
+              <span class="chk on">[x]</span>
+              <span class="pill p2">P2</span>
+              <span class="f-loc">src/auth/session.ts:112</span>
+              <span class="muted">was P1</span>
+            </div>
+            <div class="f-title">Retry loop lacks upper bound on backoff delay</div>
+          </div>
+
+          <div class="f-card handled">
+            <div class="f-top">
+              <span class="ptr">&nbsp;</span>
+              <span class="chk">[ ]</span>
+              <span class="pill note">style</span>
+              <span class="f-loc">src/auth/cookies.ts:41</span>
+              <span class="tag-done">[done]</span>
+            </div>
+            <div class="f-title">Align SameSite helper naming with session options</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pane pane-right">
+        <div class="pane-title">
+          <span>Inspector</span>
+          <span class="muted">src/auth/session.ts:84</span>
+        </div>
+        <div class="inspector">
+          <div class="insp-pills">
+            <span class="pill p1">P1</span>
+            <span class="pill ok">verified</span>
+            <span class="pill open">open</span>
+          </div>
+          <div class="insp-title">Expired refresh tokens accepted when clock skew check skips null expiry</div>
+          <p class="insp-why">
+            <code>expiresAt</code> is optional on legacy rows, so guarding with <code>row.expiresAt &amp;&amp;</code>
+            lets missing timestamps skip the expiry check and issue a fresh session.
+          </p>
+
+          <div class="second-look-bar">
+            <div class="sl-label">Second Look</div>
+            <div class="sl-text">Confirmed at src/auth/schema.ts:27 where legacy refresh tokens store null expiresAt.</div>
+          </div>
+
+          <div class="insp-diff">
+            <div class="diff-head">diff: src/auth/session.ts</div>
+            <div class="d-row ctx"><span class="m">&nbsp;</span><span class="ln">82</span>  const row = await sessions.find(id);</div>
+            <div class="d-row del"><span class="m">&nbsp;</span><span class="ln">83</span>- if (!row || row.expiresAt &lt; now) return null;</div>
+            <div class="d-row add target"><span class="m">&#9656;</span><span class="ln">84</span>+ if (!row || (row.expiresAt &amp;&amp; row.expiresAt &lt; now)) return null;</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2-Row Footer -->
+    <div class="tui-status">
+      <span>2/2 open findings checked [x] &middot; press <strong>f</strong> to fix with pi, <strong>e</strong> for $EDITOR, or <strong>s</strong>/<strong>i</strong> to post to owner/repo#42</span>
+    </div>
+    <div class="tui-keys">
+      <div class="keys-left">
+        <span><b>j/k</b> move</span>
+        <span><b>Tab</b> filter</span>
+        <span><b>Space</b> check</span>
+        <span><b>d</b> dismiss</span>
+        <span><b>m</b> done</span>
+        <span><b>f</b> fix</span>
+        <span><b>e</b> editor</span>
+        <span><b>c</b> copy</span>
+        <span><b>s/i</b> post</span>
+        <span><b>r</b> re-run</span>
+      </div>
+      <div class="keys-right">
+        <span><b>?</b> help</span>
+        <span><b>q</b> quit</span>
+      </div>
+    </div>
+  </div>
+</figure>
+
+<style>
+  .tui-mock {
+    margin: 1.5rem 0;
+    border-radius: 0.85rem;
+    border: 1px solid #1e293b;
+    background: #090d16;
+    color: #e2e8f0;
+    font-family: var(--sl-font-mono, ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace);
+    font-size: 0.76rem;
+    line-height: 1.45;
+    overflow: hidden;
+    box-shadow: 0 20px 50px rgba(2, 6, 23, 0.45);
+  }
+
+  .tui-chrome {
+    display: flex;
+    align-items: center;
+    gap: 0.42rem;
+    padding: 0.55rem 0.9rem;
+    background: #0f172a;
+    border-bottom: 1px solid #1e293b;
+  }
+
+  .dot {
+    width: 0.58rem;
+    height: 0.58rem;
+    border-radius: 999px;
+    background: #334155;
+  }
+
+  .chrome-title {
+    margin-left: 0.35rem;
+    color: #94a3b8;
+    font-size: 0.74rem;
+  }
+
+  .chrome-pill {
+    margin-left: auto;
+    font-size: 0.68rem;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    padding: 0.08rem 0.48rem;
+    border-radius: 999px;
+  }
+
+  .tui-screen {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tui-head-1 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.55rem 0.9rem 0.35rem;
+    background: #0b1120;
+  }
+
+  .head-left,
+  .head-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .mascot {
+    color: #facc15;
+    font-weight: 700;
+  }
+
+  .wm {
+    color: #f8fafc;
+    font-weight: 800;
+  }
+
+  .wm-accent {
+    color: #38bdf8;
+  }
+
+  .sep,
+  .muted {
+    color: #64748b;
+  }
+
+  .target {
+    color: #e2e8f0;
+    font-weight: 600;
+  }
+
+  .meter {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.22rem;
+  }
+
+  .pip {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 999px;
+    border: 1px solid #475569;
+    display: inline-block;
+  }
+
+  .pip.on.warn {
+    background: #facc15;
+    border-color: #facc15;
+  }
+
+  .score-warn {
+    color: #facc15;
+    margin-left: 0.2rem;
+  }
+
+  .impact-pill {
+    color: #fca5a5;
+    background: rgba(248, 113, 113, 0.14);
+    padding: 0.06rem 0.45rem;
+    border-radius: 0.3rem;
+    font-size: 0.7rem;
+  }
+
+  .sync-pill {
+    color: #4ade80;
+    background: rgba(74, 222, 128, 0.12);
+    padding: 0.06rem 0.45rem;
+    border-radius: 0.3rem;
+    font-size: 0.7rem;
+  }
+
+  .tui-head-2 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.3rem 0.9rem 0.5rem;
+    background: #0b1120;
+    border-bottom: 1px solid #1e293b;
+    font-size: 0.72rem;
+  }
+
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .tab {
+    color: #94a3b8;
+    padding: 0.08rem 0.45rem;
+    border-radius: 0.3rem;
+  }
+
+  .tab em {
+    font-style: normal;
+    opacity: 0.8;
+    margin-left: 0.15rem;
+  }
+
+  .tab.active {
+    background: #1e293b;
+    color: #38bdf8;
+    font-weight: 700;
+  }
+
+  .sev-summary,
+  .meta-right {
+    color: #64748b;
+  }
+
+  .tui-banner {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.32rem 0.9rem;
+    background: rgba(250, 204, 21, 0.1);
+    border-bottom: 1px solid rgba(250, 204, 21, 0.22);
+    color: #fde047;
+    font-size: 0.72rem;
+  }
+
+  .tui-banner strong {
+    color: #fef08a;
+  }
+
+  .tui-panes {
+    display: grid;
+    grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.18fr);
+    gap: 0.75rem;
+    padding: 0.75rem 0.9rem;
+    background: #090d16;
+  }
+
+  .pane {
+    border: 1px solid #1e293b;
+    border-radius: 0.55rem;
+    background: #0c1322;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pane-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.35rem 0.7rem;
+    border-bottom: 1px solid #1e293b;
+    background: #0f172a;
+    color: #38bdf8;
+    font-weight: 700;
+    font-size: 0.72rem;
+  }
+
+  .finding-list {
+    padding: 0.4rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .f-card {
+    padding: 0.45rem 0.55rem;
+    border-radius: 0.4rem;
+    border: 1px solid transparent;
+  }
+
+  .f-card.active {
+    background: #162238;
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+
+  .f-card.handled {
+    opacity: 0.65;
+  }
+
+  .f-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.38rem;
+    margin-bottom: 0.15rem;
+  }
+
+  .ptr {
+    color: #38bdf8;
+    font-weight: 700;
+  }
+
+  .chk {
+    color: #64748b;
+  }
+
+  .chk.on {
+    color: #4ade80;
+  }
+
+  .pill {
+    display: inline-block;
+    padding: 0.02rem 0.36rem;
+    border-radius: 0.25rem;
+    font-size: 0.68rem;
+    font-weight: 700;
+  }
+
+  .pill.p1 {
+    background: rgba(250, 204, 21, 0.18);
+    color: #facc15;
+  }
+
+  .pill.p2 {
+    background: rgba(56, 189, 248, 0.16);
+    color: #38bdf8;
+  }
+
+  .pill.note {
+    background: rgba(129, 140, 248, 0.18);
+    color: #a5b4fc;
+  }
+
+  .pill.ok {
+    background: rgba(74, 222, 128, 0.16);
+    color: #4ade80;
+  }
+
+  .pill.open {
+    background: rgba(148, 163, 184, 0.16);
+    color: #cbd5e1;
+  }
+
+  .f-loc {
+    color: #f8fafc;
+    font-weight: 600;
+  }
+
+  .tag-ok {
+    color: #4ade80;
+    font-size: 0.68rem;
+  }
+
+  .tag-done {
+    color: #38bdf8;
+    font-size: 0.68rem;
+  }
+
+  .f-title {
+    padding-left: 1.05rem;
+    color: #cbd5e1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .inspector {
+    padding: 0.65rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .insp-pills {
+    display: flex;
+    gap: 0.35rem;
+  }
+
+  .insp-title {
+    color: #f8fafc;
+    font-weight: 700;
+    font-size: 0.8rem;
+  }
+
+  .insp-why {
+    margin: 0;
+    color: #cbd5e1;
+    font-size: 0.73rem;
+  }
+
+  .insp-why code {
+    color: #f8fafc;
+  }
+
+  .second-look-bar {
+    border-left: 3px solid #818cf8;
+    background: rgba(129, 140, 248, 0.08);
+    padding: 0.35rem 0.6rem;
+    border-radius: 0 0.35rem 0.35rem 0;
+  }
+
+  .sl-label {
+    color: #a5b4fc;
+    font-weight: 700;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .sl-text {
+    color: #cbd5e1;
+    font-size: 0.72rem;
+  }
+
+  .insp-diff {
+    border: 1px solid #1e293b;
+    border-radius: 0.4rem;
+    background: #080c15;
+    overflow-x: auto;
+  }
+
+  .diff-head {
+    padding: 0.22rem 0.6rem;
+    border-bottom: 1px solid #1e293b;
+    color: #64748b;
+    font-size: 0.68rem;
+  }
+
+  .d-row {
+    padding: 0.08rem 0.55rem;
+    white-space: pre;
+    font-size: 0.7rem;
+  }
+
+  .d-row .m {
+    color: #38bdf8;
+    margin-right: 0.3rem;
+    font-weight: 700;
+  }
+
+  .d-row .ln {
+    color: #64748b;
+    margin-right: 0.5rem;
+  }
+
+  .d-row.ctx {
+    color: #94a3b8;
+  }
+
+  .d-row.del {
+    background: rgba(248, 113, 113, 0.11);
+    color: #fca5a5;
+  }
+
+  .d-row.add {
+    background: rgba(74, 222, 128, 0.12);
+    color: #86efac;
+  }
+
+  .d-row.target {
+    border-left: 2px solid #38bdf8;
+    padding-left: calc(0.55rem - 2px);
+  }
+
+  .tui-status {
+    padding: 0.35rem 0.9rem;
+    border-top: 1px solid #1e293b;
+    background: #0b1120;
+    color: #94a3b8;
+    font-size: 0.71rem;
+  }
+
+  .tui-status strong {
+    color: #e2e8f0;
+  }
+
+  .tui-keys {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.35rem 0.9rem 0.5rem;
+    background: #0f172a;
+    color: #64748b;
+    font-size: 0.7rem;
+  }
+
+  .keys-left,
+  .keys-right {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+  }
+
+  .tui-keys b {
+    color: #38bdf8;
+    font-weight: 700;
+  }
+
+  @media (max-width: 860px) {
+    .tui-panes {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

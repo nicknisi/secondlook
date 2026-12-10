@@ -1,0 +1,53 @@
+---
+interface Props {
+  width?: number;
+}
+const { width = 400 } = Astro.props;
+---
+
+<div class="sl-brand-banner not-content">
+  <img
+    src="/banner-dark.svg"
+    alt="secondlook: code review that checks its own work"
+    width={width}
+    class="banner-dark"
+  />
+  <img
+    src="/banner-light.svg"
+    alt="secondlook: code review that checks its own work"
+    width={width}
+    class="banner-light"
+  />
+</div>
+
+<style>
+  .sl-brand-banner {
+    display: flex;
+    align-items: center;
+    padding: 1.25rem 1.5rem;
+    margin: 0 0 1.5rem;
+    border-radius: 0.75rem;
+    border: 1px solid var(--sl-color-gray-5);
+    background:
+      radial-gradient(420px 180px at 18% 50%, color-mix(in srgb, var(--sl-color-accent-high) 12%, transparent), transparent),
+      var(--sl-color-gray-6);
+  }
+
+  .sl-brand-banner img {
+    max-width: 100%;
+    height: auto;
+    display: block;
+  }
+
+  .banner-light {
+    display: none !important;
+  }
+
+  :global(:root[data-theme='light']) .banner-dark {
+    display: none !important;
+  }
+
+  :global(:root[data-theme='light']) .banner-light {
+    display: block !important;
+  }
+</style>

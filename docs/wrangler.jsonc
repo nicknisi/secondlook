@@ -1,0 +1,14 @@
+{
+  "name": "secondlook-docs",
+  "compatibility_date": "2026-12-10",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  },
+  "routes": [
+    {
+      "pattern": "secondlook.nisi.sh",
+      "custom_domain": true
+    }
+  ]
+}

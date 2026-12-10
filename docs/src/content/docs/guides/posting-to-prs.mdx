@@ -1,0 +1,76 @@
+---
+title: Posting to Pull Requests
+description: Upsert sticky summary comments or post deduplicated inline review threads directly from secondlook.
+---
+
+import PrCommentMock from '../../../components/PrCommentMock.astro';
+
+secondlook can publish its review directly to GitHub pull requests using your authenticated `gh` CLI - during a review (`--post` / `--inline`), later with zero model calls from saved state (`secondlook post`), inside the interactive TUI (`s` / `i`), or via the `secondlook` tool in pi.
+
+## Posting a saved review (`secondlook post`)
+
+If you already ran `sl` or `sl review`, post the saved result from `.git/secondlook/` without calling a model again:
+
+```bash
+# Upsert one sticky summary comment from saved state
+sl post
+
+# Post open logic findings as deduplicated inline threads + summary
+sl post inline
+sl post --inline --all   # also include syntax and style notes
+```
+
+Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Successful posts update `posted` fingerprints and `lastPost` in `.git/secondlook/` so the inspector tags posted findings immediately.
+
+## Sticky summary comments (`--post`)
+
+```bash
+secondlook --pr 42 --post
+# equivalent:
+secondlook --pr 42 --post summary
+```
+
+Summary posting looks for the latest issue comment on the PR authored by your authenticated `gh` user that starts with `<!-- secondlook -->`:
+
+- If one exists, secondlook updates it in place with `PATCH`.
+- If none exists, it creates a new comment with `POST`.
+
+Re-running on new commits keeps one comment up to date instead of spamming the PR timeline. The `<!-- secondlook -->` marker is also shared with the [GitHub Action](/guides/github-action/), though each only updates comments authored by its own GitHub user (`github-actions[bot]` vs your user login).
+
+<PrCommentMock mode="summary" />
+
+## Inline review threads (`--inline`)
+
+```bash
+secondlook --pr 42 --inline
+# equivalent:
+secondlook --pr 42 --post inline
+```
+
+Inline posting submits a single GitHub PR review (`event: "COMMENT"`) pinned to `result.head`:
+
+- **Strict hunk matching:** Findings whose line sits strictly inside a diff hunk on `side: "RIGHT"` are posted as inline review threads.
+- **Automatic deduplication:** Every inline comment includes a hidden `<!-- secondlook:<hash> -->` fingerprint derived from the finding's path, line, and title. Before posting, secondlook queries unresolved review threads via GraphQL and skips any finding that already has an open thread with the same fingerprint.
+- **Out-of-hunk fallback:** Findings anchored within +/-10 lines of a hunk (or on deleted files) cannot be attached to a `RIGHT`-side diff line by GitHub's API. secondlook folds them into the review's summary body so GitHub never rejects the batch with a `422`.
+
+<PrCommentMock mode="inline" />
+
+:::tip
+Resolve an inline thread on GitHub after fixing the issue. If the same problem comes back later, the resolved thread will not suppress a new warning.
+:::
+
+## Dirty, stale, and unpushed guards
+
+When posting against a local checkout (without `--pr`), secondlook checks these conditions **before spending any model tokens or calling GitHub**:
+
+1. **Clean working tree:** Refuses if tracked files have uncommitted edits (`-dirty`), so you never post findings referencing lines that do not exist on GitHub.
+2. **Fresh saved state (`sl post`):** Refuses if tracked files changed after the saved review was captured, prompting you to re-review first.
+3. **Matching remote head:** Resolves the current branch's open PR and verifies that local `HEAD` matches the PR's head SHA on GitHub.
+
+Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a temporary worktree, so your local working tree can stay dirty while reviewing and posting to any PR.
+
+## Token isolation and output safety
+
+- Every review subprocess (`pi -p`) runs with `GH_TOKEN` and `GITHUB_TOKEN` removed from its environment. Model sessions cannot call GitHub APIs.
+- Posting always runs in host code after all model sessions exit.
+- All model-generated text is treated as untrusted and escaped by `src/format.ts` before it reaches GitHub: Markdown/HTML markup is escaped, and zero-width spaces are inserted after `@` and `#` so a model cannot trigger user mentions or cross-link issues.

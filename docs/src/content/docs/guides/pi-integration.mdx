@@ -1,0 +1,68 @@
+---
+title: Pi Integration
+description: Run /review or let your pi coding agent invoke the secondlook tool directly.
+---
+
+import PiSessionMock from '../../../components/PiSessionMock.astro';
+
+Install secondlook as a pi package to add both the `/review` slash command and the `secondlook` agent tool:
+
+```bash
+pi install npm:@nicknisi/secondlook
+```
+
+Pi loads `./src/pi.ts` via the `pi.extensions` entry in `package.json`. Both the command and tool run the exact same CLI engine in your current session directory (`ctx.cwd`).
+
+## The `/review` slash command
+
+```text
+/review                                          review this branch against origin/HEAD
+/review main                                     compare against another base ref
+/review 42                                       review PR #42 in this repo
+/review owner/repo#42                            review a PR in another repo
+/review https://github.com/owner/repo/pull/42    review a PR by URL
+/review 42 --post inline                         review PR #42 and post inline threads
+/review threads --pr 42 --post                   score CodeRabbit threads and post summary
+/review --context "dev-only preview"             quoted arguments are preserved
+```
+
+### Argument rules
+
+The command tokenizer respects single quotes, double quotes, and backslash escapes. How the first word is interpreted depends on what it looks like:
+
+| First argument | Interpreted as |
+| --- | --- |
+| PR number, `owner/repo#number`, or GitHub PR URL | `--pr <arg>` |
+| `threads` | `secondlook threads` subcommand |
+| Any flag starting with `-` | Passed directly to CLI |
+| Any other bare word (for example `main`) | `--base <arg>` |
+
+### How `/review` behaves inside pi
+
+- **Waits for idle:** If you invoke `/review` mid-turn while the agent is editing files, it waits until the turn finishes so it reviews the completed work.
+- **Status bar progress:** Live progress streams into pi's status bar (`secondlook: reviewing…`, `secondlook: second look…`) instead of writing raw spinner bytes over pi's TUI.
+- **Clean transcript output:** Results are sent into the transcript with ANSI colors disabled (`color: false`, width `100`) and `triggerTurn: false`, so the findings sit right in the model's context. Your very next prompt can simply be `"fix the P1"`.
+
+<PiSessionMock />
+
+## The `secondlook` tool
+
+The extension also registers a typed `secondlook` tool that the pi agent can call autonomously when you ask it to review a branch or pull request.
+
+### Tool parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pr` | `string` | none | Pull request number, `owner/repo#number`, GitHub URL, or `"current"` for the current branch's PR. |
+| `base` | `string` | `origin/HEAD` | Git base ref for local working tree review. Cannot be combined with `pr`. |
+| `post` | `'none' \| 'summary' \| 'inline'` | `'none'` | Whether to post a sticky summary comment or inline review threads to the PR. |
+| `types` | `string` | `'logic'` | Finding types: `'logic'`, `'all'`, or comma-separated list of `logic`, `syntax`, `style`. |
+| `impact` | `'signals' \| 'model'` | none | Optional impact level (1 to 5). |
+| `context` | `string` | PR title + body | Stated scope for reviewers and impact Alignment. |
+| `model` | `string` | pi's default | Model id passed to review sessions. |
+| `thinking` | `string` | `'medium'` | Thinking level for review sessions. |
+| `noTools` | `boolean` | `false` | Review from the diff alone without `read`, `grep`, or `find`. |
+| `verbose` | `boolean` | `false` | Include full second-look confirmations and syntax/style note details. |
+| `threads` | `boolean` | `false` | Score unresolved CodeRabbit threads with no model instead of running a review. |
+
+While executing, the tool streams stage updates through `onUpdate` and returns both formatted plain-text output and structured `{ result, posted }` data in `details`.

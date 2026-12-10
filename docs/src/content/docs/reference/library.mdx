@@ -1,0 +1,124 @@
+---
+title: TypeScript Library
+description: Embed secondlook's host-free review engine, diff helpers, rule loader, and formatters in your own tools.
+---
+
+The `@nicknisi/secondlook` main export is a host-free TypeScript library. It imports nothing from `pi`, touches no disk, spawns no subprocesses, and makes no network requests (enforced by `src/boundary.test.ts`). You supply a `Host` object and get a structured `Result` back.
+
+```bash
+pnpm add @nicknisi/secondlook
+```
+
+## Minimal example
+
+```ts
+import { review, toText, type Host } from '@nicknisi/secondlook';
+
+const host: Host = {
+  tools: ['read', 'grep'],
+  async run({ lens, prompt, tools, schema }) {
+    const text = await myAgent.run({ prompt, tools, schema });
+    return { text, usage: { tokens: 12_000, usd: 0.04 } };
+  },
+  async readBase(path) {
+    return gitCatFileBlob(`${base}:${path}`);
+  },
+  progress(event) {
+    // { stage: 'review' | 'verify' | 'impact', label, state: 'start' | 'done' | 'fail' }
+  },
+};
+
+const result = await review(
+  { diff, head: 'abc123def456', context: prDescription },
+  host,
+);
+
+console.log(toText(result, { color: true, width: 100 }));
+```
+
+### Generating diffs and reading base files
+
+To match `parseDiff()` and avoid user git config interference, generate unified diffs with:
+
+```bash
+git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ <base> <head>
+```
+
+Read base files with `git cat-file blob <base>:<path>` rather than `git show`, because `git show` treats `[...]` in missing paths as pathspec globs.
+
+:::caution
+Git still quotes filenames containing tabs, newlines, quotes, or backslashes even with `core.quotePath=false`; findings on such paths are placed in `Result.dropped`.
+:::
+
+## `review(input, host)`
+
+### `Input`
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `diff` | `string` | required | Unified diff to review. Throws if no files are present. |
+| `head` | `string` | required | Head commit SHA copied into `Result.head`. |
+| `lenses` | `readonly Lens[]` | built-in | Custom review lenses. Overrides `types` when non-empty. |
+| `types` | `readonly FindingType[]` | `['logic']` | Built-in finding types (`'logic'`, `'syntax'`, `'style'`). Ignored when `lenses` is supplied. |
+| `prior` | `Result` | none | Previous `Result` for incremental re-review. |
+| `impact` | `'signals' \| 'model'` | none | Optional impact level calculation. |
+| `context` | `string` | none | Stated intent and scope passed inside `<description>` to review, second-look, and impact Alignment prompts. |
+| `skipRules` | `readonly string[]` | `[]` | `.greptile/` rule IDs to omit from prompts. |
+| `unitChars` | `number` | `150000` | Maximum diff characters per session unit. Whole files are never split. |
+
+### `Host`
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `run` | `(request: RunRequest) => Promise<{ text: string; usage?: Usage }>` | Runs one read-only model session. `request.lens` is the lens name, `'verify'`, or `'impact'`. The core starts sessions concurrently, so apply any concurrency limit inside `run`. |
+| `readBase` | `(path: string) => Promise<string \| undefined>` | Returns file contents at the base commit, or `undefined` if missing. |
+| `tools` | `readonly Tool[]` | Read-only tools granted to sessions: any subset of `'read' \| 'grep' \| 'find' \| 'ast_search'`. May be empty. |
+| `progress` | `(event: ProgressEvent) => void` | Optional callback receiving `{ stage, label, state }` updates. |
+
+### `Result`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `version` | `1` | Schema version checked when loading `prior`. |
+| `head` | `string` | Head commit SHA from `Input.head` (or PR head SHA for threads). |
+| `score` | `1 \| 2 \| 3 \| 4 \| 5` | Deterministic confidence score. |
+| `findings` | `Finding[]` | Kept findings (counted `logic` findings plus any requested `syntax`/`style` notes). |
+| `dropped` | `{ finding: Finding; reason: string }[]` | Findings omitted from the score (out of range, duplicate line, resolved prior findings). |
+| `coverage` | `Coverage` | `{ files, reviewed, cached, failed }`. |
+| `files` | `{ path: string; hash: string }[]` | Per-file cache keys for incremental re-review. |
+| `tools` | `Tool[]` | Tools the review sessions had access to. |
+| `impact` | `Impact \| undefined` | Present when `Input.impact` was requested. |
+| `origin` | `string \| undefined` | Set when findings came from an external source such as CodeRabbit threads. |
+| `sources` | `string[]` | Repository rule and guidance files read from the base commit. |
+| `usage` | `{ ms: number; runs: number; tokens: number; usd: number }` | Aggregate wall time, session count, token count, and cost. |
+
+## Additional exports
+
+### Formatting
+
+All formatters treat finding text as untrusted model output.
+
+- `toText(result, options?)` - Formats a `Result` for terminals. `options: TextOptions` (`width?: number` default `100`, `color?: boolean` default `false`, `verbose?: boolean` default `false`). Strips control characters.
+- `toComment(result, options?)` - Formats a `Result` as a GitHub PR comment starting with `## Confidence Score: N/5` and `<sub>Last reviewed commit: ...</sub>`. Escapes Markdown/HTML and neutralizes `@`/`#`.
+- `toInlineBody(finding, options?)` - Renders one finding as a safe inline PR comment body prefixed with `inlineMarker(finding)`.
+- `toReviewSummary(result, inlinePosted, skippedDuplicates, fallback, options?)` - Renders the review summary body when posting inline comments, folding non-hunk `fallback` findings into a table.
+- `findingFingerprint(finding)` - Stable 12-char SHA-256 hex digest of `path`, `line`, and `title`.
+- `inlineMarker(finding)` - Returns `<!-- secondlook:<fingerprint> -->`.
+
+### Diff helpers
+
+- `parseDiff(diff)` - Splits a unified diff into `ChangedFile[]` (`path`, `deleted`, `hunks`, `text`, `hash`).
+- `annotateDiff(text)` - Prefixes hunk lines with `[OLD:n]`, `[NEW:n]`, or `[OLD:n,NEW:m]`.
+- `anchored(file, line, slack = 10)` - True when `line` sits within `slack` lines of a changed hunk (or on deleted/renamed/binary files).
+- `inDiffHunk(file, line)` - True only when `line` sits strictly inside a new-side hunk (matching GitHub's `side: "RIGHT"` inline API).
+- `diffSnippet(file, targetLine, radius = 4)` - Extracts surrounding `DiffSnippetLine[]` rows around `targetLine`.
+
+### Rules, scoring, and threads
+
+- `loadRules(paths, readBase, skipRules?)` - Resolves cascading `AGENTS.md`, `CLAUDE.md`, `.greptile/`, and root `.coderabbit.yaml` rules into a `Map<string, FileRules>`.
+- `inScope(path, scope)` - Checks `.greptile/` glob scope patterns (including `!` negations).
+- `ignores(path, patterns)` - Evaluates `.gitignore`-style `ignorePatterns`.
+- `score(findings, coverage)` - Computes the deterministic 1 to 5 `Score`.
+- `impactOf(files)` - Computes the deterministic `signals` `Impact` floor from `ChangedFile[]`.
+- `THREADS_QUERY` - GraphQL query string fetching a PR's `headRefOid`, `reviewThreads`, and `CodeRabbit` check run status.
+- `fromThreads(response)` - Converts a GitHub GraphQL response for `THREADS_QUERY` into a `Result`.

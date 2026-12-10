@@ -1,0 +1,49 @@
+---
+title: How a Review Runs
+description: Inside secondlook's 5-stage pipeline, diff pre-annotation, lenses, and the second-look verification pass.
+---
+
+import PipelineDiagram from '../../../components/PipelineDiagram.astro';
+
+Every secondlook run goes through five deterministic stages. Model sessions do the reading and reasoning, while code handles diff parsing, anchoring, deduplication, and scoring.
+
+<PipelineDiagram />
+
+## The 5-stage pipeline
+
+1. **Prepare.** `parseDiff()` splits the unified diff into changed files, loads [repository rules](/concepts/repository-rules/) from the base commit, drops ignored files, and carries over unchanged files from `prior` (when using `--state` or `prior`).
+2. **Review.** Changed files are packed whole into units of up to 150,000 characters (`unitChars`, never splitting a file across units). Every diff line inside a hunk is pre-annotated with `[OLD:n]`, `[NEW:n]`, or `[OLD:n,NEW:m]` line tags so models copy exact line numbers instead of counting hunk offsets. Each lens runs through `host.run()`.
+3. **Check.** Every reported finding must reference a file in the diff and a line within 10 lines of a changed hunk (`anchored()`, with deleted files, pure renames, and binaries anchored to the file). Anything outside that window is moved to `Result.dropped` with a reason rather than silently discarded. Duplicate findings on the same line keep the highest priority (a scored `logic` finding and an unscored note may share a line).
+4. **Second look.** Every blocking finding (`P0` or `P1`) goes to a separate verification session (`lens: "verify"`). That pass inspects the actual code and the change's stated `<description>` to decide whether the defect really holds and should block merge. Unproven, minor, or out-of-scope blockers are downgraded to `P2`, preserving their original priority in `was` and the verification rationale in `check`.
+5. **Score.** A fixed lookup table in `src/score.ts` converts counted `logic` findings and review coverage into a 1 to 5 score. No model chooses the number.
+
+## Finding types and lenses
+
+By default, secondlook looks only for `logic` defects so looking for style nits never dilutes bug hunting. You can opt into `syntax` and `style` notes with `--types` (or `Input.types`).
+
+| Type | What it covers | Built-in lens | Counts in score |
+| --- | --- | --- | --- |
+| `logic` | Wrong behavior, broken callers, races, lost error handling, data loss, security holes, weak tests, and repository rule violations. | `general` | Yes |
+| `syntax` | Language or library misuse against documented contracts (deprecated calls, unsafe constructs where safe ones exist, APIs working by accident). | `notes` | No |
+| `style` | Naming, structure, or layout that does not match surrounding code. | `notes` | No |
+
+When `syntax` or `style` is requested, secondlook runs one additional `notes` session per unit. Notes are always capped at `P2` even if a model attempts to assign a higher priority.
+
+### Custom lenses (library)
+
+When using the TypeScript library, you can pass custom `lenses` in `Input` to override the built-in `general` / `notes` split. Each lens declares a `name`, `instructions`, and optional allowed `types` (defaulting to `['logic']`).
+
+## Priority levels
+
+- **`P0`**: Data loss, a reachable security hole, or an outage.
+- **`P1`**: A concrete defect that breaks real behavior within the change's stated scope, or a violation of an explicit merge-blocking repository rule.
+- **`P2`**: Worth fixing, but should not block merge: minor edge cases, test-tightening suggestions, UI/component/style conventions from general guidelines, or caveats limited to dev-only scaffolding.
+
+## Why findings move to `dropped`
+
+secondlook keeps a `Result.dropped` array so nothing a model said disappears silently. A finding lands in `dropped` when:
+
+- Its `path` is not among the non-ignored files in the diff.
+- Its `line` is not within 10 lines of a changed hunk.
+- Another higher-priority finding already occupies the same file, line, and scored/note bucket.
+- An earlier finding from `prior` was omitted on re-review because the fix resolved it.

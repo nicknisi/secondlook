@@ -1,0 +1,40 @@
+---
+title: Repository Rules
+description: How secondlook reads AGENTS.md, CLAUDE.md, .greptile/, and .coderabbit.yaml from the base commit.
+---
+
+secondlook has no configuration directory of its own. Instead, `loadRules()` reads the guidance and review configs your repository already maintains and applies them automatically to every changed file.
+
+All rule and guidance files are read exclusively from the **base commit** through `host.readBase()`, never from the working tree or PR head. A pull request cannot weaken or delete the rules it is checked against. Every file that contributed to a run is listed in `Result.sources`.
+
+## Supported sources
+
+| Source | Scope | What secondlook reads |
+| --- | --- | --- |
+| `AGENTS.md`, `CLAUDE.md` | Cascading (repo root down to each changed file's directory) | Plain-text guidance. Exact duplicates and pointer-only files (such as symlinks or single-line `@AGENTS.md` imports) are skipped. Guides larger than 20,000 characters are passed as reference file paths instead of being inlined into the prompt. |
+| `.greptile/config.json` (or legacy `greptile.json`) | Cascading | `rules` (respecting `enabled`, `id`, `severity`, and `scope`), `disabledRules`, `instructions`, and `ignorePatterns`. Legacy `greptile.json` is ignored when a `.greptile/` folder exists beside it. |
+| `.greptile/rules.md` | Cascading | Free-form review rules text merged into guidance. |
+| `.greptile/files.json` | Cascading | `files` reference list (`path`, `description`, `scope`) passed so reviewers know which docs to read. |
+| `.coderabbit.yaml` / `.coderabbit.yml` | Repository root | `reviews.path_instructions` (scoped prose) and `reviews.path_filters` (both v2 `reviews.path_filters` and v3 `reviews.behavior.path_filters`). |
+
+:::note
+Rules configured only inside a hosted review service's web dashboard cannot be read locally unless exported into the repository.
+:::
+
+## How cascading works
+
+For every changed file, secondlook walks directories from the repository root down to the file's parent directory:
+
+- Rules, prose guidance, and reference files accumulate from root to leaf.
+- `disabledRules` in a child directory can disable rule IDs defined higher up.
+- `ignorePatterns` follow `.gitignore` semantics (last matching pattern wins; patterns without a slash match at any depth; files inside an ignored directory stay ignored).
+- CodeRabbit `path_filters` apply across the repository: if any positive filter is present, only matching files are reviewed, and `!` patterns always exclude.
+- Invalid JSON or YAML in a config file stops the review with an error rather than silently skipping rules.
+
+## Skipping CI-enforced rules
+
+In the TypeScript library, pass `skipRules: ['rule-id']` in `Input` to exclude specific `.greptile/` rule IDs that your linter or CI checks already enforce.
+
+## Known glob caveat
+
+Scope matching uses Node's `path.posix.matchesGlob`, which keeps minimatch defaults: `*` and `**` do not match dot-directories like `.github/` unless the dot-directory is named explicitly in the pattern.

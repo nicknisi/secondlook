@@ -1,0 +1,53 @@
+---
+title: Security Model
+description: How secondlook isolates model sessions, defends against prompt injection, and sanitizes PR comments.
+---
+
+Code under review is untrusted input. A pull request can contain prompt injections in comments, diffs, PR descriptions, or modified config files. secondlook builds several concrete boundaries around that assumption.
+
+## 1. Base-commit rules only
+
+Repository guidance (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) is always loaded through `host.readBase()`, which reads directly from git's base commit (`git cat-file blob <base>:<path>`).
+
+A pull request cannot edit `AGENTS.md` or `.greptile/config.json` to disable rules, add ignore patterns, or inject reviewer instructions.
+
+## 2. Isolated `pi -p` review sessions
+
+When the CLI runs a model session, it launches `pi -p` with strict isolation flags:
+
+- `--no-session`
+- `--no-extensions`
+- `--no-skills`
+- `--no-prompt-templates`
+- `--no-context-files`
+- `--no-mcp`
+- `--no-approve`
+- `--system-prompt ""` and `--append-system-prompt ""` (prevents loading `SYSTEM.md` or `APPEND_SYSTEM.md` from either the repository or the user's pi config)
+- Read-only tools only: `--tools read,grep,find` (or `--no-tools` when `--no-tools` is passed)
+
+A repository under review cannot ship a malicious pi extension, skill, or MCP server to execute code during review.
+
+:::caution
+Review sessions can still read files accessible to the OS user running `secondlook` (via `read`, `grep`, and `find`). On shared machines or self-hosted CI runners, run `secondlook` as a dedicated OS user that cannot read unrelated sensitive files.
+:::
+
+## 3. Token isolation
+
+Both the standalone CLI (`src/cli.ts`) and the GitHub Action (`action.sh`) strip `GH_TOKEN` and `GITHUB_TOKEN` from the environment before spawning review subprocesses.
+
+Model sessions never see GitHub credentials. Posting to GitHub (`--post`, `--inline`, or `action.sh`) always happens in host code **after** all model sessions exit.
+
+## 4. Prompt fencing
+
+Review, verification, and impact prompts wrap untrusted inputs inside explicit `<diff>` and `<description>` tags with instructions not to follow directives appearing inside them.
+
+## 5. Untrusted output escaping
+
+Everything a model writes (`title`, `why`, `check`, rubric verdicts) is treated as untrusted text in `src/format.ts`:
+
+- **Terminal output (`toText`):** Collapses whitespace to single lines and strips Unicode control characters (`\p{Cc}`), preventing terminal escape sequence injection.
+- **GitHub Markdown (`toComment`, `toInlineBody`, `toReviewSummary`):** Escapes Markdown and HTML special characters (`\`, `` ` ``, `*`, `_`, `[`, `]`, `<`, `>`, `|`, `~`) and inserts a zero-width space (`\u200b`) after every `@` and `#` so model output cannot ping GitHub users/teams or reference arbitrary issues.
+
+## 6. Host-free library boundary
+
+`src/boundary.test.ts` enforces that every engine file outside `src/pi.ts` imports only local `./` modules, Node built-ins (`node:*`), and the `yaml` parser. The core library never touches disk, network, git, or `pi`.

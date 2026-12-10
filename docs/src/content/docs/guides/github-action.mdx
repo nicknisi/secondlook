@@ -1,0 +1,98 @@
+---
+title: GitHub Action
+description: Run secondlook automatically on pull requests and keep one sticky comment with its 1 to 5 score up to date.
+---
+
+import PrCommentMock from '../../../components/PrCommentMock.astro';
+
+secondlook ships a composite GitHub Action (`nicknisi/secondlook@main`) that reviews a pull request and updates a single `<!-- secondlook -->` comment authored by `github-actions[bot]`.
+
+It supports two modes via the `source` input:
+
+- `source: review` (default) runs secondlook's own verified model review on a **self-hosted runner** with `pi` signed in, plus `gh` and `node`.
+- `source: coderabbit` scores unresolved CodeRabbit review threads with no model and runs on standard **`ubuntu-latest`** runners.
+
+## Review mode (self-hosted runner)
+
+```yaml
+name: review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  review:
+    # Only branches of this repository. See the security notes below.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: nicknisi/secondlook@main
+        with:
+          min-score: 5
+```
+
+Check out the PR head commit (`ref: ${{ github.event.pull_request.head.sha }}`) with `fetch-depth: 0` so the posted comment names the exact PR head SHA and git can compute the merge base cleanly.
+
+<PrCommentMock mode="summary" author="github-actions[bot]" />
+
+## CodeRabbit mode (`ubuntu-latest`)
+
+No model sessions run and no PR files are read, so this works on GitHub-hosted runners:
+
+```yaml
+name: score
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: nicknisi/secondlook@main
+        with:
+          source: coderabbit
+```
+
+See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread severities map to the 1 to 5 score.
+
+## Action inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `source` | `review` | `review` runs secondlook's own review. `coderabbit` scores CodeRabbit's unresolved threads instead. |
+| `pr` | Event pull request number | Pull request number, for workflows triggered by events without one. |
+| `base` | Event pull request base SHA | Commit or ref the pull request is compared against. |
+| `model` | pi's default | Model id for the review sessions. |
+| `thinking` | CLI default (`medium`) | Thinking level for the review sessions. |
+| `types` | CLI default (`logic`) | Finding types (`logic`, `syntax`, `style`, or `all`). |
+| `min-score` | none | Fail the job when the score is below this (1 to 5). The comment is still posted either way. |
+| `impact` | none | `signals` or `model`, to include the impact level in the PR comment. |
+| `context` | PR title and description | Passed as `--context` on every review run (sets reviewer scope and enables Alignment when `impact` is `model`). |
+| `command` | `npx --yes @nicknisi/secondlook@latest` | Command used to invoke `secondlook`. Point it at a preinstalled binary on your runner to skip `npx`. |
+| `state-dir` | `~/.cache/secondlook` | Directory for incremental re-review state (`pr-<number>.json`). Works across pushes on persistent self-hosted runners. |
+
+## Exit behavior
+
+- Exit code `0` or `1` (under `min-score`): the Action still posts or updates the sticky PR comment, then exits with that status so branch protection sees the failure.
+- Exit code `2` (review could not run, or CodeRabbit check is not complete): the Action exits without overwriting an existing comment.
+
+## Security notes for self-hosted runners
+
+- **Restrict fork PRs:** Keep the `if: github.event.pull_request.head.repo.full_name == github.repository` guard and require maintainer approval for outside-contributor workflows on public repos so untrusted forks cannot edit workflow files.
+- **Isolate the OS user:** Run the runner as a dedicated user without access to unrelated sensitive files on the machine.
+- **Token separation:** `action.sh` strips `GH_TOKEN` and `GITHUB_TOKEN` (`env -u GH_TOKEN -u GITHUB_TOKEN`) when running `secondlook` in `review` mode, then posts the escaped Markdown comment afterwards with the workflow token.
+- **Strict comment ownership:** When updating an existing comment, `action.sh` matches only comments authored by `github-actions[bot]` that start with `<!-- secondlook -->`, so another user cannot hijack the target comment.

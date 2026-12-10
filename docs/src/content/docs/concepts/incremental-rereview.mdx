@@ -1,0 +1,72 @@
+---
+title: Incremental Re-review & Local State
+description: How secondlook persists workspace state under .git/secondlook/ and reuses prior review results across pushes.
+---
+
+When iterating on a branch or pull request, re-reviewing untouched files wastes time and tokens. secondlook supports incremental re-review automatically in local workspaces via `.git/secondlook/`, and explicitly in CI via `--state <file>` (or `Input.prior` in the library).
+
+## Automatic local state (`.git/secondlook/`)
+
+Whenever you run `secondlook` (or `sl`) locally, it stores a `ReviewState` v1 JSON file inside `<git-common-dir>/secondlook/` (resolved via `git rev-parse --git-common-dir`):
+
+- **Branch reviews:** `branch-<slug>-<hash>.json` (keyed by branch name and base ref).
+- **PR reviews:** `pr-<repo>-<number>-<hash>.json` (keyed by repository and PR number).
+- **Worktree-safe and clean:** Because it lives in the shared git common dir, state works seamlessly across git worktrees and never shows up in `git status`.
+
+Each state file stores:
+
+- The full `Result` (used automatically as `prior` on subsequent incremental re-runs)
+- A diff snapshot and `diffHash` for instant staleness detection (`✓ synced` vs `⚠ N files changed`)
+- Per-finding local triage (`open`, `dismissed`, `addressed`) keyed by `findingFingerprint`
+- Inline `posted` fingerprints and the `lastPost` record
+- The review options used (`types`, `impact`, `context`, `model`, `thinking`, `noTools`)
+
+### Triage behavior across re-runs
+
+- **`dismissed`** persists across re-runs if the finding is still reported.
+- **`addressed`** resets back to **`open`** if the re-run still flags the same finding (meaning the fix did not fully resolve it).
+- **`posted`** fingerprints persist for still-present findings so you can see what is already on GitHub.
+
+Pass `--fresh` on the CLI (or press `R` inside the TUI) to ignore cached files and run a full review from scratch.
+
+## Explicit state files for CI (`--state <file>`)
+
+For CI jobs and the [GitHub Action](/guides/github-action/) (`state-dir`), pass `--state <file>` to read and write a raw v1 `Result` JSON file directly:
+
+```bash
+secondlook --state .secondlook-state.json
+```
+
+`--state <file>` remains backward-compatible and bypasses `.git/secondlook/`.
+
+## What the per-file hash covers
+
+Inside `Result.files`, each reviewed file stores a SHA-256 hash covering:
+
+1. **The file's hunks and mode changes** (`ChangedFile.hash`, based on hunk content and line numbers rather than git blob IDs, so rebases that leave a file's hunks intact stay cached).
+2. **The resolved rules** for that file from the base commit.
+3. **The active lenses** (names, instructions, and types).
+4. **The host tools** granted to sessions (`read`, `grep`, `find`, `ast_search`).
+
+If any of those four inputs change for a file, that file is reviewed fresh.
+
+## How earlier findings are handled
+
+A bug reported in file `A` can depend on code in file `B` (for example, a caller you fixed in a follow-up commit). secondlook accounts for that:
+
+- **Nothing in the diff moved:** Every cached file carries over untouched, and no review sessions run.
+- **At least one file moved:** Clean, unchanged files stay cached. Unchanged files that had counted `logic` findings in `prior` are **re-reviewed** so lenses can verify whether those findings still hold against the updated code.
+- **Unscored notes:** Syntax and style notes do not force an unchanged file to re-run.
+- **Context on earlier findings:** Lenses reviewing a file with earlier findings are shown those findings and asked to report them again at their current lines if they still apply. Earlier findings a lens omits after completing its pass move into `Result.dropped`.
+- **Failed sessions never erase findings:** If a lens fails on a re-run, earlier findings from that lens are preserved rather than dropped.
+
+## Impact caching
+
+When `--impact model` runs with `prior`:
+
+- If nothing in the diff moved, the deterministic `signals` floor matches, and no `context` was supplied, the prior rubric result is reused.
+- Whenever `context` is supplied, the impact rubric re-runs so edits to a PR title or description refresh the `alignment` verdict without invalidating cached file reviews.
+
+## Local dirty-edit protection
+
+If tracked files change on disk *while* a local review is running, the CLI refuses to overwrite `--state` or `.git/secondlook/` so partial or mismatched results are never saved.

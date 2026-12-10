@@ -1,0 +1,1251 @@
+---
+import TuiMock from '../components/TuiMock.astro';
+import PrCommentMock from '../components/PrCommentMock.astro';
+import PiSessionMock from '../components/PiSessionMock.astro';
+
+const title = 'secondlook: code review that checks its own work';
+const description =
+  'A local code review that verifies every blocking finding against the actual code and scores the change 1 to 5. Run it from the CLI, inside pi, in GitHub Actions, or as a host-free TypeScript library.';
+const canonical = 'https://secondlook.nisi.sh/';
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content="https://secondlook.nisi.sh/social-preview.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content="https://secondlook.nisi.sh/social-preview.png" />
+    <script is:inline>
+      (() => {
+        const stored = typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+        const theme =
+          stored === 'light' || stored === 'dark'
+            ? stored
+            : window.matchMedia('(prefers-color-scheme: light)').matches
+              ? 'light'
+              : 'dark';
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/" aria-label="secondlook home">
+          <svg
+            class="brand-mark"
+            width="44"
+            height="26"
+            viewBox="0 0 124 72"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <path
+              d="M12 29 L56 32 C56 52 46 60 34 60 C21 60 12 50 12 29 Z"
+              class="eye-white"
+              stroke-width="4.5"
+              stroke-linejoin="round"></path>
+            <path
+              d="M68 32 L112 26 C112 49 102 60 90 60 C77 60 68 51 68 32 Z"
+              class="eye-white"
+              stroke-width="4.5"
+              stroke-linejoin="round"></path>
+            <circle cx="44" cy="43" r="9.5" fill="#0f172a"></circle>
+            <circle cx="46.5" cy="40" r="2.8" class="eye-glint"></circle>
+            <circle cx="100" cy="42" r="9.5" fill="#0f172a"></circle>
+            <circle cx="102.5" cy="39" r="2.8" class="eye-glint"></circle>
+            <path d="M10 27 L58 31" class="brow-left" stroke-width="5.5" stroke-linecap="round"></path>
+            <path d="M66 31 L114 24" class="brow-right" stroke-width="5.5" stroke-linecap="round"></path>
+          </svg>
+          <span class="wordmark">second<span class="accent">look</span></span>
+        </a>
+
+        <nav class="nav" aria-label="Primary">
+          <a href="/getting-started/quickstart/">Docs</a>
+          <a href="/guides/cli-and-tui/">CLI &amp; TUI</a>
+          <a href="/guides/pi-integration/">Pi</a>
+          <a href="/guides/github-action/">Action</a>
+          <a href="/reference/library/">Library</a>
+          <a href="https://github.com/nicknisi/secondlook" rel="noreferrer">GitHub</a>
+          <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Toggle color theme">
+            <span class="icon-sun" aria-hidden="true">&#9728;</span>
+            <span class="icon-moon" aria-hidden="true">&#9790;</span>
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <p class="eyebrow">CLI &middot; Pi &middot; GitHub Action &middot; TypeScript Library</p>
+            <h1>Code review that checks its own work.</h1>
+            <p class="lead">
+              secondlook reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass
+              to verify every blocker against the actual code, and computes a deterministic 1 to 5 score. It reads your
+              existing <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.greptile/</code>, and
+              <code>.coderabbit.yaml</code> from the base commit, with no config folder of its own.
+            </p>
+
+            <div class="install-box" role="region" aria-label="Install commands">
+              <div class="install-tabs" role="tablist" aria-label="Package manager">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  class="install-tab active"
+                  data-cmd="npm install -g @nicknisi/secondlook"
+                >
+                  npm
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="install-tab"
+                  data-cmd="mise use -g npm:@nicknisi/secondlook"
+                >
+                  mise
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="install-tab"
+                  data-cmd="pi install npm:@nicknisi/secondlook"
+                >
+                  pi
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  class="install-tab"
+                  data-cmd="pnpm add @nicknisi/secondlook"
+                >
+                  library
+                </button>
+              </div>
+              <div class="install-cmd-row">
+                <code><span class="prompt">$</span> <span id="install-cmd">npm install -g @nicknisi/secondlook</span></code>
+                <button type="button" class="copy-btn" id="copy-btn" aria-label="Copy install command">Copy</button>
+              </div>
+            </div>
+
+            <div class="cta-row">
+              <a class="btn btn-primary" href="/getting-started/quickstart/">Read the Quickstart</a>
+              <a class="btn btn-secondary" href="/concepts/how-it-works/">How It Works</a>
+            </div>
+          </div>
+
+          <div class="terminal-wrap" aria-label="Example secondlook terminal output">
+            <div class="terminal">
+              <div class="terminal-bar">
+                <span class="dot"></span>
+                <span class="dot"></span>
+                <span class="dot"></span>
+                <span class="terminal-title">secondlook 42 --impact signals</span>
+              </div>
+              <div class="terminal-body">
+                <div class="t-row">
+                  <span class="t-key">Confidence</span>
+                  <span class="t-score warn">3/5</span>
+                  <span class="t-text">1 blocking finding</span>
+                </div>
+                <div class="t-row">
+                  <span class="t-key">Impact</span>
+                  <span class="t-score high">4/5 high</span>
+                  <span class="t-muted">sensitive-area: src/auth/session.ts</span>
+                </div>
+                <div class="t-meta">a7c550d2b4e1 &middot; 4 of 4 files reviewed</div>
+
+                <div class="t-finding">
+                  <div class="t-finding-head">
+                    <span class="badge p1">P1</span>
+                    <span class="t-path">src/auth/session.ts:84</span>
+                    <span class="t-verified">[verified]</span>
+                  </div>
+                  <div class="t-title">Expired refresh tokens accepted when clock skew check skips null expiry</div>
+                  <div class="t-why">
+                    `expiresAt` is optional on legacy rows, so `Date.now() &gt; row.expiresAt` evaluates to `false` and
+                    issues a fresh session.
+                  </div>
+                  <div class="t-diff">
+                    <div class="t-diff-line ctx"><span class="ln">82</span>   const row = await sessions.find(id);</div>
+                    <div class="t-diff-line del"><span class="ln">83</span> - if (!row || row.expiresAt &lt; now) return null;</div>
+                    <div class="t-diff-line add target"><span class="ln">84</span> + if (!row || (row.expiresAt &amp;&amp; row.expiresAt &lt; now)) return null;</div>
+                  </div>
+                </div>
+
+                <div class="t-finding downgraded">
+                  <div class="t-finding-head">
+                    <span class="badge p2">P2</span>
+                    <span class="t-path">src/auth/session.ts:112</span>
+                    <span class="t-was">was P1</span>
+                  </div>
+                  <div class="t-title">Retry loop lacks upper bound on backoff delay</div>
+                  <div class="t-check">
+                    second look: caller caps attempts at 3 (`MAX_ATTEMPTS` on line 19), so delay cannot exceed 4s;
+                    downgraded to P2.
+                  </div>
+                </div>
+
+                <div class="t-foot">rules from: AGENTS.md, .greptile/config.json &middot; 3 sessions &middot; 18s</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-head">
+            <h2>See every output surface</h2>
+            <p>
+              The same verified findings render cleanly in your terminal, as a sticky GitHub PR comment, as deduplicated
+              inline review threads, or directly inside a pi session.
+            </p>
+          </div>
+
+          <div class="showcase-tabs" role="tablist" aria-label="Output surface previews">
+            <button type="button" role="tab" aria-selected="true" class="showcase-tab active" data-panel="tui">
+              Stateful TUI
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="showcase-tab" data-panel="pr-summary">
+              GitHub PR Summary
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="showcase-tab" data-panel="pr-inline">
+              Inline PR Thread
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="showcase-tab" data-panel="pi-session">
+              Pi /review
+            </button>
+          </div>
+
+          <div class="showcase-panels">
+            <div class="showcase-panel active" data-panel-id="tui">
+              <TuiMock />
+            </div>
+            <div class="showcase-panel" data-panel-id="pr-summary" hidden>
+              <PrCommentMock mode="summary" author="github-actions[bot]" />
+            </div>
+            <div class="showcase-panel" data-panel-id="pr-inline" hidden>
+              <PrCommentMock mode="inline" />
+            </div>
+            <div class="showcase-panel" data-panel-id="pi-session" hidden>
+              <PiSessionMock />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section alt-bg">
+        <div class="container">
+          <div class="section-head">
+            <h2>One engine, four ways to run it</h2>
+            <p>Every surface runs the same review pipeline, rules loader, and 1 to 5 scoring table.</p>
+          </div>
+
+          <div class="cards-4">
+            <a class="card" href="/guides/cli-and-tui/">
+              <div class="card-tag">Terminal</div>
+              <h3>CLI &amp; Stateful TUI</h3>
+              <p>
+                Run <code>sl</code> to resume saved reviews under <code>.git/secondlook/</code> or review live in a
+                two-pane TUI: filter, triage, fix with <code>pi</code> or <code>$EDITOR</code>, re-review incrementally,
+                or post directly to GitHub.
+              </p>
+              <span class="card-link">Explore CLI &amp; TUI &rarr;</span>
+            </a>
+
+            <a class="card" href="/guides/pi-integration/">
+              <div class="card-tag">Agent</div>
+              <h3>Pi Extension &amp; Tool</h3>
+              <p>
+                Use <code>/review</code> for status-bar progress and clean transcript output so &ldquo;fix the P1&rdquo;
+                works as your next prompt, or let the agent call the typed <code>secondlook</code> tool directly.
+              </p>
+              <span class="card-link">Set up Pi integration &rarr;</span>
+            </a>
+
+            <a class="card" href="/guides/github-action/">
+              <div class="card-tag">CI / CD</div>
+              <h3>GitHub Action</h3>
+              <p>
+                Keep one <code>&lt;!-- secondlook --&gt;</code> comment updated on every push, fail builds below
+                <code>min-score</code>, or score CodeRabbit&rsquo;s open threads on <code>ubuntu-latest</code> with no
+                model.
+              </p>
+              <span class="card-link">Configure GitHub Action &rarr;</span>
+            </a>
+
+            <a class="card" href="/reference/library/">
+              <div class="card-tag">SDK</div>
+              <h3>Host-Free TypeScript Library</h3>
+              <p>
+                Import <code>review()</code>, diff parsers, rule loaders, and GitHub-safe formatters with zero
+                dependency on <code>pi</code>, git, or disk. Pass any <code>Host</code> implementation.
+              </p>
+              <span class="card-link">Browse Library Reference &rarr;</span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="section-head">
+            <h2>Five stages, zero guesswork on the score</h2>
+            <p>
+              Models read the code and argue their case. Deterministic code handles anchoring, deduplication, and the
+              final number.
+            </p>
+          </div>
+
+          <ol class="pipeline">
+            <li>
+              <span class="step-num">01</span>
+              <h3>Prepare</h3>
+              <p>
+                Splits the diff, loads <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.greptile/</code>, and
+                <code>.coderabbit.yaml</code> from the base commit, and carries over unchanged files from
+                <code>--state</code>.
+              </p>
+            </li>
+            <li>
+              <span class="step-num">02</span>
+              <h3>Review</h3>
+              <p>
+                Packs whole files into 150k-char units, pre-annotates every diff line with <code>[OLD:n]</code> /
+                <code>[NEW:n]</code> tags, and runs read-only lenses.
+              </p>
+            </li>
+            <li>
+              <span class="step-num">03</span>
+              <h3>Check</h3>
+              <p>
+                Anchors every finding within 10 lines of a changed hunk and dedupes overlapping lines. Anything out of
+                range goes to <code>dropped</code> with a reason.
+              </p>
+            </li>
+            <li>
+              <span class="step-num">04</span>
+              <h3>Second Look</h3>
+              <p>
+                Every <code>P0</code> and <code>P1</code> goes to a verification pass that proves the bug from real code
+                and PR scope, or downgrades it to <code>P2</code> with <code>was</code> and <code>check</code>.
+              </p>
+            </li>
+            <li>
+              <span class="step-num">05</span>
+              <h3>Score</h3>
+              <p>
+                A fixed table in code turns counted <code>logic</code> findings into 1 to 5. Incomplete runs cap at 3;
+                optional <code>--impact</code> reports blast radius separately.
+              </p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="section alt-bg">
+        <div class="container">
+          <div class="section-head">
+            <h2>Built for untrusted diffs</h2>
+            <p>PRs can carry prompt injections or altered rules. secondlook isolates review sessions by default.</p>
+          </div>
+
+          <div class="trust-grid">
+            <div class="trust-item">
+              <h3>Base-commit rules only</h3>
+              <p>
+                Guidance and ignore patterns are read through <code>git cat-file blob</code> from the base commit, never
+                the working tree or PR head.
+              </p>
+            </div>
+            <div class="trust-item">
+              <h3>Stripped tokens &amp; clean sessions</h3>
+              <p>
+                Review subprocesses run with <code>GH_TOKEN</code> and <code>GITHUB_TOKEN</code> removed, and with
+                extensions, skills, context files, and MCP disabled.
+              </p>
+            </div>
+            <div class="trust-item">
+              <h3>Escaped PR output</h3>
+              <p>
+                Model text is sanitized before it reaches terminals or GitHub: control characters are stripped, Markdown
+                and HTML are escaped, and <code>@</code> / <code>#</code> are neutralized.
+              </p>
+            </div>
+          </div>
+
+          <div class="bottom-cta">
+            <a class="btn btn-primary" href="/getting-started/quickstart/">Get started with secondlook</a>
+            <a class="btn btn-secondary" href="/concepts/security/">Read the Security Model</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <span>secondlook &middot; MIT License</span>
+        <div class="footer-links">
+          <a href="/getting-started/quickstart/">Quickstart</a>
+          <a href="/reference/cli/">CLI Reference</a>
+          <a href="/reference/library/">Library API</a>
+          <a href="/concepts/security/">Security</a>
+          <a href="https://github.com/nicknisi/secondlook" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script is:inline>
+      (() => {
+        const tabs = document.querySelectorAll('.install-tab');
+        const cmdEl = document.getElementById('install-cmd');
+        const copyBtn = document.getElementById('copy-btn');
+        const themeToggle = document.getElementById('theme-toggle');
+
+        tabs.forEach((tab) => {
+          tab.addEventListener('click', () => {
+            tabs.forEach((t) => {
+              t.classList.remove('active');
+              t.setAttribute('aria-selected', 'false');
+            });
+            tab.classList.add('active');
+            tab.setAttribute('aria-selected', 'true');
+            if (cmdEl && tab.dataset.cmd) cmdEl.textContent = tab.dataset.cmd;
+          });
+        });
+
+        if (copyBtn && cmdEl) {
+          copyBtn.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(cmdEl.textContent || '');
+              copyBtn.textContent = 'Copied';
+              setTimeout(() => {
+                copyBtn.textContent = 'Copy';
+              }, 1600);
+            } catch {
+              copyBtn.textContent = 'Copy';
+            }
+          });
+        }
+
+        if (themeToggle) {
+          themeToggle.addEventListener('click', () => {
+            const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+            document.documentElement.dataset.theme = next;
+            try {
+              localStorage.setItem('starlight-theme', next);
+            } catch {
+              // ignore storage errors in restricted contexts
+            }
+          });
+        }
+
+        const showcaseTabs = document.querySelectorAll('.showcase-tab');
+        const showcasePanels = document.querySelectorAll('.showcase-panel');
+        showcaseTabs.forEach((tab) => {
+          tab.addEventListener('click', () => {
+            const target = tab.dataset.panel;
+            showcaseTabs.forEach((t) => {
+              t.classList.remove('active');
+              t.setAttribute('aria-selected', 'false');
+            });
+            tab.classList.add('active');
+            tab.setAttribute('aria-selected', 'true');
+            showcasePanels.forEach((panel) => {
+              const show = panel.dataset.panelId === target;
+              panel.classList.toggle('active', show);
+              panel.hidden = !show;
+            });
+          });
+        });
+      })();
+    </script>
+
+    <style>
+      :root {
+        --bg: #090d16;
+        --bg-alt: #0d1320;
+        --surface: #111827;
+        --surface-hover: #162033;
+        --border: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-strong: #0284c7;
+        --indigo: #818cf8;
+        --green: #4ade80;
+        --amber: #facc15;
+        --red: #f87171;
+        --eye-fill: #f8fafc;
+        --eye-stroke: #1e293b;
+        --dot-grid: rgba(148, 163, 184, 0.14);
+        --mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+        --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+        /* Starlight token aliases for shared visual mock components */
+        --sl-color-accent-high: #38bdf8;
+        --sl-color-white: #f8fafc;
+        --sl-color-gray-1: #e2e8f0;
+        --sl-color-gray-2: #cbd5e1;
+        --sl-color-gray-3: #94a3b8;
+        --sl-color-gray-5: #1e293b;
+        --sl-color-gray-6: #0f172a;
+        --sl-color-black: #090d16;
+        --sl-font-mono: var(--mono);
+      }
+
+      :root[data-theme='light'] {
+        --bg: #ffffff;
+        --bg-alt: #f8fafc;
+        --surface: #ffffff;
+        --surface-hover: #f1f5f9;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-strong: #0369a1;
+        --indigo: #6366f1;
+        --green: #16a34a;
+        --amber: #ca8a04;
+        --red: #dc2626;
+        --eye-fill: #ffffff;
+        --eye-stroke: #0f172a;
+        --dot-grid: rgba(15, 23, 42, 0.08);
+        --sl-color-accent-high: #0284c7;
+        --sl-color-white: #0f172a;
+        --sl-color-gray-1: #1e293b;
+        --sl-color-gray-2: #334155;
+        --sl-color-gray-3: #475569;
+        --sl-color-gray-5: #e2e8f0;
+        --sl-color-gray-6: #f1f5f9;
+        --sl-color-black: #ffffff;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+
+      code {
+        font-family: var(--mono);
+        font-size: 0.9em;
+      }
+
+      .container {
+        width: 100%;
+        max-width: 1140px;
+        margin: 0 auto;
+        padding: 0 1.5rem;
+      }
+
+      /* Header */
+      .site-header {
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        border-bottom: 1px solid var(--border);
+        background: color-mix(in srgb, var(--bg) 86%, transparent);
+        backdrop-filter: blur(12px);
+      }
+
+      .header-inner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 4rem;
+        gap: 1rem;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.6rem;
+        font-weight: 800;
+        font-size: 1.2rem;
+        letter-spacing: -0.03em;
+      }
+
+      .eye-white {
+        fill: var(--eye-fill);
+        stroke: var(--eye-stroke);
+      }
+
+      .eye-glint {
+        fill: var(--accent);
+      }
+
+      .brow-left {
+        stroke: var(--accent);
+      }
+
+      .brow-right {
+        stroke: var(--indigo);
+      }
+
+      .wordmark .accent {
+        color: var(--accent);
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        gap: 1.25rem;
+        font-size: 0.92rem;
+        color: var(--muted);
+      }
+
+      .nav a:hover {
+        color: var(--text);
+      }
+
+      .theme-toggle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 2rem;
+        height: 2rem;
+        border: 1px solid var(--border);
+        border-radius: 0.45rem;
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        font-size: 0.95rem;
+      }
+
+      .theme-toggle:hover {
+        border-color: var(--accent);
+      }
+
+      :root[data-theme='dark'] .icon-moon {
+        display: none;
+      }
+
+      :root[data-theme='light'] .icon-sun {
+        display: none;
+      }
+
+      /* Hero */
+      .hero {
+        padding: 4.5rem 0 4rem;
+        border-bottom: 1px solid var(--border);
+        background-image:
+          radial-gradient(600px 300px at 15% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent),
+          radial-gradient(500px 260px at 85% 10%, color-mix(in srgb, var(--indigo) 10%, transparent), transparent),
+          radial-gradient(var(--dot-grid) 1px, transparent 1px);
+        background-size: auto, auto, 22px 22px;
+      }
+
+      .hero-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+        gap: 3rem;
+        align-items: center;
+      }
+
+      .eyebrow {
+        margin: 0 0 0.9rem;
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--accent);
+      }
+
+      h1 {
+        margin: 0 0 1.15rem;
+        font-size: clamp(2.2rem, 4.2vw, 3.35rem);
+        line-height: 1.08;
+        letter-spacing: -0.035em;
+        font-weight: 800;
+      }
+
+      .lead {
+        margin: 0 0 1.75rem;
+        font-size: 1.05rem;
+        color: var(--muted);
+        max-width: 56ch;
+      }
+
+      .lead code {
+        color: var(--text);
+        background: color-mix(in srgb, var(--border) 60%, transparent);
+        padding: 0.1rem 0.35rem;
+        border-radius: 0.3rem;
+      }
+
+      /* Install switcher */
+      .install-box {
+        border: 1px solid var(--border);
+        border-radius: 0.7rem;
+        background: var(--surface);
+        overflow: hidden;
+        margin-bottom: 1.5rem;
+        max-width: 34rem;
+      }
+
+      .install-tabs {
+        display: flex;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-alt);
+      }
+
+      .install-tab {
+        appearance: none;
+        border: 0;
+        border-bottom: 2px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        padding: 0.5rem 0.9rem;
+        cursor: pointer;
+      }
+
+      .install-tab:hover {
+        color: var(--text);
+      }
+
+      .install-tab.active {
+        color: var(--accent);
+        border-bottom-color: var(--accent);
+      }
+
+      .install-cmd-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.75rem 0.95rem;
+      }
+
+      .install-cmd-row code {
+        overflow-x: auto;
+        white-space: nowrap;
+        font-size: 0.86rem;
+      }
+
+      .prompt {
+        color: var(--accent);
+        user-select: none;
+        margin-right: 0.25rem;
+      }
+
+      .copy-btn {
+        flex-shrink: 0;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: var(--bg-alt);
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        padding: 0.3rem 0.6rem;
+        cursor: pointer;
+      }
+
+      .copy-btn:hover {
+        color: var(--text);
+        border-color: var(--accent);
+      }
+
+      .cta-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0.7rem 1.2rem;
+        border-radius: 0.55rem;
+        font-weight: 600;
+        font-size: 0.95rem;
+        transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+      }
+
+      .btn-primary {
+        background: var(--accent-strong);
+        color: #ffffff;
+        border: 1px solid var(--accent-strong);
+      }
+
+      .btn-primary:hover {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #090d16;
+      }
+
+      .btn-secondary {
+        background: var(--surface);
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+
+      .btn-secondary:hover {
+        border-color: var(--accent);
+      }
+
+      /* Terminal preview (always dark terminal chrome for crisp readability) */
+      .terminal {
+        border: 1px solid #1e293b;
+        border-radius: 0.85rem;
+        background: #0b1120;
+        color: #e2e8f0;
+        font-family: var(--mono);
+        font-size: 0.8rem;
+        line-height: 1.55;
+        overflow: hidden;
+        box-shadow: 0 20px 50px rgba(2, 6, 23, 0.45);
+      }
+
+      .terminal-bar {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        padding: 0.65rem 0.95rem;
+        background: #0f172a;
+        border-bottom: 1px solid #1e293b;
+      }
+
+      .dot {
+        width: 0.62rem;
+        height: 0.62rem;
+        border-radius: 999px;
+        background: #334155;
+      }
+
+      .terminal-title {
+        margin-left: 0.4rem;
+        color: #94a3b8;
+        font-size: 0.76rem;
+      }
+
+      .terminal-body {
+        padding: 1rem 1.1rem;
+      }
+
+      .t-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 0.65rem;
+      }
+
+      .t-key {
+        color: #94a3b8;
+        width: 6.2rem;
+        flex-shrink: 0;
+      }
+
+      .t-score {
+        font-weight: 700;
+      }
+
+      .t-score.warn {
+        color: #facc15;
+      }
+
+      .t-score.high {
+        color: #f87171;
+      }
+
+      .t-muted,
+      .t-meta,
+      .t-was,
+      .t-check,
+      .t-foot {
+        color: #94a3b8;
+      }
+
+      .t-meta {
+        margin: 0.35rem 0 0.9rem;
+        font-size: 0.75rem;
+      }
+
+      .t-finding {
+        border: 1px solid #1e293b;
+        border-radius: 0.55rem;
+        background: #0f172a;
+        padding: 0.75rem 0.85rem;
+        margin-bottom: 0.75rem;
+      }
+
+      .t-finding.downgraded {
+        background: #0d1424;
+        border-style: dashed;
+      }
+
+      .t-finding-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        margin-bottom: 0.35rem;
+      }
+
+      .badge {
+        display: inline-block;
+        padding: 0.05rem 0.4rem;
+        border-radius: 0.25rem;
+        font-weight: 700;
+        font-size: 0.72rem;
+      }
+
+      .badge.p1 {
+        background: rgba(250, 204, 21, 0.16);
+        color: #facc15;
+      }
+
+      .badge.p2 {
+        background: rgba(56, 189, 248, 0.16);
+        color: #38bdf8;
+      }
+
+      .t-path {
+        color: #f8fafc;
+        font-weight: 600;
+      }
+
+      .t-verified {
+        color: #4ade80;
+        font-size: 0.75rem;
+      }
+
+      .t-title {
+        color: #f8fafc;
+        font-weight: 600;
+        margin-bottom: 0.25rem;
+      }
+
+      .t-why,
+      .t-check {
+        font-size: 0.75rem;
+      }
+
+      .t-diff {
+        margin-top: 0.6rem;
+        border: 1px solid #1e293b;
+        border-radius: 0.4rem;
+        background: #090d16;
+        padding: 0.4rem 0;
+        overflow-x: auto;
+      }
+
+      .t-diff-line {
+        padding: 0.05rem 0.65rem;
+        white-space: pre;
+        font-size: 0.72rem;
+      }
+
+      .t-diff-line .ln {
+        color: #64748b;
+        margin-right: 0.5rem;
+        user-select: none;
+      }
+
+      .t-diff-line.ctx {
+        color: #94a3b8;
+      }
+
+      .t-diff-line.del {
+        color: #fca5a5;
+        background: rgba(248, 113, 113, 0.09);
+      }
+
+      .t-diff-line.add {
+        color: #86efac;
+        background: rgba(74, 222, 128, 0.11);
+      }
+
+      .t-diff-line.target {
+        border-left: 2px solid #38bdf8;
+        padding-left: calc(0.65rem - 2px);
+      }
+
+      .t-foot {
+        font-size: 0.73rem;
+        margin-top: 0.5rem;
+      }
+
+      /* Sections */
+      .section {
+        padding: 4.25rem 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .alt-bg {
+        background: var(--bg-alt);
+      }
+
+      .section-head {
+        max-width: 44rem;
+        margin-bottom: 2.25rem;
+      }
+
+      .section-head h2 {
+        margin: 0 0 0.5rem;
+        font-size: clamp(1.55rem, 2.5vw, 2.1rem);
+        letter-spacing: -0.025em;
+        line-height: 1.2;
+      }
+
+      .section-head p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 1rem;
+      }
+
+      /* Surface showcase tabs */
+      .showcase-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-bottom: 1rem;
+      }
+
+      .showcase-tab {
+        appearance: none;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--surface);
+        color: var(--muted);
+        font-family: var(--mono);
+        font-size: 0.82rem;
+        padding: 0.45rem 0.85rem;
+        cursor: pointer;
+        transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+      }
+
+      .showcase-tab:hover {
+        color: var(--text);
+        border-color: var(--accent);
+      }
+
+      .showcase-tab.active {
+        color: var(--accent);
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+      }
+
+      .showcase-panels :global(figure) {
+        margin: 0;
+      }
+
+      /* Four surfaces grid */
+      .cards-4 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.25rem;
+      }
+
+      .card {
+        display: flex;
+        flex-direction: column;
+        padding: 1.4rem 1.5rem;
+        border: 1px solid var(--border);
+        border-radius: 0.8rem;
+        background: var(--surface);
+        transition: border-color 140ms ease, background-color 140ms ease;
+      }
+
+      .card:hover {
+        border-color: var(--accent);
+        background: var(--surface-hover);
+      }
+
+      .card-tag {
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--accent);
+        margin-bottom: 0.45rem;
+      }
+
+      .card h3 {
+        margin: 0 0 0.5rem;
+        font-size: 1.15rem;
+        letter-spacing: -0.015em;
+      }
+
+      .card p {
+        margin: 0 0 1rem;
+        color: var(--muted);
+        font-size: 0.94rem;
+        flex: 1;
+      }
+
+      .card p code {
+        color: var(--text);
+      }
+
+      .card-link {
+        font-size: 0.88rem;
+        font-weight: 600;
+        color: var(--accent);
+      }
+
+      /* Pipeline */
+      .pipeline {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 1rem;
+      }
+
+      .pipeline li {
+        border: 1px solid var(--border);
+        border-radius: 0.75rem;
+        background: var(--surface);
+        padding: 1.15rem 1.1rem;
+      }
+
+      .step-num {
+        display: inline-block;
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        font-weight: 700;
+        color: var(--accent);
+        margin-bottom: 0.4rem;
+      }
+
+      .pipeline h3 {
+        margin: 0 0 0.4rem;
+        font-size: 1rem;
+      }
+
+      .pipeline p {
+        margin: 0;
+        font-size: 0.86rem;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      /* Trust section */
+      .trust-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1.25rem;
+        margin-bottom: 2.25rem;
+      }
+
+      .trust-item {
+        border: 1px solid var(--border);
+        border-radius: 0.75rem;
+        background: var(--surface);
+        padding: 1.3rem 1.4rem;
+      }
+
+      .trust-item h3 {
+        margin: 0 0 0.45rem;
+        font-size: 1.05rem;
+      }
+
+      .trust-item p {
+        margin: 0;
+        font-size: 0.92rem;
+        color: var(--muted);
+      }
+
+      .bottom-cta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+      }
+
+      /* Footer */
+      .site-footer {
+        padding: 2rem 0;
+        font-size: 0.88rem;
+        color: var(--muted);
+      }
+
+      .footer-inner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+
+      .footer-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+      }
+
+      .footer-links a:hover {
+        color: var(--text);
+      }
+
+      /* Responsive */
+      @media (max-width: 980px) {
+        .hero-grid {
+          grid-template-columns: 1fr;
+          gap: 2.25rem;
+        }
+
+        .pipeline {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .trust-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 680px) {
+        .nav a:not(:first-child):not(:nth-last-child(2)) {
+          display: none;
+        }
+
+        .cards-4,
+        .pipeline {
+          grid-template-columns: 1fr;
+        }
+
+        .hero {
+          padding: 3rem 0 2.75rem;
+        }
+      }
+    </style>
+  </body>
+</html>

@@ -1,0 +1,139 @@
+---
+title: CLI Flags & Exit Codes
+description: Complete command-line reference for secondlook (sl) and its review, status, post, fix, and threads subcommands.
+---
+
+Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` and the shorthand alias `sl`.
+
+## Subcommands overview
+
+| Command | Model calls | What it does |
+| --- | --- | --- |
+| `secondlook [options] [pr]` | 0 if resuming on TTY | Opens the stateful TUI on a TTY (resumes saved review under `.git/secondlook/`, or runs live if none exists). Non-interactive runs review and auto-save state. |
+| `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. Uses cached unchanged files by default; pass `--fresh` to ignore cache. |
+| `secondlook status [options] [pr]` | None | Prints saved review score, staleness against the working tree, triage counts (`open`/`dismissed`/`addressed`), and last PR post. |
+| `secondlook post [summary\|inline] [options] [pr]` | None | Posts the last saved review from `.git/secondlook/` to GitHub (refuses dirty or stale local trees). |
+| `secondlook fix [<index>] [options]` | None (interactive `pi` optional) | Addresses open saved findings via interactive `pi` (default), `--copy`, `--print`, or `--editor`. |
+| `secondlook threads [options] [pr]` | None | Scores unresolved CodeRabbit review threads on a PR. |
+
+## `secondlook` and `secondlook review`
+
+```bash
+secondlook [options] [<pr-number | owner/repo#number | pr-url>]
+secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--pr [ref]` | none | Review a GitHub PR: number, `owner/repo#number`, PR URL, or omit `ref` to use the current branch's PR. Requires `gh`. Uses the PR title and description as `--context` unless overridden. Cannot be combined with `--base`. |
+| `--base <ref>` | `origin/HEAD` | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
+| `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
+| `--inline` | off | Shorthand for `--post inline`. |
+| `--fresh` | off | Ignore cached unchanged files from saved state and re-review every file from scratch. |
+| `--model <id>` | pi's default | Model id passed to `pi` for every review session. |
+| `--thinking <level>` | `medium` | Thinking level passed to `pi`. |
+| `--no-tools` | off | Review from the diff alone without `read`, `grep`, or `find`. |
+| `--types <list>` | `logic` | Finding types to look for: `logic`, `syntax`, `style`, or `all` (comma-separated). Only `logic` findings count toward the score. |
+| `--impact <signals\|model>` | off | Report an [impact level](/concepts/scoring-and-impact/#impact-level) (1 to 5). `signals` runs deterministic code; `model` adds one rubric session. |
+| `--context <text>` | none (or PR title + body) | Stated goal and scope for reviewers. Also enables the `alignment` category under `--impact model`. |
+| `--state <file>` | none | Read and write raw v1 `Result` JSON at `<file>` (used by CI and the GitHub Action; bypasses `.git/secondlook/`). |
+| `--comment` | off | Print the GitHub Markdown pull request comment to stdout instead of terminal text. |
+| `--json` | off | Print the structured `Result` object as JSON to stdout. |
+| `--plain` | off | Print terminal text directly instead of opening the interactive TUI. |
+| `--no-color` | off | Disable ANSI colors in output, spinner, and TUI. Also respects `NO_COLOR`. |
+| `-q, --quiet` | off | Hide the live progress spinner on stderr. |
+| `-v, --verbose` | off | Show full second-look confirmations on kept blockers and full explanations on syntax/style notes. |
+| `--min-score <n>` | none | Exit with code `1` when the confidence score is below `n` (`1` to `5`). |
+| `-V, --version` | - | Print the installed package version. |
+| `-h, --help` | - | Print command usage help. |
+
+## `secondlook status`
+
+```bash
+secondlook status [options] [<pr-ref>]
+```
+
+Inspects saved review state under `.git/secondlook/` with zero model calls.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--pr [ref]` | none | Inspect saved state for a pull request. |
+| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--json` | off | Print status as structured JSON. |
+| `--no-color` | off | Disable ANSI colors. |
+| `-h, --help` | - | Print subcommand help. |
+
+## `secondlook post`
+
+```bash
+secondlook post [summary | inline] [options] [<pr-ref>]
+```
+
+Posts the last saved review to GitHub without running a model, updating `posted` fingerprints and `lastPost` in `.git/secondlook/`. Refuses if a local checkout is dirty or stale relative to the saved review.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--inline` | off | Shorthand for `secondlook post inline`. |
+| `--pr [ref]` | none | Post the saved review for a pull request. |
+| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--all` | off | Include syntax/style notes when posting inline (default posts open `logic` findings). |
+| `-v, --verbose` | off | Include full second-look confirmations and note details. |
+| `--json` | off | Print the post result as JSON. |
+| `-h, --help` | - | Print subcommand help. |
+
+## `secondlook fix`
+
+```bash
+secondlook fix [<index>] [options]
+```
+
+Addresses open findings from the last saved review without running a review model. Pass a 1-based `<index>` to target a single finding; omit it to include all open `logic` findings.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--copy` | off | Copy the structured fix prompt to the system clipboard instead of launching `pi`. |
+| `--print` | off | Print the structured fix prompt to stdout. |
+| `--editor` | off | Open the finding at `file:line` in `$VISUAL` or `$EDITOR` (falling back to `vi`). |
+| `--all` | off | Include syntax/style notes alongside `logic` findings. |
+| `--pr [ref]` | none | Use saved state for a pull request (supports `--copy` and `--print`). |
+| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--model <id>` | pi's default | Model passed to interactive `pi`. |
+| `--thinking <level>` | pi's default | Thinking level passed to interactive `pi`. |
+| `-h, --help` | - | Print subcommand help. |
+
+## `secondlook threads`
+
+```bash
+secondlook threads [options] [<pr-number | owner/repo#number | pr-url>]
+```
+
+Scores unresolved CodeRabbit review threads on a pull request with no model calls. Requires `gh`. Without a PR argument, uses the current branch's open PR.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--pr <ref>` | current branch PR | Pull request number, `owner/repo#number`, or GitHub URL. |
+| `--post` | off | Post or update a sticky `<!-- secondlook -->` summary comment on the PR. |
+| `--comment` | off | Print the pull request comment (Markdown) instead of terminal text. |
+| `--json` | off | Print the `Result` as JSON. |
+| `--no-color` | off | Disable ANSI colors (also honors `NO_COLOR`). |
+| `-q, --quiet` | off | Hide the live progress spinner on stderr. |
+| `-v, --verbose` | off | Show full details for syntax/style notes. |
+| `--min-score <n>` | none | Exit with code `1` when the score is below `n` (`1` to `5`). |
+| `-h, --help` | - | Print `secondlook threads` help. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Command succeeded (and met `--min-score`, if specified). |
+| `1` | Review completed, but the score was below `--min-score`. |
+| `2` | Command could not run: invalid arguments, no saved state for `status`/`post`/`fix`, every session failed, CodeRabbit check incomplete, or empty diff / mid-run file changes under `--json`, `--comment`, or `--post`. |
+
+## Operational notes
+
+- **Automatic workspace state:** Local CLI runs store `ReviewState` v1 under `<git-common-dir>/secondlook/` keyed by branch + base ref or PR, shared across git worktrees without dirtying `git status`.
+- **Tracked vs untracked files:** Local runs review tracked commits plus tracked uncommitted edits on disk (commit SHA suffixed with `-dirty`). New untracked files are listed as skipped until you `git add` them.
+- **Concurrent edits:** If tracked files change while a local review is running, terminal mode prints a warning; `--json`, `--comment`, and `--post` fail with exit code `2`, and state files are not overwritten.
+- **Temporary PR checkouts:** `--pr` checks out the PR head into a detached temporary `git worktree` (when inside a matching clone) or a temporary partial clone (`--filter=blob:none --no-checkout`) and removes it in `finally`.
+- **Concurrency and timeout:** The CLI runs at most **3** `pi -p` sessions at once, and each session times out after **30 minutes**.
+- **Platform support:** The CLI targets macOS and Linux (Windows installs `pi` as `pi.cmd`). The TypeScript library works on any OS running Node.js >= 22.

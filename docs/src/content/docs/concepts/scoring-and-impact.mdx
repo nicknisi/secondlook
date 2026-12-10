@@ -1,0 +1,66 @@
+---
+title: Scoring & Impact
+description: How secondlook computes deterministic 1 to 5 confidence scores and optional 1 to 5 impact levels.
+---
+
+import ScoreImpactVisual from '../../../components/ScoreImpactVisual.astro';
+
+secondlook separates two questions that often get conflated in code review:
+
+- **Confidence score (1 to 5):** How likely is this change to have a defect?
+- **Impact level (1 to 5, opt-in):** How much is at stake if this change is wrong, regardless of whether the review found bugs?
+
+<ScoreImpactVisual />
+
+## Confidence score
+
+Only `logic` findings that survive anchoring and the second-look verification pass count toward the score. Syntax and style notes are displayed to the author without lowering the number.
+
+| Score | Meaning | Condition (counted `logic` findings) |
+| --- | --- | --- |
+| **5** | Clean | No `P0` or `P1`, and at most one `P2` |
+| **4** | Minor issues | No `P0` or `P1`, and two or more `P2` |
+| **3** | One blocker | Exactly one `P1` (and no `P0`) |
+| **2** | Major issues | Two or more `P1`, or one `P0` |
+| **1** | Critical issues | Two or more `P0` |
+
+### Incomplete review cap
+
+If any review or verification session throws, returns invalid JSON, or leaves a changed file unreviewed (`coverage.failed.length > 0` or `reviewed + cached < files`), the score is capped at **3**. An incomplete run can never look like a clean 4 or 5.
+
+## Impact level
+
+Enable impact scoring with `--impact signals` or `--impact model` (or `Input.impact` in the library). Impact never alters the confidence score.
+
+Levels map to three bands:
+
+- **1 to 2:** `low`
+- **3:** `medium`
+- **4 to 5:** `high`
+
+### Deterministic signals (`--impact signals`)
+
+`impactOf()` runs with zero model calls over the **entire** diff, including ignored files (a lockfile change is still a dependency change even if you skip reviewing it). It starts at **1** and adds points up to a cap of **5**:
+
+| Signal | Adds | Trigger |
+| --- | --- | --- |
+| `sensitive-area` | +2 | Path segments include terms like `auth`, `oauth`, `sso`, `jwt`, `login`, `password`, `secret`, `credentials`, `permissions`, `rbac`, `payments`, `billing`, `stripe`, `pii`, `crypto`, `encrypt`. |
+| `one-way-change` | +2 | `.sql` or `.prisma` file, or a path segment matching `migration(s)` / `migrate`. |
+| `dependencies-or-infra` | +1 | Package manifests or lockfiles (`package.json`, `pnpm-lock.yaml`, `go.mod`, `Cargo.toml`, `pyproject.toml`, etc.), CI workflows (`.github/workflows`, `.circleci`), `Dockerfile`, `docker-compose`, `action.yml`, Kubernetes/Helm, or Terraform files. |
+| `public-surface` | +1 | Removed line opening an exported declaration (`export`, `pub`, `public`), or changes to `.proto`, `.graphql`, `.gql`, OpenAPI, or Swagger schemas. |
+| `large-change` | +1 | More than 400 added or removed lines across non-test source files. |
+| `no-test-change` | +1 | One or more non-test source files changed with no test file changed in the diff. |
+
+### Rubric pass (`--impact model`)
+
+`--impact model` runs one additional model session (`lens: "impact"`) that rates the change on a 1 to 3 scale across weighted rubric categories:
+
+| Category | Weight | 1 / 2 / 3 labels | What it evaluates |
+| --- | --- | --- | --- |
+| `impact` | 2.0 | `small` / `medium` / `large` | Blast radius if the change is wrong (access, validation, sensitive data, infra). |
+| `verification` | 2.0 | `good` / `decent` / `poor` | How thoroughly the change's own tests prove the new behavior and edge cases. |
+| `rollback` | 1.5 | `low` / `medium` / `high` | Difficulty of undoing after merge (clean revert vs extra steps vs one-way migration). |
+| `detection` | 1.0 | `good` / `decent` / `poor` | Likelihood a breakage fails loudly versus hiding behind swallowed errors or fallbacks. |
+| `alignment` | 1.0 | `good` / `decent` / `poor` | Only included when `context` is provided. Whether the diff matches the stated goal in `<description>`. |
+
+Code computes the final impact level from the rubric verdicts and **can only raise the deterministic `signals` floor, never lower it**. If the impact session fails, secondlook falls back to the `signals` floor, records the reason in `impact.error`, and does not cap the confidence score.

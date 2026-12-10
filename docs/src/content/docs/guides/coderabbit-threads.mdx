@@ -1,0 +1,48 @@
+---
+title: CodeRabbit Thread Scoring
+description: Turn unresolved CodeRabbit review threads into a deterministic 1 to 5 score with no model calls.
+---
+
+If a repository already runs CodeRabbit on pull requests, `secondlook threads` reads CodeRabbit's unresolved review threads via GitHub GraphQL and scores them with the exact same 1 to 5 score table. No model runs and no tokens are spent.
+
+```bash
+# Score the current branch's open PR
+secondlook threads
+
+# Score a specific PR by number, owner/repo#number, or URL
+secondlook threads --pr 270
+secondlook threads 270
+
+# Post or update a sticky summary comment on the PR
+secondlook threads --pr 270 --post
+
+# Fail CI if the score is below 5
+secondlook threads --pr 270 --min-score 5
+```
+
+## Severity mapping
+
+CodeRabbit opens each review thread with a severity header followed by a bold summary line. secondlook maps each unresolved thread authored by `coderabbitai` into a standard finding:
+
+| CodeRabbit severity | Mapped priority | Finding type | Counts in score |
+| --- | --- | --- | --- |
+| Critical | `P0` | `logic` | Yes |
+| Major | `P1` | `logic` | Yes |
+| Minor | `P2` | `logic` | Yes |
+| Trivial, Info | `P2` | `style` | No (listed as note) |
+| Unreadable format | `P1` | `logic` | Yes (fails safe) |
+
+If a thread's severity header cannot be parsed, secondlook treats it as a blocking `P1` so an unrecognized issue can never silently pass as a 5/5.
+
+## Head-commit verification
+
+`secondlook threads` refuses to score a PR (exiting with status `2`) unless the `CodeRabbit` check run on the PR's latest head commit has `status: COMPLETED` and `conclusion: SUCCESS`.
+
+This prevents a false 5/5 on a brand-new push that CodeRabbit has not finished reviewing yet, or when CodeRabbit skipped the commit.
+
+## Limits and flags
+
+- Requires an authenticated [`gh`](https://cli.github.com/) CLI.
+- Fetches up to 100 review threads in a single GraphQL query (`THREADS_QUERY`). If a PR has more than 100 threads, secondlook refuses to guess a partial score and exits with status `2`.
+- Supports `--pr <ref>`, `--post`, `--comment`, `--json`, `--no-color`, `-q`/`--quiet`, `-v`/`--verbose`, `--min-score <n>`, and `-h`/`--help`.
+- Runs cleanly on GitHub-hosted `ubuntu-latest` runners via the [GitHub Action](/guides/github-action/#coderabbit-mode-ubuntu-latest) with `source: coderabbit`.

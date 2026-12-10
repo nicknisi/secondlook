@@ -1,0 +1,128 @@
+---
+// Visual mock of /review running inside pi with status bar progress and clean transcript handoff.
+---
+
+<figure class="pi-mock not-content" aria-label="Example /review session inside pi">
+  <div class="pi-chrome">
+    <span class="pi-title">pi &middot; ~/repo</span>
+    <span class="pi-status">secondlook: second look (verifying 2 blockers)&hellip;</span>
+  </div>
+
+  <div class="pi-body">
+    <div class="pi-msg user">
+      <span class="pi-prompt">&gt;</span>
+      <code>/review 42 --impact signals</code>
+    </div>
+
+    <div class="pi-card">
+      <div class="pi-card-label">review &middot; plain transcript (ANSI-free, ready for the agent)</div>
+      <pre><code>Confidence  3/5  1 blocking finding
+Impact      4/5  high
+            sensitive-area: src/auth/session.ts
+a7c550d2b4e1  4 of 4 files reviewed
+
+  P1  src/auth/session.ts:84  [verified]
+      Expired refresh tokens accepted on null expiry
+      expiresAt is optional on legacy rows, so row.expiresAt &lt; now is skipped.
+
+  P2  src/auth/session.ts:112  was P1
+      Retry loop lacks upper bound on backoff delay
+      second look: caller caps attempts at 3 (line 19), so delay cannot exceed 4s.
+
+rules from: AGENTS.md, .greptile/config.json
+3 sessions  18s</code></pre>
+    </div>
+
+    <div class="pi-msg user followup">
+      <span class="pi-prompt">&gt;</span>
+      <span>fix the P1 and add a regression test for null expiresAt</span>
+    </div>
+  </div>
+</figure>
+
+<style>
+  .pi-mock {
+    margin: 1.5rem 0;
+    border-radius: 0.75rem;
+    border: 1px solid #1e293b;
+    background: #0b1120;
+    color: #e2e8f0;
+    font-family: var(--sl-font-mono);
+    font-size: 0.8rem;
+    overflow: hidden;
+  }
+
+  .pi-chrome {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.55rem 0.9rem;
+    background: #0f172a;
+    border-bottom: 1px solid #1e293b;
+    font-size: 0.74rem;
+  }
+
+  .pi-title {
+    color: #94a3b8;
+  }
+
+  .pi-status {
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    padding: 0.12rem 0.55rem;
+    border-radius: 999px;
+  }
+
+  .pi-body {
+    padding: 0.95rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .pi-msg {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    color: #f8fafc;
+  }
+
+  .pi-prompt {
+    color: #38bdf8;
+    font-weight: 700;
+  }
+
+  .pi-card {
+    border: 1px solid #1e293b;
+    border-radius: 0.55rem;
+    background: #0f172a;
+    overflow: hidden;
+  }
+
+  .pi-card-label {
+    padding: 0.35rem 0.75rem;
+    font-size: 0.7rem;
+    color: #94a3b8;
+    background: #131c31;
+    border-bottom: 1px solid #1e293b;
+  }
+
+  .pi-card pre {
+    margin: 0;
+    padding: 0.75rem 0.85rem;
+    overflow-x: auto;
+    line-height: 1.5;
+    font-size: 0.76rem;
+    color: #cbd5e1;
+    background: transparent;
+  }
+
+  .pi-msg.followup {
+    padding-top: 0.2rem;
+    border-top: 1px dashed #1e293b;
+    color: #86efac;
+  }
+</style>
