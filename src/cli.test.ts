@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { main, parsePr, piReply, realDeps, type Deps, type Session } from './cli.js';
+import { fileStateStore } from './state.js';
 
 const HEAD = 'a1b2c3d4'.repeat(5);
 const BASE = 'b'.repeat(40);
@@ -679,42 +680,300 @@ describe('secondlook --pr', () => {
     expect(reviewBody.comments[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
   });
 
-  it('auto-opens TUI on TTY only when findings exist and --plain/--json/--comment/--post are not set', async () => {
+  it('opens stateful TUI immediately on TTY (resumes saved or runs live), and skips TUI with --plain', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-tui-'));
+    const store = fileStateStore(dir);
     let tuiCalls = 0;
-    // Clean 5/5 skips TUI even when deps.tui is present.
+
+    // Fresh launch with no saved state opens TUI right away even for a clean 5/5 review.
     const cleanRun = fake();
     await main([], {
       ...cleanRun.deps,
-      tui: async () => {
+      stateStore: async () => store,
+      currentBranch: async () => 'feat/clean',
+      tui: async (opts) => {
         tuiCalls += 1;
-        return {};
+        expect(opts.initialState).toBeUndefined();
+        const run = await opts.onReview?.({ fresh: false, onProgress: () => {} });
+        return run?.state ? { state: run.state } : {};
       },
     });
-    expect(tuiCalls).toBe(0);
+    expect(tuiCalls).toBe(1);
+    expect(cleanRun.sessions).toHaveLength(1);
+    expect(cleanRun.out[0]).toContain('Confidence  5/5');
 
-    // Findings present -> opens TUI, then prints summary to scrollback.
-    const withFindings = fake({ reply: blocker });
+    // Second launch on same branch resumes saved state with zero model calls.
+    const resumed = fake();
     await main([], {
-      ...withFindings.deps,
-      tui: async () => {
+      ...resumed.deps,
+      stateStore: async () => store,
+      currentBranch: async () => 'feat/clean',
+      tui: async (opts) => {
         tuiCalls += 1;
-        return { lastPost: { mode: 'summary', url: 'https://github.com/o/r/pull/1#issuecomment-1', updated: false } };
+        expect(opts.initialState?.result.score).toBe(5);
+        expect(opts.initialStaleness?.stale).toBe(false);
+        return {
+          ...(opts.initialState ? { state: opts.initialState } : {}),
+          lastPost: { mode: 'summary', url: 'https://github.com/o/r/pull/1#issuecomment-1', updated: false },
+        };
       },
     });
-    expect(tuiCalls).toBe(1);
-    expect(withFindings.out[0]).toContain('Confidence  3/5');
-    expect(withFindings.out[1]).toContain('posted summary comment: https://github.com/o/r/pull/1#issuecomment-1');
+    expect(tuiCalls).toBe(2);
+    expect(resumed.sessions).toHaveLength(0);
+    expect(resumed.out[0]).toContain('Confidence  5/5');
+    expect(resumed.out[1]).toContain('posted summary comment: https://github.com/o/r/pull/1#issuecomment-1');
 
-    // --plain skips TUI even with findings.
+    // `review` subcommand forces a fresh/incremental run inside TUI instead of resuming idle state.
+    const rerun = fake({ reply: blocker });
+    await main(['review', '--fresh'], {
+      ...rerun.deps,
+      stateStore: async () => store,
+      currentBranch: async () => 'feat/clean',
+      tui: async (opts) => {
+        tuiCalls += 1;
+        expect(opts.initialState).toBeUndefined();
+        const run = await opts.onReview?.({ fresh: true, onProgress: () => {} });
+        return run?.state ? { state: run.state } : {};
+      },
+    });
+    expect(tuiCalls).toBe(3);
+    expect(rerun.sessions).toHaveLength(2);
+    expect(rerun.out[0]).toContain('Confidence  3/5');
+
+    // --plain skips TUI even when deps.tui is present.
     const plainRun = fake({ reply: blocker });
-    await main(['--plain'], {
+    await main(['--plain', '--fresh'], {
       ...plainRun.deps,
+      stateStore: async () => store,
+      currentBranch: async () => 'feat/clean',
       tui: async () => {
         tuiCalls += 1;
         return {};
       },
     });
-    expect(tuiCalls).toBe(1);
+    expect(tuiCalls).toBe(3);
+  });
+
+  it('bypasses saved TUI state when review-changing flags or --state are passed', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-flags-'));
+    const store = fileStateStore(dir);
+    const branch = async (): Promise<string> => 'feat/flags';
+
+    // Seed saved state with a clean default review.
+    const seed = fake();
+    await main(['--plain'], { ...seed.deps, stateStore: async () => store, currentBranch: branch });
+    expect(seed.sessions).toHaveLength(1);
+
+    const stateFile = join(dir, 'explicit.json');
+    const cases: { argv: string[]; expectSession?: (sessions: Session[]) => void }[] = [
+      { argv: ['--types', 'all'], expectSession: (s) => expect(s.length).toBeGreaterThan(0) },
+      { argv: ['--impact', 'signals'] },
+      {
+        argv: ['--context', 'focus on cancellation'],
+        expectSession: (s) => expect(s[0]?.prompt).toContain('focus on cancellation'),
+      },
+      { argv: ['--model', 'other/model'], expectSession: (s) => expect(s[0]?.model).toBe('other/model') },
+      { argv: ['--thinking', 'high'], expectSession: (s) => expect(s[0]?.thinking).toBe('high') },
+      { argv: ['--no-tools'], expectSession: (s) => expect(s[0]?.tools).toEqual([]) },
+      { argv: ['--state', stateFile], expectSession: (s) => expect(s.length).toBeGreaterThan(0) },
+    ];
+
+    for (const { argv, expectSession } of cases) {
+      const run = fake();
+      let gotInitial: unknown = 'unset';
+      await main(argv, {
+        ...run.deps,
+        stateStore: async () => store,
+        currentBranch: branch,
+        tui: async (opts) => {
+          gotInitial = opts.initialState;
+          const res = await opts.onReview?.({ fresh: false, onProgress: () => {} });
+          return res?.state ? { state: res.state } : {};
+        },
+      });
+      expect(gotInitial, argv.join(' ')).toBeUndefined();
+      expectSession?.(run.sessions);
+    }
+
+    const written = JSON.parse(await readFile(stateFile, 'utf8')) as { version: number; score: number };
+    expect(written).toMatchObject({ version: 1, score: 5 });
+  });
+
+  it('applies --fresh only to the initial TUI review pass so subsequent r re-reviews stay incremental', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-fresh-'));
+    const store = fileStateStore(dir);
+    const branch = async (): Promise<string> => 'feat/fresh';
+
+    // Seed saved state so a fresh pass must bypass it.
+    const seed = fake();
+    await main(['--plain'], { ...seed.deps, stateStore: async () => store, currentBranch: branch });
+    expect(seed.sessions).toHaveLength(1);
+
+    const run = fake();
+    let secondRunCached = -1;
+    let thirdRunReviewed = -1;
+    await main(['--fresh'], {
+      ...run.deps,
+      stateStore: async () => store,
+      currentBranch: branch,
+      tui: async (opts) => {
+        expect(opts.initialState).toBeUndefined();
+        // Initial TUI startup pass calls onReview with fresh: false; --fresh should force a fresh run here.
+        const first = await opts.onReview?.({ fresh: false, onProgress: () => {} });
+        expect(first?.state?.result.coverage).toMatchObject({ reviewed: 1, cached: 0 });
+        expect(run.sessions).toHaveLength(1);
+
+        // Pressing `r` (fresh: false) should now reuse cached unchanged files incrementally.
+        const second = await opts.onReview?.({ fresh: false, onProgress: () => {} });
+        secondRunCached = second?.state?.result.coverage.cached ?? -1;
+        expect(run.sessions).toHaveLength(1);
+
+        // Pressing `R` (fresh: true) should still run a full uncached review.
+        const third = await opts.onReview?.({ fresh: true, onProgress: () => {} });
+        thirdRunReviewed = third?.state?.result.coverage.reviewed ?? -1;
+        expect(run.sessions).toHaveLength(2);
+        return third?.state ? { state: third.state } : {};
+      },
+    });
+    expect(secondRunCached).toBe(1);
+    expect(thirdRunReviewed).toBe(1);
+  });
+
+  it('supports stateful shell subcommands: status, post, and fix against saved .git/secondlook state', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-sub-'));
+    const store = fileStateStore(dir);
+    const branch = async (): Promise<string> => 'feat/jobs';
+
+    // status before any review exists
+    const emptyStatus = fake();
+    expect(await main(['status'], { ...emptyStatus.deps, stateStore: async () => store, currentBranch: branch })).toBe(
+      0,
+    );
+    expect(emptyStatus.out[0]).toContain('no saved review for feat/jobs');
+
+    // Run a non-interactive review that saves state automatically.
+    const first = fake({ reply: blocker });
+    expect(
+      await main(['--plain', '--types', 'logic'], {
+        ...first.deps,
+        stateStore: async () => store,
+        currentBranch: branch,
+      }),
+    ).toBe(0);
+    expect(first.sessions).toHaveLength(2);
+
+    // `status --json` reports saved state with zero model calls.
+    const st = fake();
+    expect(await main(['status', '--json'], { ...st.deps, stateStore: async () => store, currentBranch: branch })).toBe(
+      0,
+    );
+    expect(st.sessions).toHaveLength(0);
+    expect(JSON.parse(st.out[0] ?? '{}')).toMatchObject({
+      exists: true,
+      score: 3,
+      stale: false,
+      counts: { total: 1, open: 1, openBlocking: 1, dismissed: 0, addressed: 0 },
+    });
+
+    // `status` detects stale working tree when diff changes.
+    const staleStatus = fake({ diff: DIFF.replace('queue.push(job);', 'queue.unshift(job);') });
+    expect(await main(['status'], { ...staleStatus.deps, stateStore: async () => store, currentBranch: branch })).toBe(
+      0,
+    );
+    expect(staleStatus.out[0]).toContain('stale (1 file changed since review)');
+
+    // `fix --print`, `fix --copy`, `fix --editor`, and default `fix` (pi) reuse saved state without model sessions.
+    let copied = '';
+    let edited = '';
+    let fixed = '';
+    const actions: NonNullable<Deps['actions']> = {
+      copyToClipboard: async (text) => {
+        copied = text;
+      },
+      openInEditor: async (_cwd, filePath, line) => {
+        edited = `${filePath}:${line}`;
+      },
+      fixWithPi: async (_cwd, prompt) => {
+        fixed = prompt;
+      },
+    };
+
+    const fixPrint = fake();
+    expect(
+      await main(['fix', '--print'], { ...fixPrint.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(fixPrint.out[0]).toContain('Cancelled job is queued again');
+    expect(fixPrint.out[0]).toContain('src/jobs.ts:11');
+
+    const fixCopy = fake();
+    expect(
+      await main(['fix', '1', '--copy'], {
+        ...fixCopy.deps,
+        stateStore: async () => store,
+        currentBranch: branch,
+        actions,
+      }),
+    ).toBe(0);
+    expect(copied).toContain('Cancelled job is queued again');
+    expect(fixCopy.out[0]).toContain('copied fix prompt for 1 finding');
+
+    const fixEd = fake();
+    expect(
+      await main(['fix', '--editor'], { ...fixEd.deps, stateStore: async () => store, currentBranch: branch, actions }),
+    ).toBe(0);
+    expect(edited).toBe('src/jobs.ts:11');
+
+    const fixPi = fake();
+    expect(await main(['fix'], { ...fixPi.deps, stateStore: async () => store, currentBranch: branch, actions })).toBe(
+      0,
+    );
+    expect(fixed).toContain('Cancelled job is queued again');
+    expect(fixPi.sessions).toHaveLength(0);
+
+    await expect(
+      main(['fix', '9'], { ...fake().deps, stateStore: async () => store, currentBranch: branch, actions }),
+    ).rejects.toThrow('finding #9 does not exist');
+
+    // `post inline` refuses a stale diff and succeeds on a clean matching PR, updating saved state.
+    const stalePost = fake({ diff: DIFF.replace('queue.push(job);', 'queue.unshift(job);') });
+    await expect(
+      main(['post', 'inline'], { ...stalePost.deps, stateStore: async () => store, currentBranch: branch }),
+    ).rejects.toThrow('working tree changed since the saved review');
+
+    const postedPayloads: string[] = [];
+    const postRun = fake({
+      gh: (args, stdin) => {
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return JSON.stringify({ number: 7, url: 'https://github.com/o/r/pull/7', headRefOid: HEAD });
+        }
+        if (args[1] === 'graphql') {
+          return JSON.stringify({
+            data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        if (args[1] === '-X' && args[2] === 'POST') {
+          postedPayloads.push(stdin ?? '');
+          return JSON.stringify({ html_url: 'https://github.com/o/r/pull/7#pullrequestreview-9' });
+        }
+        throw new Error(`unexpected gh ${args.join(' ')}`);
+      },
+    });
+    expect(
+      await main(['post', 'inline'], { ...postRun.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(postRun.sessions).toHaveLength(0);
+    expect(postRun.out[0]).toContain('posted 1 inline comment');
+    expect(postedPayloads).toHaveLength(1);
+
+    // Saved state now reflects the recorded post.
+    const afterPost = fake();
+    expect(
+      await main(['status', '--json'], { ...afterPost.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(JSON.parse(afterPost.out[0] ?? '{}')).toMatchObject({
+      counts: { posted: 1 },
+      lastPost: { mode: 'inline', posted: 1, url: 'https://github.com/o/r/pull/7#pullrequestreview-9' },
+    });
   });
 
   it('partial-clones into a temp dir when reviewing a PR URL from outside that repository, and cleans up on error', async () => {
@@ -894,5 +1153,41 @@ process.stdin.on('end', () => {
     } finally {
       process.env['PATH'] = path;
     }
+  });
+
+  it('persists review state automatically under .git/secondlook without dirtying git status', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    git('init', '-q');
+    await writeFile(join(dir, 'app.ts'), 'export const a = 1;\n');
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    await writeFile(join(dir, 'app.ts'), 'export const a = 2;\n');
+
+    const out: string[] = [];
+    const { tui: _dropTui, ...baseDeps } = realDeps(dir);
+    expect(
+      await main(['--base', 'HEAD', '--plain', '--types', 'logic'], {
+        ...baseDeps,
+        session: async () => ({ text: '{"findings":[]}' }),
+        write: (text) => out.push(text),
+      }),
+    ).toBe(0);
+
+    // State lives inside .git/secondlook and never appears as untracked in git status.
+    expect(git('status', '--porcelain').trim()).toBe('M app.ts');
+
+    const statusOut: string[] = [];
+    expect(
+      await main(['status', '--base', 'HEAD', '--json'], {
+        ...baseDeps,
+        write: (text) => statusOut.push(text),
+      }),
+    ).toBe(0);
+    expect(JSON.parse(statusOut[0] ?? '{}')).toMatchObject({
+      exists: true,
+      score: 5,
+      stale: false,
+    });
   });
 });
