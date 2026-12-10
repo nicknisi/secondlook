@@ -8,7 +8,7 @@ A local code review that checks its own work. It reviews a branch or GitHub pull
 
 Four ways to run it, all on the same engine:
 
-- **`secondlook`** on the command line (with an interactive keyboard TUI when findings exist, plus `--post` and `--inline` to comment directly on PRs).
+- **`secondlook`** (or **`sl`**) on the command line (with an interactive keyboard TUI when findings exist, plus `--post` and `--inline` to comment directly on PRs).
 - **`/review` and the `secondlook` tool** inside [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
 - **A [GitHub Action](#github-action)** for self-hosted runners (or `ubuntu-latest` for CodeRabbit thread scoring).
 - **`import { review } from '@nicknisi/secondlook'`** as a host-free TypeScript library. The engine imports nothing from pi, touches no disk or git, and takes a `Host` interface.
@@ -54,6 +54,8 @@ When run in an interactive terminal:
 ```sh
 secondlook [options] [<pr-number | owner/repo#number | pr-url>]
 ```
+
+Also installed under the shorthand alias `sl`.
 
 | Option                      | Meaning                                                                                                                                                             |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
