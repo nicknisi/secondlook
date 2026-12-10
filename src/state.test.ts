@@ -1,0 +1,226 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { findingFingerprint } from './format.js';
+import {
+  branchStateKey,
+  diffHashOf,
+  fileStateStore,
+  findingStatus,
+  formatFixPrompt,
+  formatRelativeAge,
+  isFindingPosted,
+  mergeTriageOnRerun,
+  openFindings,
+  orderedFindings,
+  prStateKey,
+  stalenessOf,
+  withPostResult,
+  type ReviewState,
+} from './state.js';
+import type { Finding, Result } from './types.js';
+
+const DIFF_A = [
+  'diff --git a/src/a.ts b/src/a.ts',
+  'index 1111111..2222222 100644',
+  '--- a/src/a.ts',
+  '+++ b/src/a.ts',
+  '@@ -1,2 +1,3 @@',
+  ' const a = 1;',
+  '+const b = 2;',
+  ' export { a };',
+  '',
+].join('\n');
+
+const DIFF_B =
+  DIFF_A +
+  [
+    'diff --git a/src/b.ts b/src/b.ts',
+    'index 1111111..3333333 100644',
+    '--- a/src/b.ts',
+    '+++ b/src/b.ts',
+    '@@ -1,1 +1,2 @@',
+    ' export const x = 1;',
+    '+export const y = 2;',
+    '',
+  ].join('\n');
+
+const F1: Finding = {
+  priority: 'P1',
+  type: 'logic',
+  path: 'src/a.ts',
+  line: 2,
+  title: 'Unused variable b',
+  why: 'b is never read.',
+  lens: 'general',
+  check: 'Verified on line 2.',
+};
+
+const F2: Finding = {
+  priority: 'P0',
+  type: 'logic',
+  path: 'src/a.ts',
+  line: 1,
+  title: 'Missing guard',
+  why: 'Throws on empty input.',
+  lens: 'general',
+};
+
+const F3: Finding = {
+  priority: 'P2',
+  type: 'style',
+  path: 'src/a.ts',
+  line: 3,
+  title: 'Naming nit',
+  why: 'Prefer descriptive names.',
+  lens: 'notes',
+};
+
+const sampleResult = (findings: Finding[] = [F1, F2, F3]): Result => ({
+  version: 1,
+  head: 'a'.repeat(40),
+  score: 2,
+  findings,
+  dropped: [],
+  coverage: { files: 1, reviewed: 1, cached: 0, failed: [] },
+  files: [{ path: 'src/a.ts', hash: 'h1' }],
+  tools: ['read'],
+  sources: [],
+  usage: { ms: 1200, runs: 2, tokens: 100, usd: 0.02 },
+});
+
+const sampleState = (overrides: Partial<ReviewState> = {}): ReviewState => ({
+  version: 1,
+  target: { kind: 'branch', label: 'feat/tui', baseRef: 'origin/HEAD', base: 'b'.repeat(40) },
+  reviewedAt: '2026-01-01T00:00:00.000Z',
+  result: sampleResult(),
+  diff: DIFF_A,
+  diffHash: diffHashOf(DIFF_A),
+  triage: {},
+  posted: [],
+  ...overrides,
+});
+
+let tempDir: string | undefined;
+afterEach(async () => {
+  if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  tempDir = undefined;
+});
+
+describe('state keys', () => {
+  it('derives filesystem-safe, distinct keys for branches and PRs', () => {
+    const a = branchStateKey('feat/tui/overhaul', 'origin/HEAD');
+    const b = branchStateKey('feat/tui/overhaul', 'main');
+    const c = prStateKey('NickNisi/SecondLook', '42');
+    const d = prStateKey('nicknisi/secondlook', '42');
+    expect(a).toMatch(/^branch-feat-tui-overhaul-[0-9a-f]{12}$/);
+    expect(a).not.toBe(b);
+    expect(c).toBe(d);
+    expect(c).toMatch(/^pr-nicknisi-secondlook-42-[0-9a-f]{12}$/);
+    expect(branchStateKey('../../etc/passwd', 'origin/HEAD')).not.toContain('/');
+  });
+});
+
+describe('stalenessOf', () => {
+  it('treats identical diff and index-only header changes as up to date, and counts modified/added files', () => {
+    const state = sampleState();
+    expect(stalenessOf(state, DIFF_A)).toEqual({ stale: false, changedFiles: 0, empty: false });
+    // Committing identical hunks only alters the git index line, not file content hashes.
+    const committedSame = DIFF_A.replace('index 1111111..2222222', 'index 1111111..9999999');
+    expect(stalenessOf(state, committedSame)).toEqual({ stale: false, changedFiles: 0, empty: false });
+
+    expect(stalenessOf(state, DIFF_B)).toEqual({ stale: true, changedFiles: 1, empty: false });
+    const modifiedA = DIFF_A.replace('+const b = 2;', '+const b = 3;');
+    expect(stalenessOf(state, modifiedA)).toEqual({ stale: true, changedFiles: 1, empty: false });
+    expect(stalenessOf(state, '')).toEqual({ stale: true, changedFiles: 1, empty: true });
+  });
+});
+
+describe('triage, ordering, and post tracking', () => {
+  it('orders logic findings by severity before notes and filters openFindings', () => {
+    expect(orderedFindings([F3, F1, F2]).map((f) => f.title)).toEqual([
+      'Missing guard',
+      'Unused variable b',
+      'Naming nit',
+    ]);
+    const state = sampleState({
+      triage: { [findingFingerprint(F2)]: 'dismissed' },
+    });
+    expect(findingStatus(state, F2)).toBe('dismissed');
+    expect(findingStatus(state, F1)).toBe('open');
+    expect(openFindings(state).map((f) => f.title)).toEqual(['Unused variable b']);
+    expect(openFindings(state, { includeNotes: true }).map((f) => f.title)).toEqual([
+      'Unused variable b',
+      'Naming nit',
+    ]);
+  });
+
+  it('preserves dismissed and posted entries across re-runs while resetting still-reproducing addressed items', () => {
+    const prior = sampleState({
+      triage: {
+        [findingFingerprint(F1)]: 'addressed',
+        [findingFingerprint(F2)]: 'dismissed',
+        [findingFingerprint(F3)]: 'dismissed',
+      },
+      posted: [findingFingerprint(F1), findingFingerprint(F3)],
+    });
+    // Re-run still reports F1 and F2, while F3 is gone.
+    const merged = mergeTriageOnRerun(prior, [F1, F2]);
+    expect(merged.triage).toEqual({ [findingFingerprint(F2)]: 'dismissed' });
+    expect(merged.posted).toEqual([findingFingerprint(F1)]);
+  });
+
+  it('records inline posted fingerprints and lastPost metadata', () => {
+    const updated = withPostResult(
+      sampleState(),
+      { mode: 'inline', url: 'https://github.com/o/r/pull/1#r1', posted: 1, skipped: 0, fallback: 0 },
+      [F1],
+      new Date('2026-01-02T00:00:00.000Z'),
+    );
+    expect(isFindingPosted(updated, F1)).toBe(true);
+    expect(isFindingPosted(updated, F2)).toBe(false);
+    expect(updated.lastPost).toMatchObject({ mode: 'inline', posted: 1, at: '2026-01-02T00:00:00.000Z' });
+  });
+});
+
+describe('formatFixPrompt and formatRelativeAge', () => {
+  it('formats a clean fix prompt and strips control characters from untrusted model text', () => {
+    const dirty: Finding = { ...F1, title: 'Bad\u001b[31m title\nline', why: 'Because\u0007 reasons' };
+    const prompt = formatFixPrompt([dirty], { targetLabel: 'feat/tui', prLabel: 'o/r#7' });
+    expect(prompt).toContain('feat/tui / PR o/r#7');
+    expect(prompt).toContain('1. [P1] src/a.ts:2 - Bad[31m title line');
+    expect(prompt).toContain('Why: Because reasons');
+    expect(prompt).toContain('Second look: Verified on line 2.');
+    expect(prompt).not.toContain('\u001b');
+    expect(prompt).not.toContain('\u0007');
+  });
+
+  it('formats compact relative ages', () => {
+    const now = Date.parse('2026-01-02T12:00:00.000Z');
+    expect(formatRelativeAge('2026-01-02T11:59:40.000Z', now)).toBe('just now');
+    expect(formatRelativeAge('2026-01-02T11:48:00.000Z', now)).toBe('12m ago');
+    expect(formatRelativeAge('2026-01-02T09:00:00.000Z', now)).toBe('3h ago');
+    expect(formatRelativeAge('2025-12-31T12:00:00.000Z', now)).toBe('2d ago');
+  });
+});
+
+describe('fileStateStore', () => {
+  it('persists, reloads, removes state atomically and ignores missing or corrupt files', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
+    const store = fileStateStore(tempDir);
+    const key = branchStateKey('feat/tui', 'origin/HEAD');
+
+    expect(await store.load(key)).toBeUndefined();
+    const state = sampleState();
+    await store.save(key, state);
+    expect(await store.load(key)).toEqual(state);
+
+    await writeFile(join(tempDir, 'corrupt.json'), '{not json');
+    expect(await store.load('corrupt')).toBeUndefined();
+
+    await expect(store.load('../escape')).rejects.toThrow('invalid state key');
+    await store.remove?.(key);
+    expect(await store.load(key)).toBeUndefined();
+  });
+});
