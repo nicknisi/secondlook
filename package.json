@@ -16,7 +16,8 @@
     "url": "git+https://github.com/nicknisi/secondlook.git"
   },
   "bin": {
-    "secondlook": "./dist/bin.js"
+    "secondlook": "./dist/bin.js",
+    "sl": "./dist/bin.js"
   },
   "files": [
     "dist",
