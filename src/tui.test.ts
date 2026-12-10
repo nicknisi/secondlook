@@ -92,15 +92,31 @@ describe('runTui', () => {
     expect(firstFrame).toContain('Missing null guard');
     expect(firstFrame).toContain('Line 11 accesses payload.id directly.');
     expect(firstFrame).toContain('>    11 + const added = 2;');
-    expect(firstFrame).toContain('1 of 2 selected for inline posting to o/r#42');
+    expect(firstFrame).toContain('1/2 checked [x] for inline PR comments on o/r#42');
+    expect(firstFrame).toContain('[ ] style  src/a.ts:12');
 
-    // Move down to the style note, toggle it on with Space, then post inline with `i`.
+    // Toggle help view with `?` and dismiss with `Esc`.
+    sendKey?.('?');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('Keyboard shortcuts');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('Post ONLY the [x] checked findings');
+    sendKey?.('\u001b');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('Missing null guard');
+
+    // Move down to the style note, check it with Space, press `i`, cancel with `n`, then confirm with `y`.
     sendKey?.('j');
     expect(stripAnsi(writes.at(-1) ?? '')).toContain('Prefer camelCase');
     sendKey?.(' ');
-    expect(stripAnsi(writes.at(-1) ?? '')).toContain('2 of 2 selected');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('2/2 checked [x]');
 
     sendKey?.('i');
+    expect(postedCalls).toEqual([]);
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('Post 2 checked findings as inline comments on o/r#42?');
+    sendKey?.('n');
+    expect(postedCalls).toEqual([]);
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('cancelled posting');
+
+    sendKey?.('i');
+    sendKey?.('y');
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(postedCalls).toEqual([{ mode: 'inline', titles: ['Missing null guard', 'Prefer camelCase'] }]);
     expect(stripAnsi(writes.at(-1) ?? '')).toContain(
@@ -143,7 +159,7 @@ describe('runTui', () => {
     sendKey?.(' ');
     sendKey?.('i');
     expect(called).toBe(0);
-    expect(stripAnsi(writes.at(-1) ?? '')).toContain('select at least one finding');
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('check at least one finding with Space first');
 
     sendKey?.('\u0003');
     await promise;

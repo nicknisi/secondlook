@@ -93,6 +93,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   let listOffset = 0;
   let detailOffset = 0;
   let busy = false;
+  let showHelp = false;
+  let pendingPost: { mode: PostMode; chosen: readonly Finding[] } | undefined;
   let status: { kind: 'info' | 'ok' | 'err'; text: string } | undefined;
   let lastPost: PostResult | undefined;
 
@@ -153,6 +155,30 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     return out;
   };
 
+  const keycap = (key: string, desc: string): string =>
+    `${io.truecolor ? rgb(56, 189, 248, key, true) : paint('1;36', key)} ${paint('2', desc)}`;
+
+  const helpLines = (cols: number): string[] => {
+    const w = Math.max(30, cols - 4);
+    const row = (key: string, desc: string): string => `  ${keycap(key.padEnd(10), clip(desc, Math.max(12, w - 12)))}`;
+    return [
+      `  ${paint('1', 'Keyboard shortcuts')}  ${paint('2', '(press ? or Esc to return)')}`,
+      '',
+      row('j / k / ↑↓', 'Move between findings and inspect each diff snippet'),
+      row('PgUp / Dn', 'Scroll the detail pane (or Ctrl-u / Ctrl-d)'),
+      ...(onPost
+        ? [
+            row('Space', 'Check or uncheck the highlighted finding for inline PR posting ([x])'),
+            row('a', 'Check all findings, or uncheck all when everything is checked'),
+            row('s', 'Post or update ONE sticky summary comment (score + table) on the PR (asks y/n)'),
+            row('i', 'Post ONLY the [x] checked findings as inline PR review comments (asks y/n)'),
+          ]
+        : []),
+      row('?', 'Toggle this help view'),
+      row('q / Esc', 'Quit TUI and print the concise summary to your terminal scrollback'),
+    ];
+  };
+
   const render = (): void => {
     const { cols: rawCols, rows: rawRows } = io.size();
     const cols = Math.max(50, rawCols);
@@ -191,38 +217,54 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       const isActive = i === cursor;
       const pointer = isActive ? (io.truecolor ? rgb(56, 189, 248, '▸', true) : paint('1;36', '▸')) : ' ';
       const box = onPost ? (selected.has(i) ? paint('32', '[x]') : paint('2', '[ ]')) + ' ' : '';
-      const badgeText = counts(item) ? item.priority : (item.type ?? 'note').slice(0, 4);
-      const badge = paint(priorityCode(item.priority), badgeText.padEnd(4));
+      const badgeText = counts(item) ? item.priority : (item.type ?? 'note');
+      const badge = paint(priorityCode(item.priority), badgeText.padEnd(6));
       const where = `${oneLine(item.path)}:${item.line}`;
       const suffix = item.was ? ` (was ${item.was})` : item.check ? ' [verified]' : '';
-      const plainBudget = Math.max(14, cols - (onPost ? 15 : 11));
+      const plainBudget = Math.max(14, cols - (onPost ? 17 : 13));
       const summary = clip(`${where}  ${oneLine(item.title)}${suffix}`, plainBudget);
       const line = `  ${pointer} ${box}${badge} ${isActive ? paint('1', summary) : summary}`;
       listRows.push(line);
     }
 
     const current = items[cursor];
-    const allDetail = current ? detailLinesFor(current, cols) : [paint('2', '  no findings')];
+    const allDetail = showHelp
+      ? helpLines(cols)
+      : current
+        ? detailLinesFor(current, cols)
+        : [paint('2', '  no findings')];
     const maxDetailOffset = Math.max(0, allDetail.length - detailHeight);
     if (detailOffset > maxDetailOffset) detailOffset = maxDetailOffset;
     const detailRows = allDetail.slice(detailOffset, detailOffset + detailHeight);
     while (detailRows.length < detailHeight) detailRows.push('');
 
-    const statusLine = status
-      ? `  ${paint(status.kind === 'ok' ? '32' : status.kind === 'err' ? '31' : '36', clip(status.text, cols - 4))}`
-      : paint(
-          '2',
+    const targetName = prLabel ?? 'the PR';
+    const statusLine = pendingPost
+      ? `  ${paint(
+          '1;33',
           clip(
-            onPost
-              ? `  ${selected.size} of ${items.length} selected for inline posting${prLabel ? ` to ${prLabel}` : ''}`
-              : '  read-only local view (push branch or pass --pr to enable PR posting)',
-            cols - 2,
+            pendingPost.mode === 'summary'
+              ? `Post 1 sticky summary comment (score + table) to ${targetName}?  [y] post  [n] cancel`
+              : `Post ${pendingPost.chosen.length} checked finding${pendingPost.chosen.length === 1 ? '' : 's'} as inline comments on ${targetName}?  [y] post  [n] cancel`,
+            cols - 4,
           ),
-        );
-    const keysText = onPost
-      ? '  j/k move · space select · a all/none · s post summary · i post inline · PgUp/Dn scroll · q quit'
-      : '  j/k move · PgUp/Dn scroll · q quit';
-    const footer = paint('2', clip(keysText, cols - 2));
+        )}`
+      : status
+        ? `  ${paint(status.kind === 'ok' ? '32' : status.kind === 'err' ? '31' : '36', clip(status.text, cols - 4))}`
+        : paint(
+            '2',
+            clip(
+              onPost
+                ? `  ${selected.size}/${items.length} checked [x] for inline PR comments on ${targetName} (press ? for key help)`
+                : '  read-only local view (push branch or pass --pr to enable PR posting; press ? for help)',
+              cols - 2,
+            ),
+          );
+    const footer = pendingPost
+      ? `  ${keycap('y/Enter', 'confirm post')}  ${keycap('n/Esc', 'cancel')}`
+      : onPost
+        ? `  ${keycap('j/k', 'move')}  ${keycap('Space', 'check')}  ${keycap('a', 'all/none')}  ${keycap('s', 'summary')}  ${keycap('i', 'inline')}  ${keycap('?', 'help')}  ${keycap('q', 'quit')}`
+        : `  ${keycap('j/k', 'move')}  ${keycap('PgUp/Dn', 'scroll')}  ${keycap('?', 'help')}  ${keycap('q', 'quit')}`;
 
     const frame = [header, rule, ...listRows, rule, ...detailRows, rule, statusLine, footer].join('\n');
     io.write(`${SYNC_START}${HOME_CLEAR}${frame}${SYNC_END}`);
@@ -242,14 +284,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       resolve(lastPost ? { lastPost } : {});
     };
 
-    const triggerPost = async (mode: PostMode): Promise<void> => {
+    const executePost = async (mode: PostMode, chosen: readonly Finding[]): Promise<void> => {
       if (!onPost || busy) return;
-      const chosen = items.filter((_item, index) => selected.has(index));
-      if (mode === 'inline' && chosen.length === 0) {
-        status = { kind: 'err', text: 'select at least one finding with Space (or press s for summary)' };
-        render();
-        return;
-      }
       busy = true;
       status = {
         kind: 'info',
@@ -280,8 +316,53 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       }
     };
 
+    const requestPost = (mode: PostMode): void => {
+      if (!onPost || busy) return;
+      const chosen = items.filter((_item, index) => selected.has(index));
+      if (mode === 'inline' && chosen.length === 0) {
+        status = {
+          kind: 'err',
+          text: 'check at least one finding with Space first (or press s for a summary comment)',
+        };
+        render();
+        return;
+      }
+      pendingPost = { mode, chosen };
+      render();
+    };
+
     const onKey = (key: string): void => {
-      if (key === '\u0003' || key === 'q' || key === '\u001b') {
+      if (key === '\u0003') {
+        finish();
+        return;
+      }
+      if (pendingPost) {
+        const { mode, chosen } = pendingPost;
+        if (key === 'y' || key === 'Y' || key === '\r' || key === '\n') {
+          pendingPost = undefined;
+          void executePost(mode, chosen);
+          return;
+        }
+        if (key === 'n' || key === 'N' || key === '\u001b' || key === 'q') {
+          pendingPost = undefined;
+          status = { kind: 'info', text: 'cancelled posting' };
+          render();
+        }
+        return;
+      }
+      if (key === '?') {
+        showHelp = !showHelp;
+        detailOffset = 0;
+        render();
+        return;
+      }
+      if (showHelp && key === '\u001b') {
+        showHelp = false;
+        detailOffset = 0;
+        render();
+        return;
+      }
+      if (key === 'q' || key === '\u001b') {
         finish();
         return;
       }
@@ -289,6 +370,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         if (cursor < items.length - 1) {
           cursor += 1;
           detailOffset = 0;
+          showHelp = false;
           render();
         }
         return;
@@ -297,6 +379,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         if (cursor > 0) {
           cursor -= 1;
           detailOffset = 0;
+          showHelp = false;
           render();
         }
         return;
@@ -304,12 +387,14 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       if (key === 'g' || key === '\u001b[H') {
         cursor = 0;
         detailOffset = 0;
+        showHelp = false;
         render();
         return;
       }
       if (key === 'G' || key === '\u001b[F') {
         cursor = Math.max(0, items.length - 1);
         detailOffset = 0;
+        showHelp = false;
         render();
         return;
       }
@@ -336,11 +421,11 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         return;
       }
       if (key === 's' && onPost) {
-        void triggerPost('summary');
+        requestPost('summary');
         return;
       }
       if (key === 'i' && onPost) {
-        void triggerPost('inline');
+        requestPost('inline');
       }
     };
 
