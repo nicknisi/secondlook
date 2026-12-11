@@ -1,5 +1,5 @@
 import { inDiffHunk, parseDiff } from './diff.js';
-import { inlineMarker, toComment, toInlineBody, toReviewSummary } from './format.js';
+import { inlineMarker, legacyFindingFingerprint, toComment, toInlineBody, toReviewSummary } from './format.js';
 import type { Finding, Result } from './types.js';
 
 /** Marker shared with action.sh so CLI --post and GitHub Actions update the same sticky comment. */
@@ -169,7 +169,8 @@ export async function postInline(
     const file = byPath.get(finding.path);
     if (file && inDiffHunk(file, finding.line)) {
       const marker = inlineMarker(finding);
-      if (existing.has(marker)) {
+      const legacyMarker = `<!-- secondlook:${legacyFindingFingerprint(finding)} -->`;
+      if (existing.has(marker) || existing.has(legacyMarker)) {
         skipped += 1;
       } else {
         comments.push({

@@ -53,6 +53,8 @@ export interface Lens {
 }
 
 export interface Finding {
+  /** Stable 12-char identity anchored on the code hunk (not generated wording). Present on findings produced by review(). */
+  id?: string;
   priority: Priority;
   /** Only `logic` findings count toward the score. Absent means `logic`, as in results written before findings had a type. */
   type?: FindingType;
@@ -89,6 +91,8 @@ export interface Impact {
   reasons: { signal: string; detail: string; from: 'signals' | 'model' }[];
   /** Every category the model pass rated, including the ones that passed. Present when `by` is `model`. */
   rubric?: RubricVerdict[];
+  /** Named SHA-256 input hashes the model rubric judged, so re-runs reuse verdicts when none of them moved. */
+  basis?: Record<string, string>;
   /** Why the model pass gave nothing, when it was asked for. The level is then the floor alone. */
   error?: string;
 }

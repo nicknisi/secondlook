@@ -130,6 +130,97 @@ export interface DiffSnippetLine {
   isTarget: boolean;
 }
 
+const normalizeCodeLine = (text: string): string => text.trim().replace(/\s+/g, ' ');
+
+/**
+ * Extract a line-number-independent code anchor for `targetLine` inside `file`.
+ * Survives line shifts above the hunk and LLM title rewording so finding identity stays stable across re-runs.
+ */
+export function lineAnchor(file: ChangedFile, targetLine: number): string {
+  if (file.hunks.length === 0) return `file:${file.hash}`;
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+  let hunkIndex = -1;
+  const rows: { oldLine?: number; newLine?: number; kind: 'add' | 'del' | 'ctx'; norm: string; hunkIndex: number }[] =
+    [];
+  for (const raw of file.text.split('\n')) {
+    if (raw.startsWith('diff --git ')) {
+      inHunk = false;
+      continue;
+    }
+    const match = HUNK.exec(raw);
+    if (match) {
+      oldLine = Number(match[1]);
+      newLine = Number(match[2]);
+      inHunk = true;
+      hunkIndex += 1;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (raw.startsWith('+')) {
+      rows.push({ newLine: newLine++, kind: 'add', norm: normalizeCodeLine(raw.slice(1)), hunkIndex });
+    } else if (raw.startsWith('-')) {
+      rows.push({ oldLine: oldLine++, kind: 'del', norm: normalizeCodeLine(raw.slice(1)), hunkIndex });
+    } else if (raw.startsWith(' ')) {
+      rows.push({
+        oldLine: oldLine++,
+        newLine: newLine++,
+        kind: 'ctx',
+        norm: normalizeCodeLine(raw.slice(1)),
+        hunkIndex,
+      });
+    }
+  }
+  const hitIndex = rows.findIndex((row) => (file.deleted ? row.oldLine === targetLine : row.newLine === targetLine));
+  if (hitIndex !== -1) {
+    const hit = rows[hitIndex]!;
+    let base = hit.norm;
+    if (base.length < 12) {
+      // Short/boilerplate lines like `}` or `return a;` include their nearest preceding non-empty line in the hunk.
+      for (let i = hitIndex - 1; i >= 0 && rows[i]?.hunkIndex === hit.hunkIndex; i--) {
+        if (rows[i]!.norm) {
+          base = `${rows[i]!.norm}\n${base}`;
+          break;
+        }
+      }
+    }
+    // Disambiguate repeated identical lines within the same file by occurrence order.
+    let occurrence = 0;
+    for (let i = 0; i < hitIndex; i++) {
+      const prev = rows[i]!;
+      let prevBase = prev.norm;
+      if (prevBase.length < 12) {
+        for (let j = i - 1; j >= 0 && rows[j]?.hunkIndex === prev.hunkIndex; j--) {
+          if (rows[j]!.norm) {
+            prevBase = `${rows[j]!.norm}\n${prevBase}`;
+            break;
+          }
+        }
+      }
+      if (prevBase === base) occurrence += 1;
+    }
+    return `line:${base}#${occurrence}`;
+  }
+  // Outside the hunk (within anchor slack): tie to the nearest hunk's changed lines + relative offset from hunk start.
+  let bestIndex = 0;
+  let bestDist = Infinity;
+  file.hunks.forEach((hunk, index) => {
+    const end = hunk.start + Math.max(hunk.lines, 1) - 1;
+    const dist = targetLine < hunk.start ? hunk.start - targetLine : targetLine > end ? targetLine - end : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIndex = index;
+    }
+  });
+  const hunk = file.hunks[bestIndex]!;
+  const hunkLines = rows
+    .filter((row) => row.hunkIndex === bestIndex && row.kind !== 'ctx')
+    .map((row) => `${row.kind}:${row.norm}`)
+    .join('\n');
+  return `hunk:${hunkLines}@${targetLine - hunk.start}`;
+}
+
 /** Extract up to `radius` diff lines before and after `targetLine` (new-side) from a file's unified diff. */
 export function diffSnippet(file: ChangedFile, targetLine: number, radius = 4): DiffSnippetLine[] {
   let oldLine = 0;

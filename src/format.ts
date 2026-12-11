@@ -237,12 +237,28 @@ export interface CommentOptions {
   verbose?: boolean;
 }
 
-/** Stable 12-char fingerprint identifying a finding for inline PR comment deduplication. */
-export function findingFingerprint(finding: Finding): string {
+const ID_RE = /^[0-9a-f]{12}$/i;
+
+/** Deterministic 12-char identity anchored on path, code anchor, lens, and finding kind (independent of wording). */
+export function findingId(path: string, anchor: string, lens: string, kind: string): string {
+  return createHash('sha256')
+    .update(`${oneLine(path)}\0${anchor}\0${lens}\0${kind}`)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+/** Legacy 12-char fingerprint based on path, line, and title (fallback and dual-match for pre-id PR markers). */
+export function legacyFindingFingerprint(finding: Finding): string {
   return createHash('sha256')
     .update(`${oneLine(finding.path)}\0${finding.line}\0${oneLine(finding.title)}`)
     .digest('hex')
     .slice(0, 12);
+}
+
+/** Stable 12-char fingerprint identifying a finding for triage and inline PR comment deduplication. */
+export function findingFingerprint(finding: Finding): string {
+  if (finding.id && ID_RE.test(finding.id)) return finding.id.toLowerCase();
+  return legacyFindingFingerprint(finding);
 }
 
 /** Hidden HTML marker embedded in each inline PR review comment so re-runs skip duplicates. */

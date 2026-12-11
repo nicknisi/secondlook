@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchored, annotateDiff, diffSnippet, inDiffHunk, parseDiff } from './diff.js';
+import { anchored, annotateDiff, diffSnippet, inDiffHunk, lineAnchor, parseDiff } from './diff.js';
 
 const MODIFIED = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -200,5 +200,30 @@ describe('inDiffHunk and diffSnippet', () => {
     const lines = diffSnippet(file, 11, 2);
     expect(lines.some((line) => line.isTarget && line.newLine === 11)).toBe(true);
     expect(lines.length).toBeLessThanOrEqual(5);
+  });
+
+  it('produces shift-invariant line anchors that distinguish adjacent and repeated lines', () => {
+    const dupDiff = [
+      'diff --git a/src/d.ts b/src/d.ts',
+      '--- a/src/d.ts',
+      '+++ b/src/d.ts',
+      '@@ -10,3 +10,5 @@',
+      ' function run() {',
+      '+  validate(input);',
+      '+  validate(input);',
+      '   return ok;',
+      ' }',
+      '',
+    ].join('\n');
+    const [orig] = parseDiff(dupDiff);
+    const [shifted] = parseDiff(dupDiff.replace('@@ -10,3 +10,5 @@', '@@ -25,3 +25,5 @@'));
+    if (!orig || !shifted) throw new Error('fixture did not parse');
+    // Line shift above the hunk keeps identical anchors.
+    expect(lineAnchor(orig, 11)).toBe(lineAnchor(shifted, 26));
+    expect(lineAnchor(orig, 13)).toBe(lineAnchor(shifted, 28));
+    // Repeated identical lines in the same file still get distinct occurrence anchors.
+    expect(lineAnchor(orig, 11)).not.toBe(lineAnchor(orig, 12));
+    // Adjacent distinct lines stay distinct.
+    expect(lineAnchor(orig, 12)).not.toBe(lineAnchor(orig, 13));
   });
 });
