@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { findingFingerprint } from './format.js';
 import { review } from './review.js';
 import type { Host, Lens, Result, RunRequest } from './types.js';
 
@@ -293,6 +294,55 @@ describe('review', () => {
         findings: [{ priority: 'P1', path: 'src/a.ts', line: 11 }],
         dropped: [],
       });
+    });
+
+    it('preserves finding id, fingerprint, and canonical title when a re-run rewords the title or lines shift above it', async () => {
+      const first = await before();
+      const firstFinding = first.findings[0]!;
+      expect(firstFinding.id).toMatch(/^[0-9a-f]{12}$/);
+
+      // Re-run after unrelated file B edits: model rewords the title on the same anchor.
+      const reworded = await bugs(
+        { diff: moved, head: 'two', prior: first },
+        fake({
+          general: { findings: [p1('src/a.ts', 11, 'Caller fails on missing value')] },
+          verify: { verdicts: [{ n: 1, keep: true, why: 'still broken' }] },
+        }).host,
+      );
+      expect(reworded.findings).toHaveLength(1);
+      expect(reworded.findings[0]?.id).toBe(firstFinding.id);
+      expect(findingFingerprint(reworded.findings[0]!)).toBe(findingFingerprint(firstFinding));
+      expect(reworded.findings[0]?.title).toBe('Breaks the caller');
+      expect(reworded.dropped).toEqual([]);
+
+      // Shift the hunk down by 3 lines (line 11 -> line 14) and reword again: code anchor keeps the same id.
+      const shiftedA = A.replace('@@ -10,2 +10,3 @@', '@@ -13,2 +13,3 @@');
+      const shifted = await bugs(
+        { diff: shiftedA + B, head: 'three', prior: first },
+        fake({
+          general: { findings: [p1('src/a.ts', 14, 'Broken caller after refactor')] },
+          verify: { verdicts: [{ n: 1, keep: true, why: 'line 14 still fails' }] },
+        }).host,
+      );
+      expect(shifted.findings).toHaveLength(1);
+      expect(shifted.findings[0]?.line).toBe(14);
+      expect(shifted.findings[0]?.id).toBe(firstFinding.id);
+      expect(findingFingerprint(shifted.findings[0]!)).toBe(findingFingerprint(firstFinding));
+      expect(shifted.findings[0]?.title).toBe('Breaks the caller');
+      expect(shifted.dropped).toEqual([]);
+
+      // Even when the flagged line itself is edited (changing its code anchor), explicit `sameAs` preserves identity.
+      const editedA = A.replace('+const b = 2;', '+const b = compute();');
+      const linked = await bugs(
+        { diff: editedA + B, head: 'four', prior: first },
+        fake({
+          general: { findings: [{ ...p1('src/a.ts', 11, 'Still breaks caller'), sameAs: firstFinding.id }] },
+          verify: { verdicts: [{ n: 1, keep: true, why: 'still fails' }] },
+        }).host,
+      );
+      expect(linked.findings[0]?.id).toBe(firstFinding.id);
+      expect(linked.findings[0]?.title).toBe('Breaks the caller');
+      expect(linked.dropped).toEqual([]);
     });
 
     it('keeps a finding the reviewer let go when the second look at another one fails', async () => {
@@ -629,6 +679,22 @@ describe('review', () => {
         verdict: 2,
         label: 'decent',
         why: 'also tweaks an unrelated helper',
+      });
+
+      // Re-running with identical diff and context reuses the cached impact rubric with zero model calls.
+      const unchangedRun = fake({ impact: withAlign });
+      const unchanged = await bugs(
+        { diff: A, head: 'one', impact: 'model', context: 'Fix pricing bug', prior: first },
+        unchangedRun.host,
+      );
+      expect(unchangedRun.calls).toEqual([]);
+      expect(unchanged.usage.runs).toBe(0);
+      expect(unchanged.impact).toEqual(first.impact);
+      expect(first.impact?.basis).toMatchObject({
+        diff: expect.any(String),
+        floor: expect.any(String),
+        tools: expect.any(String),
+        context: expect.any(String),
       });
 
       // Re-running with edited context refreshes Alignment while the unchanged file stays cached.

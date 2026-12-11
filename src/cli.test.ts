@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { main, parsePr, piReply, realDeps, type Deps, type Session } from './cli.js';
-import { fileStateStore } from './state.js';
+import { branchStateKey, fileStateStore } from './state.js';
 
 const HEAD = 'a1b2c3d4'.repeat(5);
 const BASE = 'b'.repeat(40);
@@ -882,6 +882,36 @@ describe('secondlook --pr', () => {
     );
     expect(staleStatus.out[0]).toContain('stale (1 file changed since review)');
 
+    // `status` reports unknown freshness instead of falsely claiming "up to date" when git fails.
+    const brokenGitStatus = fake({
+      git: (args) => {
+        if (args[0] === 'merge-base') throw new Error('fatal: Not a valid object name origin/HEAD');
+        if (args[0] === 'rev-parse') return '/repo\n';
+        return '';
+      },
+    });
+    expect(
+      await main(['status'], { ...brokenGitStatus.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(brokenGitStatus.out[0]).toContain('freshness unknown');
+    expect(brokenGitStatus.out[0]).not.toContain('up to date');
+
+    const brokenGitJson = fake({
+      git: (args) => {
+        if (args[0] === 'merge-base') throw new Error('fatal: Not a valid object name origin/HEAD');
+        if (args[0] === 'rev-parse') return '/repo\n';
+        return '';
+      },
+    });
+    expect(
+      await main(['status', '--json'], { ...brokenGitJson.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(JSON.parse(brokenGitJson.out[0] ?? '{}')).toMatchObject({
+      exists: true,
+      stale: null,
+      stalenessError: expect.stringContaining('origin/HEAD'),
+    });
+
     // `fix --print`, `fix --copy`, `fix --editor`, and default `fix` (pi) reuse saved state without model sessions.
     let copied = '';
     let edited = '';
@@ -974,6 +1004,25 @@ describe('secondlook --pr', () => {
       counts: { posted: 1 },
       lastPost: { mode: 'inline', posted: 1, url: 'https://github.com/o/r/pull/7#pullrequestreview-9' },
     });
+
+    // Corrupt saved state is reported explicitly by `status` and recovered cleanly by `review`.
+    await writeFile(join(dir, `${branchStateKey('feat/jobs', 'origin/HEAD')}.json`), '{broken');
+    const corruptStatus = fake();
+    expect(
+      await main(['status', '--json'], { ...corruptStatus.deps, stateStore: async () => store, currentBranch: branch }),
+    ).toBe(0);
+    expect(JSON.parse(corruptStatus.out[0] ?? '{}')).toMatchObject({ exists: true, corrupt: true });
+
+    const recovered = fake();
+    expect(
+      await main(['review', '--plain', '--types', 'logic'], {
+        ...recovered.deps,
+        stateStore: async () => store,
+        currentBranch: branch,
+      }),
+    ).toBe(0);
+    expect(recovered.out.join('\n')).toContain('note: ignored saved review state');
+    expect(await store.load(branchStateKey('feat/jobs', 'origin/HEAD'))).toBeDefined();
   });
 
   it('partial-clones into a temp dir when reviewing a PR URL from outside that repository, and cleans up on error', async () => {
@@ -1150,6 +1199,32 @@ process.stdin.on('end', () => {
         '--model',
         'some/model',
       ]);
+    } finally {
+      process.env['PATH'] = path;
+    }
+  });
+
+  it('kills an in-flight pi session immediately when its AbortSignal aborts', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-abort-'));
+    const stub = `#!/usr/bin/env node
+setTimeout(() => {}, 30000);
+`;
+    await writeFile(join(dir, 'pi'), stub);
+    await chmod(join(dir, 'pi'), 0o755);
+    const path = process.env['PATH'];
+    process.env['PATH'] = `${dir}:${path}`;
+    try {
+      const controller = new AbortController();
+      const pending = realDeps(dir).session({
+        prompt: 'hang',
+        tools: ['read'],
+        cwd: dir,
+        model: undefined,
+        thinking: undefined,
+        signal: controller.signal,
+      });
+      setTimeout(() => controller.abort(), 40);
+      await expect(pending).rejects.toThrow('review cancelled');
     } finally {
       process.env['PATH'] = path;
     }

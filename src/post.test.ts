@@ -156,4 +156,35 @@ describe('postInline', () => {
     expect(payload.body).toContain('Deleted file bug');
     expect(payload.body).not.toContain('In hunk bug');
   });
+
+  it('deduplicates against already-open legacy markers when a finding now carries a code-anchored id', async () => {
+    const legacy = finding({ line: 11, title: 'In hunk bug' });
+    const withId = { ...legacy, id: 'abcdef123456' };
+    expect(inlineMarker(withId)).toBe('<!-- secondlook:abcdef123456 -->');
+    expect(inlineMarker(withId)).not.toBe(inlineMarker(legacy));
+    const postedPayloads: string[] = [];
+    const gh: GhRunner = async (args, stdin) => {
+      if (args[1] === 'graphql') {
+        return JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  // Existing thread on GitHub was posted before `finding.id` existed.
+                  nodes: [{ isResolved: false, comments: { nodes: [{ body: `${inlineMarker(legacy)}\nold` }] } }],
+                },
+              },
+            },
+          },
+        });
+      }
+      postedPayloads.push(stdin ?? '');
+      return JSON.stringify({ html_url: 'https://github.com/o/r/pull/42#pullrequestreview-88' });
+    };
+
+    const posted = await postInline({ repo: 'o/r', number: '42' }, result([withId]), DIFF, gh);
+    expect(posted).toMatchObject({ mode: 'inline', posted: 0, skipped: 1, fallback: 0 });
+    expect(JSON.parse(postedPayloads[0] ?? '{}')).not.toHaveProperty('comments');
+  });
 });

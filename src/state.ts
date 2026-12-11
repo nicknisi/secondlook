@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDiff } from './diff.js';
-import { findingFingerprint } from './format.js';
+import { findingFingerprint, legacyFindingFingerprint } from './format.js';
 import type { PostMode, PostResult, PrTarget } from './post.js';
 import { counts } from './score.js';
 import type { Finding, FindingType, Result } from './types.js';
@@ -150,13 +150,20 @@ export function mergeTriageOnRerun(
   nextFindings: readonly Finding[],
 ): { triage: Record<string, FindingStatus>; posted: string[] } {
   if (!prior) return { triage: {}, posted: [] };
-  const active = new Set(nextFindings.map(findingFingerprint));
+  const priorPosted = new Set(prior.posted);
   const triage: Record<string, FindingStatus> = {};
-  for (const [fp, status] of Object.entries(prior.triage)) {
-    if (active.has(fp) && status === 'dismissed') triage[fp] = 'dismissed';
+  const posted = new Set<string>();
+  for (const finding of nextFindings) {
+    const fp = findingFingerprint(finding);
+    const legacy = legacyFindingFingerprint(finding);
+    if (prior.triage[fp] === 'dismissed' || prior.triage[legacy] === 'dismissed') {
+      triage[fp] = 'dismissed';
+    }
+    if (priorPosted.has(fp) || priorPosted.has(legacy)) {
+      posted.add(fp);
+    }
   }
-  const posted = prior.posted.filter((fp) => active.has(fp));
-  return { triage, posted };
+  return { triage, posted: [...posted] };
 }
 
 /** Record a completed PR post inside a ReviewState snapshot (immutably). */
@@ -254,6 +261,15 @@ export function isReviewState(value: unknown): value is ReviewState {
   );
 }
 
+export class CorruptStateError extends Error {
+  readonly filePath: string;
+  constructor(filePath: string, reason: string, options?: ErrorOptions) {
+    super(`saved review state at ${filePath} is corrupt (${reason})`, options);
+    this.name = 'CorruptStateError';
+    this.filePath = filePath;
+  }
+}
+
 /** Persistent JSON store backed by a directory (typically `<git-common-dir>/secondlook`). */
 export function fileStateStore(dir: string): StateStore {
   const pathFor = (key: string): string => {
@@ -265,19 +281,24 @@ export function fileStateStore(dir: string): StateStore {
 
   return {
     async load(key) {
+      const target = pathFor(key);
       let raw: string;
       try {
-        raw = await readFile(pathFor(key), 'utf8');
+        raw = await readFile(target, 'utf8');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw error;
       }
+      let parsed: unknown;
       try {
-        const parsed: unknown = JSON.parse(raw);
-        return isReviewState(parsed) ? parsed : undefined;
-      } catch {
-        return undefined;
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new CorruptStateError(target, error instanceof Error ? error.message : String(error), { cause: error });
       }
+      if (!isReviewState(parsed)) {
+        throw new CorruptStateError(target, 'unrecognized review state format');
+      }
+      return parsed;
     },
     async save(key, state) {
       const target = pathFor(key);

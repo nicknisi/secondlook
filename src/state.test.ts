@@ -169,6 +169,13 @@ describe('triage, ordering, and post tracking', () => {
     const merged = mergeTriageOnRerun(prior, [F1, F2]);
     expect(merged.triage).toEqual({ [findingFingerprint(F2)]: 'dismissed' });
     expect(merged.posted).toEqual([findingFingerprint(F1)]);
+
+    // Migrates legacy (pre-id) fingerprints forward onto findings that now carry a stable code-anchored `id`.
+    const f2WithId: Finding = { ...F2, id: 'abcdef123456' };
+    const f1WithId: Finding = { ...F1, id: '123456abcdef' };
+    const migrated = mergeTriageOnRerun(prior, [f1WithId, f2WithId]);
+    expect(migrated.triage).toEqual({ abcdef123456: 'dismissed' });
+    expect(migrated.posted).toEqual(['123456abcdef']);
   });
 
   it('records inline posted fingerprints and lastPost metadata', () => {
@@ -206,7 +213,7 @@ describe('formatFixPrompt and formatRelativeAge', () => {
 });
 
 describe('fileStateStore', () => {
-  it('persists, reloads, removes state atomically and ignores missing or corrupt files', async () => {
+  it('persists, reloads, removes state atomically and throws on corrupt files instead of returning undefined', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
     const store = fileStateStore(tempDir);
     const key = branchStateKey('feat/tui', 'origin/HEAD');
@@ -217,7 +224,10 @@ describe('fileStateStore', () => {
     expect(await store.load(key)).toEqual(state);
 
     await writeFile(join(tempDir, 'corrupt.json'), '{not json');
-    expect(await store.load('corrupt')).toBeUndefined();
+    await expect(store.load('corrupt')).rejects.toThrow(/corrupt/i);
+
+    await writeFile(join(tempDir, 'badshape.json'), '{"version":99}');
+    await expect(store.load('badshape')).rejects.toThrow(/corrupt/i);
 
     await expect(store.load('../escape')).rejects.toThrow('invalid state key');
     await store.remove?.(key);

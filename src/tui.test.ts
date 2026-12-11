@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { findingFingerprint } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { diffHashOf, type ReviewState } from './state.js';
+import { IGNORE, TUI_STATES, transitionTui, type TuiEvent, type TuiMode } from './tui-machine.js';
 import { runTui, ttyTui } from './tui.js';
 import type { Finding, Result } from './types.js';
 
@@ -708,5 +709,173 @@ describe('runTui', () => {
 
     sendKey?.('q');
     await promise;
+  });
+
+  it('aborts an in-flight review signal and drops late progress/results when quitting mid-review', async () => {
+    const writes: string[] = [];
+    let sendKey: ((key: string) => void) | undefined;
+    let receivedSignal: AbortSignal | undefined;
+    let emitProgress: ((event: { stage: string; label: string; state: 'start' | 'done' | 'fail' }) => void) | undefined;
+    let resolveReview: ((value: { state?: ReviewState }) => void) | undefined;
+    let timerCleared = false;
+
+    const promise = runTui({
+      targetLabel: 'feat/abort',
+      onReview: async ({ onProgress, signal }) => {
+        receivedSignal = signal;
+        emitProgress = onProgress;
+        return new Promise((resolve) => {
+          resolveReview = resolve;
+        });
+      },
+      io: {
+        write: (chunk) => writes.push(chunk),
+        size: () => ({ cols: 110, rows: 28 }),
+        color: false,
+        truecolor: false,
+        osc: true,
+        setInterval: () => 42 as unknown as ReturnType<typeof globalThis.setInterval>,
+        clearInterval: () => {
+          timerCleared = true;
+        },
+        onKey: (handler) => {
+          sendKey = handler;
+          return () => {};
+        },
+      },
+    });
+
+    expect(receivedSignal).toBeDefined();
+    expect(receivedSignal?.aborted).toBe(false);
+
+    // Quit mid-review: signal aborts immediately, timer & OSC clear, TUI exits.
+    sendKey?.('q');
+    await promise;
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(timerCleared).toBe(true);
+    const writesAtExit = writes.length;
+    expect(writes.at(-1)).toContain('\u001b[?1049l');
+
+    // Late progress and resolution from the aborted generation must never write to the terminal.
+    emitProgress?.({ stage: 'review', label: 'late event', state: 'done' });
+    resolveReview?.({ state: sampleState() });
+    await flush();
+    expect(writes).toHaveLength(writesAtExit);
+  });
+
+  it('surfaces onRefresh failures after returning from an external tool instead of swallowing them', async () => {
+    const writes: string[] = [];
+    let sendKey: ((key: string) => void) | undefined;
+
+    const promise = runTui({
+      initialState: sampleState(),
+      targetLabel: 'feat/tui',
+      canEditLocal: true,
+      onEdit: async () => {},
+      onRefresh: async () => {
+        throw new Error('git diff failed');
+      },
+      io: {
+        write: (chunk) => writes.push(chunk),
+        size: () => ({ cols: 120, rows: 30 }),
+        color: false,
+        truecolor: false,
+        onKey: (handler) => {
+          sendKey = handler;
+          return () => {};
+        },
+      },
+    });
+
+    sendKey?.('e');
+    await flush();
+    expect(stripAnsi(writes.at(-1) ?? '')).toContain('Returned from editor (could not check diff: git diff failed)');
+
+    sendKey?.('q');
+    await promise;
+  });
+});
+
+describe('tuiMachine BFS exploration', () => {
+  it('reaches every declared handler and holds lifecycle invariants across all reachable transitions', () => {
+    const sampleFinding = sampleResult().findings[0]!;
+    const events: readonly TuiEvent[] = [
+      { type: 'quit' },
+      { type: 'openHelp' },
+      { type: 'closeModal' },
+      { type: 'openConfirmPost', postMode: 'inline', chosen: [sampleFinding] },
+      { type: 'confirmPost' },
+      { type: 'startReview', fresh: false, startedAt: 100 },
+      { type: 'reviewTick' },
+      { type: 'reviewProgress', event: { stage: 'review', label: 'reviewing', state: 'start' }, at: 120 },
+      { type: 'reviewProgress', event: { stage: 'review', label: 'reviewed', state: 'done' }, at: 150 },
+      { type: 'reviewFinished' },
+      { type: 'startBusy', op: 'triage' },
+      { type: 'busyFinished' },
+      { type: 'startExternal', label: 'editor' },
+      { type: 'externalReturned' },
+      { type: 'refreshFinished' },
+    ];
+
+    const stateKey = (state: TuiMode): string => {
+      if (state.kind === 'reviewing') {
+        const last = state.stages.at(-1);
+        return `reviewing:${state.tick > 0 ? 'ticked' : '0'}:${last ? `${last.stage}:${last.state}` : 'empty'}`;
+      }
+      if (state.kind === 'busy') return `busy:${state.op}`;
+      return state.kind;
+    };
+
+    const start: TuiMode = { kind: 'browsing' };
+    const seen = new Set<string>([stateKey(start)]);
+    const queue: { state: TuiMode; depth: number }[] = [{ state: start, depth: 0 }];
+    const taken = new Set<string>();
+    const MAX_DEPTH = 10;
+
+    while (queue.length > 0) {
+      const { state: from, depth } = queue.shift()!;
+      for (const event of events) {
+        const step = transitionTui(from, event);
+        if (step.handled) taken.add(`${from.kind}.${event.type}`);
+
+        // Invariant 1: PR posting effect can ONLY be emitted when confirming from confirmPost.
+        if (step.effects.some((effect) => effect.type === 'runPost')) {
+          expect(from.kind).toBe('confirmPost');
+          expect(event.type).toBe('confirmPost');
+        }
+        // Invariant 2: closed is strictly absorbing and emits nothing.
+        if (from.kind === 'closed') {
+          expect(step.state.kind).toBe('closed');
+          expect(step.effects).toEqual([]);
+          expect(step.handled).toBe(false);
+        }
+        // Invariant 3: quitting any active async mode always aborts active work and cleans up.
+        if (
+          event.type === 'quit' &&
+          (from.kind === 'reviewing' || from.kind === 'busy' || from.kind === 'suspended' || from.kind === 'refreshing')
+        ) {
+          expect(step.state.kind).toBe('closed');
+          expect(step.effects.map((e) => e.type)).toEqual(['abortActive', 'cleanupAndResolve']);
+        }
+        // Invariant 4: review ticks and progress are ignored outside reviewing.
+        if ((event.type === 'reviewTick' || event.type === 'reviewProgress') && from.kind !== 'reviewing') {
+          expect(step.handled).toBe(false);
+          expect(step.state).toBe(from);
+        }
+
+        const key = stateKey(step.state);
+        if (depth < MAX_DEPTH && !seen.has(key)) {
+          seen.add(key);
+          queue.push({ state: step.state, depth: depth + 1 });
+        }
+      }
+    }
+
+    // Completeness: every non-IGNORE handler in TUI_STATES must be reachable (no dead handlers).
+    const declared = Object.entries(TUI_STATES).flatMap(([kind, row]) =>
+      Object.entries(row).flatMap(([type, handler]) => (handler === IGNORE ? [] : [`${kind}.${type}`])),
+    );
+    const untaken = declared.filter((pair) => !taken.has(pair));
+    expect(untaken).toEqual([]);
   });
 });

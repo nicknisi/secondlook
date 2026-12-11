@@ -24,6 +24,7 @@ import { counts } from './score.js';
 import { stderrSpinner, type ProgressReporter } from './spinner.js';
 import {
   branchStateKey,
+  CorruptStateError,
   diffHashOf,
   fileStateStore,
   findingStatus,
@@ -178,6 +179,7 @@ export interface Session {
   cwd: string;
   model: string | undefined;
   thinking: string | undefined;
+  signal?: AbortSignal;
 }
 
 /** Everything the CLI reaches outside itself for, so tests can stand in for git and for the model. */
@@ -286,15 +288,46 @@ function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
   delete env['GH_TOKEN'];
   delete env['GITHUB_TOKEN'];
   return new Promise((resolve, reject) => {
+    if (session.signal?.aborted) {
+      reject(new Error('review cancelled'));
+      return;
+    }
+    const useGroup = process.platform !== 'win32';
     // shortcut: macOS and Linux only. On Windows npm installs pi as pi.cmd, which spawn can't start without a shell. Use cross-spawn when someone needs it.
-    const child = spawn('pi', args, { cwd: session.cwd, timeout: SESSION_MS, env });
+    const child = spawn('pi', args, { cwd: session.cwd, timeout: SESSION_MS, env, detached: useGroup });
     let stdout = '';
     let stderr = '';
+    const killTree = (): void => {
+      if (useGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Process group may already have exited; fall back to direct child kill.
+        }
+      }
+      child.kill('SIGKILL');
+    };
+    const onAbort = (): void => {
+      killTree();
+    };
+    session.signal?.addEventListener('abort', onAbort, { once: true });
+    const detachAbort = (): void => {
+      session.signal?.removeEventListener('abort', onAbort);
+    };
     // Decoded as a stream: a chunk can end in the middle of a character, and a mangled path would lose its finding.
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-    child.on('error', (error) => reject(new Error(`could not start pi: ${error.message}`)));
+    child.on('error', (error) => {
+      detachAbort();
+      reject(new Error(`could not start pi: ${error.message}`));
+    });
     child.on('close', (code, signal) => {
+      detachAbort();
+      if (session.signal?.aborted) {
+        reject(new Error('review cancelled'));
+        return;
+      }
       if (code !== 0) {
         reject(
           new Error(`pi ${signal ? `was stopped by ${signal}` : `exited with ${code}`}: ${stderr.trim().slice(-400)}`),
@@ -399,22 +432,40 @@ function limited(max: number): <T>(task: () => Promise<T>) => Promise<T> {
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** The last Result kept in a state file, or undefined when there is none yet or it is not one. */
-async function priorFrom(path: string): Promise<Result | undefined> {
+type PriorLoad = { status: 'ok'; result: Result } | { status: 'absent' } | { status: 'corrupt'; reason: string };
+
+/** Load a raw v1 Result from `--state`, distinguishing missing files from corrupt JSON. */
+async function priorFrom(path: string): Promise<PriorLoad> {
   let text: string;
   try {
     text = await readFile(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'absent' };
     throw error;
   }
+  let value: Partial<Result>;
   try {
-    const value = JSON.parse(text) as Partial<Result>;
-    return value.version === 1 && Array.isArray(value.files) && Array.isArray(value.findings)
-      ? (value as Result)
-      : undefined;
-  } catch {
-    return undefined;
+    value = JSON.parse(text) as Partial<Result>;
+  } catch (error) {
+    return { status: 'corrupt', reason: `not valid JSON: ${message(error)}` };
+  }
+  return value.version === 1 && Array.isArray(value.files) && Array.isArray(value.findings)
+    ? { status: 'ok', result: value as Result }
+    : { status: 'corrupt', reason: 'unrecognized v1 Result format' };
+}
+
+/** Load saved workspace state, returning a typed corruption error instead of pretending it is absent. */
+async function loadSavedState(
+  store: StateStore | undefined,
+  key: string,
+): Promise<{ state?: ReviewState; corrupt?: string }> {
+  if (!store) return {};
+  try {
+    const state = await store.load(key);
+    return state ? { state } : {};
+  } catch (error) {
+    if (error instanceof CorruptStateError) return { corrupt: error.message };
+    throw error;
   }
 }
 
@@ -904,7 +955,27 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const parsed = parseTargetRef(values.pr, positionals[0], values.base);
   const store = deps.stateStore ? await deps.stateStore() : undefined;
   const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  const saved = store ? await store.load(id.key) : undefined;
+  const loaded = await loadSavedState(store, id.key);
+  if (loaded.corrupt) {
+    if (values.json) {
+      deps.write(
+        JSON.stringify(
+          {
+            exists: true,
+            corrupt: true,
+            error: loaded.corrupt,
+            target: { kind: id.kind, label: id.label, baseRef: id.baseRef },
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      deps.write(`${loaded.corrupt} (run \`secondlook review --fresh\` to replace it)`);
+    }
+    return 0;
+  }
+  const saved = loaded.state;
 
   if (!saved) {
     if (values.json) {
@@ -918,12 +989,13 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
 
   let staleness: Staleness | undefined;
+  let stalenessError: string | undefined;
   if (saved.target.kind === 'branch') {
     try {
       const local = await readLocalTarget(saved.target.baseRef ?? parsed.baseRef, deps);
       staleness = stalenessOf(saved, local.diff);
-    } catch {
-      staleness = undefined;
+    } catch (error) {
+      stalenessError = message(error);
     }
   }
 
@@ -945,8 +1017,9 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
           ...(saved.result.impact
             ? { impact: { level: saved.result.impact.level, band: saved.result.impact.band } }
             : {}),
-          stale: staleness?.stale ?? false,
+          stale: stalenessError !== undefined ? null : (staleness?.stale ?? false),
           changedFiles: staleness?.changedFiles ?? 0,
+          ...(stalenessError !== undefined ? { stalenessError } : {}),
           counts: {
             total,
             open: openAll.length,
@@ -969,12 +1042,15 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const scoreCode =
     saved.result.score === 5 ? '1;32' : saved.result.score === 4 ? '1;36' : saved.result.score === 3 ? '1;33' : '1;31';
   const age = formatRelativeAge(saved.reviewedAt);
-  const freshText = staleness?.stale
-    ? paint(
-        '33',
-        `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
-      )
-    : paint('32', 'up to date');
+  const freshText =
+    stalenessError !== undefined
+      ? paint('33', `freshness unknown (${stalenessError})`)
+      : staleness?.stale
+        ? paint(
+            '33',
+            `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
+          )
+        : paint('32', 'up to date');
   const lines = [
     `Target      ${saved.target.label}${saved.target.baseRef ? ` (base ${saved.target.baseRef})` : ''}`,
     `Confidence  ${paint(scoreCode, `${saved.result.score}/5`)}${saved.result.impact ? `  ·  Impact ${saved.result.impact.level}/5 ${saved.result.impact.band}` : ''}`,
@@ -1232,13 +1308,16 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   const useTui = deps.tui !== undefined && !values.plain && !values.json && !values.comment && postMode === undefined;
 
   const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  let saved = store ? await store.load(id.key) : undefined;
+  const loadedSaved = await loadSavedState(store, id.key);
+  let saved = loadedSaved.state;
+  const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
   let activeStateKey = id.key;
   const staleWarning = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
   const executeReviewPass = async (opts: {
     fresh: boolean;
     onProgress?: (event: ProgressEvent) => void;
+    signal?: AbortSignal;
     validatePost?: boolean;
   }): Promise<{
     target: Target;
@@ -1288,15 +1367,17 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         tools: values['no-tools'] ? [] : TOOLS,
         ...(progress ? { progress: (event) => progress.emit(event) } : {}),
         run: (request) =>
-          slot(() =>
-            deps.session({
+          slot(async () => {
+            if (opts.signal?.aborted) throw new Error('review cancelled');
+            return deps.session({
               prompt: request.prompt,
               tools: request.tools,
               cwd: target.cwd,
               model: values.model,
               thinking: values.thinking ?? DEFAULT_THINKING,
-            }),
-          ),
+              ...(opts.signal ? { signal: opts.signal } : {}),
+            });
+          }),
         readBase: async (path) => {
           try {
             // `cat-file blob`, not `git show`: for a missing path with glob characters like `[id]`, `git show`
@@ -1314,13 +1395,18 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         saved.options?.model === values.model &&
         (saved.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING) &&
         (values.context === undefined || saved.options?.context === values.context);
-      const prior: Result | undefined = opts.fresh
-        ? undefined
-        : explicitState !== undefined
-          ? await priorFrom(explicitState)
-          : savedMatchesSession
-            ? saved?.result
-            : undefined;
+      let prior: Result | undefined;
+      if (!opts.fresh) {
+        if (explicitState !== undefined) {
+          const loadedPrior = await priorFrom(explicitState);
+          if (loadedPrior.status === 'ok') prior = loadedPrior.result;
+          else if (loadedPrior.status === 'corrupt') {
+            warnings.push(`ignored corrupt --state file (${loadedPrior.reason})`);
+          }
+        } else if (savedMatchesSession) {
+          prior = saved?.result;
+        }
+      }
       const context = values.context ?? target.context;
       const result = await review(
         {
@@ -1338,6 +1424,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
       }
       const moved = target.checkMoved ? await target.checkMoved() : false;
+      if (opts.signal?.aborted) throw new Error('review cancelled');
       if (explicitState !== undefined && !moved) {
         await writeFile(explicitState, `${JSON.stringify(result, null, 2)}\n`);
       }
@@ -1426,6 +1513,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       }
     }
 
+    let initialWarning: string | undefined = warnings[0];
     if (initialState && id.kind === 'branch') {
       try {
         const local = await readLocalTarget(initialState.target.baseRef ?? baseRef, deps);
@@ -1433,8 +1521,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         const match = await detectMatchingPr(local.head, deps.gh);
         initialPr = match.pr ?? initialPr;
         initialCanPost = match.canPost && !initialStaleness.stale;
-      } catch {
+      } catch (error) {
         initialStaleness = undefined;
+        initialWarning = `could not check diff freshness: ${message(error)}`;
       }
     }
 
@@ -1443,11 +1532,17 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     const onReview = async ({
       fresh,
       onProgress,
+      signal,
     }: {
       fresh: boolean;
       onProgress: (event: ProgressEvent) => void;
+      signal?: AbortSignal;
     }): Promise<TuiReviewRun> => {
-      const pass = await executeReviewPass({ fresh: fresh || pendingFresh, onProgress });
+      const pass = await executeReviewPass({
+        fresh: fresh || pendingFresh,
+        onProgress,
+        ...(signal ? { signal } : {}),
+      });
       pendingFresh = false;
       try {
         if (!pass.state) {
@@ -1473,6 +1568,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     const outcome = await deps.tui({
       ...(initialState ? { initialState } : {}),
       ...(initialStaleness ? { initialStaleness } : {}),
+      ...(initialWarning ? { initialWarning } : {}),
       targetLabel: id.label,
       ...(id.kind === 'branch' ? { baseLabel: baseRef } : {}),
       ...(activePr ? { prLabel: `${activePr.repo}#${activePr.number}` } : {}),
@@ -1631,6 +1727,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     );
     if (posted && !values.json && !values.comment) deps.write(postNotice(posted));
     if (moved) deps.write(`note: ${staleWarning}`);
+    if (!values.json && !values.comment) {
+      for (const warning of warnings) deps.write(`note: ${warning}`);
+    }
     if (target.untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
     return min !== undefined && result.score < min ? 1 : 0;
   } finally {

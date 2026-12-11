@@ -13,6 +13,7 @@ import {
   type ReviewState,
   type Staleness,
 } from './state.js';
+import { transitionTui, type TuiEffect, type TuiEvent, type TuiMode } from './tui-machine.js';
 import type { Finding, Impact, ProgressEvent } from './types.js';
 
 const ALT_ENTER = '\u001b[?1049h';
@@ -203,8 +204,14 @@ export interface TuiOptions {
   canEditLocal?: boolean;
   emptyMessage?: string;
   untracked?: number;
+  /** Optional non-fatal startup warning (for example, when initial staleness could not be checked). */
+  initialWarning?: string;
   /** Run or re-run a review inside the TUI, streaming stage progress events. */
-  onReview?: (options: { fresh: boolean; onProgress: (event: ProgressEvent) => void }) => Promise<TuiReviewRun>;
+  onReview?: (options: {
+    fresh: boolean;
+    onProgress: (event: ProgressEvent) => void;
+    signal?: AbortSignal;
+  }) => Promise<TuiReviewRun>;
   /** Persist updated ReviewState (triage / post tracking) immediately. */
   onSaveState?: (state: ReviewState) => Promise<void>;
   /** Re-check diff staleness and PR availability after returning from an editor or `pi`. */
@@ -226,14 +233,6 @@ export interface TuiOutcome {
   emptyMessage?: string;
   movedMessage?: string;
   untracked?: number;
-}
-
-interface StageEntry {
-  stage: string;
-  label: string;
-  state: 'start' | 'done' | 'fail';
-  startedAt: number;
-  endedAt?: number;
 }
 
 /**
@@ -266,16 +265,11 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   let cursor = 0;
   let listOffset = 0;
   let detailOffset = 0;
-  let reviewing = false;
-  let reviewFresh = false;
-  let busy = false;
-  let showHelp = false;
-  let pendingPost: { mode: PostMode; chosen: readonly Finding[] } | undefined;
-  let status: { kind: 'info' | 'ok' | 'err'; text: string } | undefined;
+  let mode: TuiMode = { kind: 'browsing' };
+  let status: { kind: 'info' | 'ok' | 'err'; text: string } | undefined = options.initialWarning
+    ? { kind: 'err', text: options.initialWarning }
+    : undefined;
 
-  let stages: StageEntry[] = [];
-  let reviewStartedAt = 0;
-  let tick = 0;
   let timer: ReturnType<typeof globalThis.setInterval> | undefined;
   let oscActive = false;
 
@@ -368,21 +362,21 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   const mascot = (current: Finding | undefined): string => {
     let face = '(◑_◑)';
     let color: Rgb = C.ice;
-    if (reviewing) {
-      const blinking = tick % 48 >= 46;
-      const pos = (1 - Math.cos(tick * 0.14)) / 2;
+    if (mode.kind === 'reviewing') {
+      const blinking = mode.tick % 48 >= 46;
+      const pos = (1 - Math.cos(mode.tick * 0.14)) / 2;
       const eye = blinking ? '-' : pos < 0.35 ? '◐' : pos > 0.65 ? '◑' : '◔';
       face = `(${eye}_${eye})`;
-      color = accentAt(tick / 45);
-    } else if (busy) {
+      color = accentAt(mode.tick / 45);
+    } else if (mode.kind === 'busy' || mode.kind === 'refreshing') {
       face = '(◉_◉)';
       color = C.sky;
     } else if (status?.kind === 'err') {
       face = '(×_×)';
       color = C.coral;
-    } else if (pendingPost || showHelp) {
+    } else if (mode.kind === 'confirmPost' || mode.kind === 'help') {
       face = '(•_•)?';
-      color = pendingPost ? C.amber : C.sky;
+      color = mode.kind === 'confirmPost' ? C.amber : C.sky;
     } else if (status?.kind === 'ok' || (state && state.result.score === 5 && allItems.length === 0)) {
       face = '(⌐■_■)';
       color = C.emerald;
@@ -465,7 +459,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     return out;
   };
 
-  const cometRail = (width: number): string => {
+  const cometRail = (width: number, tick: number): string => {
     const len = Math.max(10, Math.min(34, width));
     const unitPos = (1 - Math.cos(tick * 0.14)) / 2;
     const center = unitPos * (len - 1);
@@ -497,12 +491,12 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   };
 
   // ---------- Stage body renderers ----------
-  const renderReviewing = (cols: number, height: number): string[] => {
+  const renderReviewing = (review: Extract<TuiMode, { kind: 'reviewing' }>, cols: number, height: number): string[] => {
     const cardW = Math.max(44, Math.min(cols - 4, 76));
     const innerW = cardW - 4;
-    const elapsed = formatElapsed(now() - reviewStartedAt);
-    const frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.length] ?? '⠋';
-    const modeNote = reviewFresh
+    const elapsed = formatElapsed(now() - review.startedAt);
+    const frame = SPINNER_FRAMES[review.tick % SPINNER_FRAMES.length] ?? '⠋';
+    const modeNote = review.fresh
       ? 'full review (ignoring cache)'
       : state
         ? 'incremental review (reusing unchanged files)'
@@ -517,22 +511,22 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       `  ${fg(C.muted, clip(`${options.baseLabel ? `base ${options.baseLabel} · ` : ''}${modeNote}`, innerW - 2), false, '2')}`,
     );
     lines.push('');
-    lines.push(`  ${cometRail(innerW - 4)}`);
+    lines.push(`  ${cometRail(innerW - 4, review.tick)}`);
     lines.push('');
 
-    if (stages.length === 0) {
+    if (review.stages.length === 0) {
       lines.push(
-        `  ${fg(accentAt(tick / 45), frame, true, '36')} ${fg(C.slate, 'preparing diff and repository rules…', false, '2')}`,
+        `  ${fg(accentAt(review.tick / 45), frame, true, '36')} ${fg(C.slate, 'preparing diff and repository rules…', false, '2')}`,
       );
     } else {
-      for (const entry of stages.slice(-Math.max(4, height - 10))) {
+      for (const entry of review.stages.slice(-Math.max(4, height - 10))) {
         const dur = formatElapsed((entry.endedAt ?? now()) - entry.startedAt);
         const icon =
           entry.state === 'done'
             ? fg(C.emerald, '✓', true, '32')
             : entry.state === 'fail'
               ? fg(C.coral, '✗', true, '31')
-              : fg(accentAt(tick / 45), frame, true, '36');
+              : fg(accentAt(review.tick / 45), frame, true, '36');
         const labelText = clip(oneLine(entry.label), Math.max(12, innerW - 14));
         const styledLabel =
           entry.state === 'start'
@@ -885,10 +879,10 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     ];
   };
 
-  const buildConfirmModal = (pending: { mode: PostMode; chosen: readonly Finding[] }): string[] => {
+  const buildConfirmModal = (pending: Extract<TuiMode, { kind: 'confirmPost' }>): string[] => {
     const targetName = prLabel ?? 'the PR';
     const lines: string[] = [''];
-    if (pending.mode === 'summary') {
+    if (pending.postMode === 'summary') {
       lines.push(`  ${fg(C.white, `Post or update 1 sticky summary comment on ${targetName}?`, true, '1')}`);
       lines.push(
         `  ${fg(C.slate, 'Includes the 1-5 confidence score, impact (if run), and findings table.', false, '2')}`,
@@ -932,9 +926,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const leftTop = `  ${mascot(current)} ${wordmark}  ${fg(C.muted, '·', false, '2')}  ${targetChip}${prChip}`;
 
     let rightTop = '';
-    if (reviewing) {
-      const frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.length] ?? '⠋';
-      rightTop = `${fg(accentAt(tick / 45), `${frame} reviewing…`, true, '1;36')}  ${fg(C.muted, formatElapsed(now() - reviewStartedAt), false, '2')}  `;
+    if (mode.kind === 'reviewing') {
+      const frame = SPINNER_FRAMES[mode.tick % SPINNER_FRAMES.length] ?? '⠋';
+      rightTop = `${fg(accentAt(mode.tick / 45), `${frame} reviewing…`, true, '1;36')}  ${fg(C.muted, formatElapsed(now() - mode.startedAt), false, '2')}  `;
     } else if (state) {
       const sp = scorePalette(state.result.score);
       const pips = `${fg(sp.fg, '●'.repeat(state.result.score), false, sp.ansi)}${fg(C.border, '○'.repeat(5 - state.result.score), false, '2')}`;
@@ -997,13 +991,13 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 
     // Row 3: Stale / Moved Banner or Hairline Rule
     const headerRow3 =
-      staleness?.stale && !reviewing
+      staleness?.stale && mode.kind !== 'reviewing'
         ? fillBg(
             `  ${fg(C.amber, '⚠', true, '1;33')} ${fg(C.amber, clip(`${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since last review · press r to re-review incrementally, R for full`, cols - 6), false, '33')}`,
             cols,
             C.p1Bg,
           )
-        : movedMessage && !reviewing
+        : movedMessage && mode.kind !== 'reviewing'
           ? fillBg(
               `  ${fg(C.amber, '⚠', true, '1;33')} ${fg(C.amber, clip(movedMessage, cols - 6), false, '33')}`,
               cols,
@@ -1015,9 +1009,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const bodyHeight = Math.max(8, rows - 5);
     let bodyRows: string[];
 
-    if (reviewing) {
-      bodyRows = renderReviewing(cols, bodyHeight);
-    } else if (showHelp) {
+    if (mode.kind === 'reviewing') {
+      bodyRows = renderReviewing(mode, cols, bodyHeight);
+    } else if (mode.kind === 'help') {
       const helpLines = buildHelpModal();
       const cardW = Math.max(46, Math.min(cols - 4, 78));
       const cardH = Math.min(bodyHeight, helpLines.length + 2);
@@ -1115,23 +1109,24 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     }
 
     // Footer Row 1: Status bar
-    const defaultStatus = reviewing
-      ? 'review in progress… press q or Ctrl-C to exit'
-      : state
-        ? [
-            `${selected.size}/${allItems.length} selected`,
-            canPost && prLabel
-              ? `PR ${prLabel} ready`
-              : prLabel
-                ? `PR ${prLabel} (push clean commit to post)`
-                : 'local review',
-            state.lastPost
-              ? `last post: ${state.lastPost.mode} (${formatRelativeAge(state.lastPost.at, now())})`
-              : undefined,
-          ]
-            .filter(Boolean)
-            .join(' · ')
-        : 'press r to run a review or q to quit';
+    const defaultStatus =
+      mode.kind === 'reviewing'
+        ? 'review in progress… press q or Ctrl-C to exit'
+        : state
+          ? [
+              `${selected.size}/${allItems.length} selected`,
+              canPost && prLabel
+                ? `PR ${prLabel} ready`
+                : prLabel
+                  ? `PR ${prLabel} (push clean commit to post)`
+                  : 'local review',
+              state.lastPost
+                ? `last post: ${state.lastPost.mode} (${formatRelativeAge(state.lastPost.at, now())})`
+                : undefined,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : 'press r to run a review or q to quit';
 
     const statusRow = status
       ? `  ${fg(status.kind === 'ok' ? C.emerald : status.kind === 'err' ? C.coral : C.sky, clip(oneLine(status.text), cols - 4), status.kind === 'err', status.kind === 'ok' ? '32' : status.kind === 'err' ? '31' : '36')}`
@@ -1139,47 +1134,49 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 
     // Footer Row 2: Dynamic Keycap Bar (always keeps `? help` and `q quit` visible on the right!)
     const keycap = (k: string, d: string): string => `${fg(C.sky, k, true, '1;36')} ${fg(C.slate, d, false, '2')}`;
-    const rightHintDefs: readonly [string, string][] = pendingPost
-      ? []
-      : showHelp
-        ? [
-            ['?/Esc', 'close'],
-            ['q', 'quit'],
-          ]
-        : reviewing
-          ? [['q/Ctrl-C', 'exit']]
-          : [
-              ['?', 'help'],
-              ['q', 'quit'],
-            ];
-
-    const leftHintDefs: readonly [string, string][] = pendingPost
-      ? [
-          ['y/Enter', 'confirm post'],
-          ['n/Esc', 'cancel'],
-        ]
-      : showHelp || reviewing
+    const rightHintDefs: readonly [string, string][] =
+      mode.kind === 'confirmPost'
         ? []
-        : [
-            ...(allItems.length > 0
-              ? [
-                  ['j/k', 'move'] as [string, string],
-                  ['Space', 'select'] as [string, string],
-                  ...(canEditLocal && options.onFix ? [['f', 'fix(pi)'] as [string, string]] : []),
-                  ...(canEditLocal && options.onEdit ? [['e', 'edit'] as [string, string]] : []),
-                  ...(options.onCopy ? [['c', 'copy'] as [string, string]] : []),
-                  ['d', 'dismiss'] as [string, string],
-                  ['m', 'done'] as [string, string],
-                ]
-              : []),
-            ...(canPost
-              ? [
-                  ['s', 'summary'] as [string, string],
-                  ...(allItems.length > 0 ? [['i', 'inline'] as [string, string]] : []),
-                ]
-              : []),
-            ...(options.onReview ? [['r', 'rerun'] as [string, string]] : []),
-          ];
+        : mode.kind === 'help'
+          ? [
+              ['?/Esc', 'close'],
+              ['q', 'quit'],
+            ]
+          : mode.kind === 'reviewing'
+            ? [['q/Ctrl-C', 'exit']]
+            : [
+                ['?', 'help'],
+                ['q', 'quit'],
+              ];
+
+    const leftHintDefs: readonly [string, string][] =
+      mode.kind === 'confirmPost'
+        ? [
+            ['y/Enter', 'confirm post'],
+            ['n/Esc', 'cancel'],
+          ]
+        : mode.kind === 'help' || mode.kind === 'reviewing'
+          ? []
+          : [
+              ...(allItems.length > 0
+                ? [
+                    ['j/k', 'move'] as [string, string],
+                    ['Space', 'select'] as [string, string],
+                    ...(canEditLocal && options.onFix ? [['f', 'fix(pi)'] as [string, string]] : []),
+                    ...(canEditLocal && options.onEdit ? [['e', 'edit'] as [string, string]] : []),
+                    ...(options.onCopy ? [['c', 'copy'] as [string, string]] : []),
+                    ['d', 'dismiss'] as [string, string],
+                    ['m', 'done'] as [string, string],
+                  ]
+                : []),
+              ...(canPost
+                ? [
+                    ['s', 'summary'] as [string, string],
+                    ...(allItems.length > 0 ? [['i', 'inline'] as [string, string]] : []),
+                  ]
+                : []),
+              ...(options.onReview ? [['r', 'rerun'] as [string, string]] : []),
+            ];
 
     const rightKeys = rightHintDefs.length > 0 ? `${rightHintDefs.map(([k, d]) => keycap(k, d)).join('  ')}  ` : '';
     const leftBudget = Math.max(0, cols - visibleWidth(rightKeys) - 2);
@@ -1192,25 +1189,17 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const footerRow = joinRow(leftKeys, rightKeys, cols, C.barBg);
 
     let frameRows = [headerRow1, headerRow2, headerRow3, ...bodyRows, statusRow, footerRow];
-    if (pendingPost) {
-      frameRows = renderOverlay(
-        frameRows,
-        cols,
-        rows,
-        'Confirm GitHub PR Post',
-        buildConfirmModal(pendingPost),
-        C.amber,
-      );
+    if (mode.kind === 'confirmPost') {
+      frameRows = renderOverlay(frameRows, cols, rows, 'Confirm GitHub PR Post', buildConfirmModal(mode), C.amber);
     }
 
     io.write(`${SYNC_START}${HOME_CLEAR}${frameRows.slice(0, rows).join('\n')}${SYNC_END}`);
   };
 
   return new Promise<TuiOutcome>((resolve) => {
-    let closed = false;
-    let suspended = false;
     let offKey = () => {};
     let offResize = () => {};
+    let activeController: AbortController | undefined;
 
     const setOsc = (on: boolean): void => {
       if (!io.osc) return;
@@ -1233,15 +1222,28 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const startTimer = (): void => {
       if (timer !== undefined) return;
       timer = schedule(() => {
-        if (closed || !reviewing) return;
-        tick += 1;
-        render();
+        if (mode.kind !== 'reviewing') return;
+        dispatch({ type: 'reviewTick' });
+        if (mode.kind === 'reviewing') render();
       }, TICK_MS);
     };
 
-    const finish = (): void => {
-      if (closed) return;
-      closed = true;
+    const isClosed = (): boolean => mode.kind === 'closed';
+    const isStale = (signal: AbortSignal): boolean => signal.aborted || isClosed();
+
+    const beginGeneration = (): AbortController => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      return controller;
+    };
+
+    const abortGeneration = (): void => {
+      activeController?.abort();
+      activeController = undefined;
+    };
+
+    const cleanupAndResolve = (): void => {
       stopTimer();
       setOsc(false);
       offKey();
@@ -1266,51 +1268,28 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       }
     };
 
-    const startReview = async (fresh: boolean): Promise<void> => {
-      if (!options.onReview || reviewing || busy) return;
-      reviewing = true;
-      reviewFresh = fresh;
-      stages = [];
-      reviewStartedAt = now();
-      tick = 0;
+    const runReviewEffect = async (fresh: boolean): Promise<void> => {
+      if (!options.onReview) {
+        dispatch({ type: 'reviewFinished' });
+        if (!isClosed()) render();
+        return;
+      }
+      const controller = beginGeneration();
       status = undefined;
-      pendingPost = undefined;
-      showHelp = false;
       setOsc(true);
       startTimer();
       render();
       try {
         const runResult = await options.onReview({
           fresh,
+          signal: controller.signal,
           onProgress: (event) => {
-            if (closed) return;
-            if (event.state === 'start') {
-              const existing = stages.find((s) => s.stage === event.stage && s.state === 'start');
-              if (existing) {
-                existing.label = event.label;
-              } else {
-                stages.push({ stage: event.stage, label: event.label, state: 'start', startedAt: now() });
-              }
-            } else {
-              const existing = [...stages].reverse().find((s) => s.stage === event.stage && s.state === 'start');
-              if (existing) {
-                existing.label = event.label;
-                existing.state = event.state;
-                existing.endedAt = now();
-              } else {
-                stages.push({
-                  stage: event.stage,
-                  label: event.label,
-                  state: event.state,
-                  startedAt: now(),
-                  endedAt: now(),
-                });
-              }
-            }
-            render();
+            if (isStale(controller.signal) || mode.kind !== 'reviewing') return;
+            dispatch({ type: 'reviewProgress', event, at: now() });
+            if (mode.kind === 'reviewing') render();
           },
         });
-        if (closed) return;
+        if (isStale(controller.signal)) return;
         emptyMessage = runResult.emptyMessage;
         untracked = runResult.untracked ?? 0;
         movedMessage = runResult.movedMessage;
@@ -1331,84 +1310,40 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           syncFromState(undefined, true);
         }
       } catch (error) {
-        if (!closed) {
+        if (!isStale(controller.signal)) {
           status = { kind: 'err', text: `✗ review failed: ${error instanceof Error ? error.message : String(error)}` };
         }
       } finally {
-        reviewing = false;
+        if (activeController === controller) activeController = undefined;
         stopTimer();
         setOsc(false);
-        if (!closed) render();
+        dispatch({ type: 'reviewFinished' });
+        if (!isClosed()) render();
       }
     };
 
-    const chosenFindings = (): Finding[] => {
-      const checked = allItems.filter((f) => selected.has(findingFingerprint(f)));
-      if (checked.length > 0) return checked;
-      const current = visibleItems()[cursor];
-      return current ? [current] : [];
-    };
-
-    const refreshAfterExternal = async (label: string): Promise<void> => {
-      if (!state || !options.onRefresh) {
-        status = { kind: 'info', text: `Returned from ${label}` };
+    const executePost = async (postMode: PostMode, chosen: readonly Finding[]): Promise<void> => {
+      if (!options.onPost || !state) {
+        dispatch({ type: 'busyFinished' });
+        if (!isClosed()) render();
         return;
       }
-      try {
-        const refreshed = await options.onRefresh(state);
-        staleness = refreshed.staleness;
-        if (refreshed.prLabel !== undefined) prLabel = refreshed.prLabel;
-        if (refreshed.canPost !== undefined) canPost = refreshed.canPost && Boolean(options.onPost);
-        status = refreshed.staleness.stale
-          ? {
-              kind: 'ok',
-              text: `Returned from ${label} (${refreshed.staleness.changedFiles} ${refreshed.staleness.changedFiles === 1 ? 'file' : 'files'} changed) · press r to re-review`,
-            }
-          : { kind: 'info', text: `Returned from ${label} (no tracked changes detected)` };
-      } catch {
-        status = { kind: 'info', text: `Returned from ${label}` };
-      }
-    };
-
-    const runSuspended = async (label: string, fn: () => Promise<void>): Promise<void> => {
-      if (busy || reviewing) return;
-      busy = true;
-      suspended = true;
-      try {
-        if (io.suspend) await io.suspend(fn);
-        else await fn();
-        suspended = false;
-        if (!closed) await refreshAfterExternal(label);
-      } catch (error) {
-        if (!closed) {
-          status = {
-            kind: 'err',
-            text: `✗ ${label} failed: ${error instanceof Error ? error.message : String(error)}`,
-          };
-        }
-      } finally {
-        suspended = false;
-        busy = false;
-        if (!closed) render();
-      }
-    };
-
-    const executePost = async (mode: PostMode, chosen: readonly Finding[]): Promise<void> => {
-      if (!options.onPost || !state || busy || reviewing) return;
-      busy = true;
+      const controller = beginGeneration();
       status = {
         kind: 'info',
         text:
-          mode === 'summary'
+          postMode === 'summary'
             ? `posting sticky summary comment${prLabel ? ` to ${prLabel}` : ''}…`
             : `posting ${chosen.length} inline ${chosen.length === 1 ? 'comment' : 'comments'}${prLabel ? ` to ${prLabel}` : ''}…`,
       };
       render();
       try {
-        const posted = await options.onPost(mode, chosen, state);
+        const posted = await options.onPost(postMode, chosen, state);
+        if (isStale(controller.signal)) return;
         lastPost = posted;
-        const nextState = withPostResult(state, posted, mode === 'inline' ? chosen : [], new Date(now()));
+        const nextState = withPostResult(state, posted, postMode === 'inline' ? chosen : [], new Date(now()));
         const saveError = await persistState(nextState);
+        if (isStale(controller.signal)) return;
         if (saveError) {
           const postedLabel =
             posted.mode === 'summary'
@@ -1428,19 +1363,104 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
                 };
         }
       } catch (error) {
-        status = { kind: 'err', text: `✗ post failed: ${error instanceof Error ? error.message : String(error)}` };
+        if (!isStale(controller.signal)) {
+          status = { kind: 'err', text: `✗ post failed: ${error instanceof Error ? error.message : String(error)}` };
+        }
       } finally {
-        busy = false;
-        if (!closed) render();
+        if (activeController === controller) activeController = undefined;
+        dispatch({ type: 'busyFinished' });
+        if (!isClosed()) render();
+      }
+    };
+
+    const runEffect = (effect: TuiEffect): void => {
+      switch (effect.type) {
+        case 'abortActive':
+          abortGeneration();
+          break;
+        case 'cleanupAndResolve':
+          cleanupAndResolve();
+          break;
+        case 'runReview':
+          void runReviewEffect(effect.fresh);
+          break;
+        case 'runPost':
+          void executePost(effect.postMode, effect.chosen);
+          break;
+      }
+    };
+
+    const dispatch = (event: TuiEvent): boolean => {
+      const next = transitionTui(mode, event);
+      mode = next.state;
+      for (const effect of next.effects) runEffect(effect);
+      return next.handled;
+    };
+
+    const chosenFindings = (): Finding[] => {
+      const checked = allItems.filter((f) => selected.has(findingFingerprint(f)));
+      if (checked.length > 0) return checked;
+      const current = visibleItems()[cursor];
+      return current ? [current] : [];
+    };
+
+    const refreshAfterExternal = async (label: string, signal: AbortSignal): Promise<void> => {
+      if (!state || !options.onRefresh) {
+        status = { kind: 'info', text: `Returned from ${label}` };
+        return;
+      }
+      try {
+        const refreshed = await options.onRefresh(state);
+        if (isStale(signal)) return;
+        staleness = refreshed.staleness;
+        if (refreshed.prLabel !== undefined) prLabel = refreshed.prLabel;
+        if (refreshed.canPost !== undefined) canPost = refreshed.canPost && Boolean(options.onPost);
+        status = refreshed.staleness.stale
+          ? {
+              kind: 'ok',
+              text: `Returned from ${label} (${refreshed.staleness.changedFiles} ${refreshed.staleness.changedFiles === 1 ? 'file' : 'files'} changed) · press r to re-review`,
+            }
+          : { kind: 'info', text: `Returned from ${label} (no tracked changes detected)` };
+      } catch (error) {
+        if (isStale(signal)) return;
+        status = {
+          kind: 'err',
+          text: `Returned from ${label} (could not check diff: ${error instanceof Error ? error.message : String(error)})`,
+        };
+      }
+    };
+
+    const runSuspended = async (label: string, fn: () => Promise<void>): Promise<void> => {
+      if (!dispatch({ type: 'startExternal', label })) return;
+      const controller = beginGeneration();
+      try {
+        if (io.suspend) await io.suspend(fn);
+        else await fn();
+        if (isStale(controller.signal)) return;
+        dispatch({ type: 'externalReturned' });
+        await refreshAfterExternal(label, controller.signal);
+      } catch (error) {
+        if (!isStale(controller.signal)) {
+          status = {
+            kind: 'err',
+            text: `✗ ${label} failed: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+      } finally {
+        if (activeController === controller) activeController = undefined;
+        if (mode.kind === 'suspended') dispatch({ type: 'externalReturned' });
+        dispatch({ type: 'refreshFinished' });
+        if (!isClosed()) render();
       }
     };
 
     const toggleTriage = async (targetStatus: 'dismissed' | 'addressed'): Promise<void> => {
-      if (!state || busy || reviewing) return;
+      if (!state) return;
       const items = visibleItems();
       const current = items[cursor];
       if (!current) return;
-      busy = true;
+      if (!dispatch({ type: 'startBusy', op: 'triage' })) return;
+      const controller = beginGeneration();
       try {
         const fp = findingFingerprint(current);
         const currentStatus = findingStatus(state, current);
@@ -1450,7 +1470,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         else nextTriage[fp] = nextStatus;
         if (nextStatus !== 'open') selected.delete(fp);
         const saveError = await persistState({ ...state, triage: nextTriage });
-        if (closed) return;
+        if (isStale(controller.signal)) return;
         if (saveError) {
           status = { kind: 'err', text: saveError };
         } else {
@@ -1458,60 +1478,87 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           status = { kind: 'info', text: `${label}: ${oneLine(current.path)}:${current.line}` };
         }
       } finally {
-        busy = false;
-        if (!closed) render();
+        if (activeController === controller) activeController = undefined;
+        dispatch({ type: 'busyFinished' });
+        if (!isClosed()) render();
+      }
+    };
+
+    const runCopy = async (targetFindings: readonly Finding[], prompt: string): Promise<void> => {
+      if (!options.onCopy) return;
+      if (!dispatch({ type: 'startBusy', op: 'copy' })) return;
+      const controller = beginGeneration();
+      try {
+        await options.onCopy(targetFindings, prompt);
+        if (isStale(controller.signal)) return;
+        status = {
+          kind: 'ok',
+          text: `✓ copied fix prompt for ${targetFindings.length} ${targetFindings.length === 1 ? 'finding' : 'findings'} to clipboard`,
+        };
+      } catch (error) {
+        if (!isStale(controller.signal)) {
+          status = {
+            kind: 'err',
+            text: `✗ copy failed: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+      } finally {
+        if (activeController === controller) activeController = undefined;
+        dispatch({ type: 'busyFinished' });
+        if (!isClosed()) render();
       }
     };
 
     const onKey = (key: string): void => {
       if (key === '\u0003') {
-        finish();
+        dispatch({ type: 'quit' });
         return;
       }
-      if (reviewing) {
-        if (key === 'q') finish();
-        return;
-      }
-      if (busy) return;
 
-      if (pendingPost) {
-        const { mode, chosen } = pendingPost;
+      if (mode.kind === 'reviewing') {
+        if (key === 'q') dispatch({ type: 'quit' });
+        return;
+      }
+      if (mode.kind === 'busy' || mode.kind === 'suspended' || mode.kind === 'refreshing' || mode.kind === 'closed') {
+        return;
+      }
+      if (mode.kind === 'confirmPost') {
         if (key === 'y' || key === 'Y' || key === '\r' || key === '\n') {
-          pendingPost = undefined;
-          void executePost(mode, chosen);
+          dispatch({ type: 'confirmPost' });
           return;
         }
         if (key === 'n' || key === 'N' || key === '\u001b' || key === 'q') {
-          pendingPost = undefined;
+          dispatch({ type: 'closeModal' });
           status = { kind: 'info', text: 'cancelled posting' };
           render();
         }
         return;
       }
-
-      if (showHelp) {
+      if (mode.kind === 'help') {
         if (key === '?' || key === '\u001b' || key === 'q') {
-          showHelp = false;
+          dispatch({ type: 'closeModal' });
           render();
         }
         return;
       }
+
+      // mode.kind === 'browsing'
       if (key === '?') {
-        showHelp = true;
+        dispatch({ type: 'openHelp' });
         render();
         return;
       }
       if (key === 'q' || key === '\u001b') {
-        finish();
+        dispatch({ type: 'quit' });
         return;
       }
 
       if (key === 'r' && options.onReview) {
-        void startReview(false);
+        dispatch({ type: 'startReview', fresh: false, startedAt: now() });
         return;
       }
       if (key === 'R' && options.onReview) {
-        void startReview(true);
+        dispatch({ type: 'startReview', fresh: true, startedAt: now() });
         return;
       }
 
@@ -1652,29 +1699,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           targetLabel: options.targetLabel,
           ...(prLabel ? { prLabel } : {}),
         });
-        busy = true;
-        void options
-          .onCopy(targetFindings, prompt)
-          .then(() => {
-            if (!closed) {
-              status = {
-                kind: 'ok',
-                text: `✓ copied fix prompt for ${targetFindings.length} ${targetFindings.length === 1 ? 'finding' : 'findings'} to clipboard`,
-              };
-            }
-          })
-          .catch((error) => {
-            if (!closed) {
-              status = {
-                kind: 'err',
-                text: `✗ copy failed: ${error instanceof Error ? error.message : String(error)}`,
-              };
-            }
-          })
-          .finally(() => {
-            busy = false;
-            if (!closed) render();
-          });
+        void runCopy(targetFindings, prompt);
         return;
       }
 
@@ -1685,7 +1710,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           render();
           return;
         }
-        pendingPost = { mode: 'summary', chosen: [] };
+        dispatch({ type: 'openConfirmPost', postMode: 'summary', chosen: [] });
         render();
         return;
       }
@@ -1704,7 +1729,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           render();
           return;
         }
-        pendingPost = { mode: 'inline', chosen };
+        dispatch({ type: 'openConfirmPost', postMode: 'inline', chosen });
         render();
       }
     };
@@ -1713,11 +1738,11 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     offKey = io.onKey(onKey);
     offResize =
       io.onResize?.(() => {
-        if (!closed && !suspended) render();
+        if (mode.kind !== 'closed' && mode.kind !== 'suspended' && mode.kind !== 'refreshing') render();
       }) ?? (() => {});
 
     if (!state && !emptyMessage && options.onReview) {
-      void startReview(false);
+      dispatch({ type: 'startReview', fresh: false, startedAt: now() });
     } else {
       render();
     }
