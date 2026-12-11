@@ -12,8 +12,8 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 | `secondlook [options] [pr]` | 0 if resuming on TTY | Opens the stateful TUI on a TTY (resumes saved review under `.git/secondlook/`, or runs live if none exists). Non-interactive runs review and auto-save state. |
 | `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. Uses cached unchanged files by default; pass `--fresh` to ignore cache. |
 | `secondlook status [options] [pr]` | None | Prints saved review score, staleness against the working tree, triage counts (`open`/`dismissed`/`addressed`), and last PR post. |
-| `secondlook post [summary\|inline] [options] [pr]` | None | Posts the last saved review from `.git/secondlook/` to GitHub (refuses dirty or stale local trees). |
-| `secondlook fix [<index>] [options]` | None (interactive `pi` optional) | Addresses open saved findings via interactive `pi` (default), `--copy`, `--print`, or `--editor`. |
+| `secondlook post [summary\|inline] [options] [pr]` | None | Posts the last saved review from `.git/secondlook/` (or a raw `--state` Result JSON file) to GitHub. |
+| `secondlook fix [<index>] [options]` | None (interactive CLI optional) | Addresses open saved findings via interactive `pi`, `claude`, or `codex` (default), `--copy`, `--print`, or `--editor`. |
 | `secondlook threads [options] [pr]` | None | Scores unresolved CodeRabbit review threads on a PR. |
 
 ## `secondlook` and `secondlook review`
@@ -30,9 +30,10 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 | `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
 | `--inline` | off | Shorthand for `--post inline`. |
 | `--fresh` | off | Ignore cached unchanged files from saved state and re-review every file from scratch. |
-| `--model <id>` | pi's default | Model id passed to `pi` for every review session. |
-| `--thinking <level>` | `medium` | Thinking level passed to `pi`. |
-| `--no-tools` | off | Review from the diff alone without `read`, `grep`, or `find`. |
+| `--backend <name>` | `auto` (or `SECONDLOOK_BACKEND`) | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. `auto` checks installed CLIs (`pi`, `claude`, `codex`) then `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` / `OPENAI_BASE_URL`. |
+| `--model <id>` | backend default | Model id for every review session (defaults to `claude-sonnet-4-6` for `anthropic`, `gpt-5.4` for `openai`, or the CLI's configured default). |
+| `--thinking <level>` | `medium` | Thinking / reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `--no-tools` | off | Review from the diff alone without `read`, `grep`, or `find` (note: `codex` always runs with its read-only sandbox). |
 | `--types <list>` | `logic` | Finding types to look for: `logic`, `syntax`, `style`, or `all` (comma-separated). Only `logic` findings count toward the score. |
 | `--impact <signals\|model>` | off | Report an [impact level](/concepts/scoring-and-impact/#impact-level) (1 to 5). `signals` runs deterministic code; `model` adds one rubric session. |
 | `--context <text>` | none (or PR title + body) | Stated goal and scope for reviewers. Also enables the `alignment` category under `--impact model`. |
@@ -75,7 +76,8 @@ Posts the last saved review to GitHub without running a model, updating `posted`
 | --- | --- | --- |
 | `--inline` | off | Shorthand for `secondlook post inline`. |
 | `--pr [ref]` | none | Post the saved review for a pull request. |
-| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--base <ref>` | `origin/HEAD` | Base ref the local review used (for diff hunk matching in `inline` mode). |
+| `--state <file>` | none | Post directly from a raw v1 `Result` JSON file (used by CI / GitHub Action; allows combining `--pr` and `--base`). |
 | `--all` | off | Include syntax/style notes when posting inline (default posts open `logic` findings). |
 | `-v, --verbose` | off | Include full second-look confirmations and note details. |
 | `--json` | off | Print the post result as JSON. |
@@ -91,14 +93,15 @@ Addresses open findings from the last saved review without running a review mode
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--copy` | off | Copy the structured fix prompt to the system clipboard instead of launching `pi`. |
+| `--copy` | off | Copy the structured fix prompt to the system clipboard instead of launching a coding CLI. |
 | `--print` | off | Print the structured fix prompt to stdout. |
 | `--editor` | off | Open the finding at `file:line` in `$VISUAL` or `$EDITOR` (falling back to `vi`). |
 | `--all` | off | Include syntax/style notes alongside `logic` findings. |
 | `--pr [ref]` | none | Use saved state for a pull request (supports `--copy` and `--print`). |
 | `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
-| `--model <id>` | pi's default | Model passed to interactive `pi`. |
-| `--thinking <level>` | pi's default | Thinking level passed to interactive `pi`. |
+| `--backend <name>` | `auto` | Interactive coding CLI to launch: `pi`, `claude`, or `codex`. |
+| `--model <id>` | CLI default | Model passed to the interactive CLI. |
+| `--thinking <level>` | CLI default | Thinking / effort level passed to the interactive CLI (`pi` and `claude`). |
 | `-h, --help` | - | Print subcommand help. |
 
 ## `secondlook threads`
@@ -135,5 +138,6 @@ Scores unresolved CodeRabbit review threads on a pull request with no model call
 - **Tracked vs untracked files:** Local runs review tracked commits plus tracked uncommitted edits on disk (commit SHA suffixed with `-dirty`). New untracked files are listed as skipped until you `git add` them.
 - **Concurrent edits:** If tracked files change while a local review is running, terminal mode prints a warning; `--json`, `--comment`, and `--post` fail with exit code `2`, and state files are not overwritten.
 - **Temporary PR checkouts:** `--pr` checks out the PR head into a detached temporary `git worktree` (when inside a matching clone) or a temporary partial clone (`--filter=blob:none --no-checkout`) and removes it in `finally`.
-- **Concurrency and timeout:** The CLI runs at most **3** `pi -p` sessions at once, and each session times out after **30 minutes**.
-- **Platform support:** The CLI targets macOS and Linux (Windows installs `pi` as `pi.cmd`). The TypeScript library works on any OS running Node.js >= 22.
+- **Concurrency and timeout:** The CLI runs at most **3** review sessions at once. CLI subprocess sessions time out after **30 minutes**; direct API requests time out after **5 minutes** per request (up to 24 tool turns with retries on 429/5xx).
+- **Environment variables:** `SECONDLOOK_BACKEND` sets the default `--backend`; direct API backends read `ANTHROPIC_API_KEY` (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`) and `OPENAI_API_KEY` (`OPENAI_MODEL`, `OPENAI_BASE_URL`).
+- **Platform support:** Direct API backends (`anthropic`, `openai`) and the TypeScript library work on macOS, Linux, and Windows (Node.js >= 22). CLI subprocess backends (`pi`, `claude`, `codex`) target macOS and Linux.

@@ -19,7 +19,7 @@ Each state file stores:
 - A diff snapshot and `diffHash` for instant staleness detection (`✓ synced` vs `⚠ N files changed`)
 - Per-finding local triage (`open`, `dismissed`, `addressed`) keyed by `findingFingerprint`
 - Inline `posted` fingerprints and the `lastPost` record
-- The review options used (`types`, `impact`, `context`, `model`, `thinking`, `noTools`)
+- The review options used (`types`, `impact`, `context`, `backend`, `model`, `thinking`, `noTools`)
 
 ### Triage behavior across re-runs
 
@@ -35,9 +35,10 @@ For CI jobs and the [GitHub Action](/guides/github-action/) (`state-dir`), pass 
 
 ```bash
 secondlook --state .secondlook-state.json
+secondlook post inline --state .secondlook-state.json --base origin/main --pr owner/repo#42
 ```
 
-`--state <file>` remains backward-compatible and bypasses `.git/secondlook/`.
+`--state <file>` remains backward-compatible and bypasses `.git/secondlook/`. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
 
 ## What the per-file hash covers
 

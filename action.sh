@@ -7,8 +7,18 @@ set -euo pipefail
 state="${STATE_DIR:-$HOME/.cache/secondlook}/$GITHUB_REPOSITORY"
 mkdir -p "$state"
 body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
 # Marks the comment as this action's, so the next run updates it instead of adding another.
 marker='<!-- secondlook -->'
+
+post="${POST:-summary}"
+case "$post" in
+  summary|inline) ;;
+  *)
+    echo "post must be summary or inline, not \"$post\"" >&2
+    exit 2
+    ;;
+esac
 
 echo "$marker" > "$body"
 status=0
@@ -16,6 +26,7 @@ case "${SOURCE:-review}" in
   review)
     : "${BASE:?no base to compare against}"
     args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
+    [ -z "${BACKEND:-}" ] || args+=(--backend "$BACKEND")
     [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
     [ -z "${THINKING:-}" ] || args+=(--thinking "$THINKING")
     [ -z "${TYPES:-}" ] || args+=(--types "$TYPES")
@@ -37,6 +48,10 @@ case "${SOURCE:-review}" in
     env -u GH_TOKEN -u GITHUB_TOKEN $COMMAND "${args[@]}" >> "$body" || status=$?
     ;;
   coderabbit)
+    if [ "$post" = "inline" ]; then
+      echo "post=inline is supported only when source is review" >&2
+      exit 2
+    fi
     # No model runs here and no file of the pull request is read: it asks GitHub for the review threads, which takes the token.
     args=(threads --pr "$PR" --comment)
     [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
@@ -50,6 +65,13 @@ case "${SOURCE:-review}" in
 esac
 # 1 means the score is under min-score, which still gets posted. Anything higher means the review did not run.
 [ "$status" -le 1 ] || exit "$status"
+
+if [ "$post" = "inline" ]; then
+  # Zero model calls here: posts deduplicated inline hunk comments from the saved Result JSON using the workflow token.
+  # shellcheck disable=SC2086
+  $COMMAND post inline --state "$state/pr-$PR.json" --base "$BASE" --pr "$GITHUB_REPOSITORY#$PR"
+  exit "$status"
+fi
 
 comments="repos/$GITHUB_REPOSITORY/issues/$PR/comments"
 # Only a comment the workflow token wrote: anyone can post one that starts with the marker.

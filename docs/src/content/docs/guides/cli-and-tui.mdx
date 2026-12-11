@@ -1,6 +1,6 @@
 ---
 title: CLI & Interactive TUI
-description: Use secondlook (or sl) as a stateful multi-stage TUI to review, triage, fix with pi or $EDITOR, re-review incrementally, and post to GitHub PRs.
+description: Use secondlook (or sl) as a stateful multi-stage TUI to review with any backend, triage, fix with your coding CLI or $EDITOR, re-review incrementally, and post to GitHub PRs.
 ---
 
 import TuiMock from '../../../components/TuiMock.astro';
@@ -40,7 +40,7 @@ Every review automatically saves its state under `<git-common-dir>/secondlook/` 
 | `Space` / `a` | Toggle `[x]` selection on the current finding, or all findings in the active filter (defaults to open `logic` findings) |
 | `d` | Toggle `dismissed` on the highlighted finding (saved immediately to `.git/secondlook/`) |
 | `m` | Toggle `addressed` (done) on the highlighted finding (saved immediately) |
-| `f` | Suspend the TUI and launch an interactive `pi` session seeded with checked (or highlighted) findings; resumes and refreshes staleness on exit (local branches only) |
+| `f` | Suspend the TUI and launch an interactive coding CLI (`pi`, `claude`, or `codex`) seeded with checked (or highlighted) findings; resumes and refreshes staleness on exit (local branches only) |
 | `e` | Suspend the TUI and open the highlighted finding at `file:line` in `$VISUAL` / `$EDITOR` (with native jump flags for VS Code, Cursor, Zed, Vim/Neovim, Helix, etc.); resumes and refreshes staleness on exit (local branches only) |
 | `c` | Copy a structured fix prompt for checked (or highlighted) findings to the system clipboard (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip`) |
 | `s` / `i` | Post one sticky summary comment (`s`) or `[x]` checked inline PR review threads (`i`) after confirmation |
@@ -64,15 +64,15 @@ sl 42
 # Force a review run right now (incremental by default; --fresh ignores file cache)
 sl review
 sl review --fresh
-sl review --base main --impact signals
+sl review --backend anthropic --base main --impact signals
 
 # Check saved score, staleness, triage counts, and last PR post (0 model calls)
 sl status
 sl status --json
 
 # Address open saved findings without re-running a review (0 model calls)
-sl fix                  # launch interactive pi with all open logic findings
-sl fix 1                # launch pi for finding #1 (1-based)
+sl fix                  # launch interactive pi, claude, or codex with all open logic findings
+sl fix 1                # launch interactive CLI for finding #1 (1-based)
 sl fix --copy           # copy structured fix prompt to clipboard
 sl fix --print          # print structured fix prompt to stdout
 sl fix 1 --editor       # open finding #1 at file:line in $VISUAL / $EDITOR

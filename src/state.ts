@@ -32,6 +32,7 @@ export interface ReviewSavedOptions {
   types?: FindingType[];
   impact?: 'signals' | 'model';
   context?: string;
+  backend?: string;
   model?: string;
   thinking?: string;
   noTools?: boolean;

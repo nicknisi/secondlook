@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { copyToClipboard, fixWithPi, openInEditor } from './actions.js';
+import { parseBackend, piReply, runBackendSession, type Backend, type BackendChoice } from './backends.js';
 import {
   fromThreads,
   review,
@@ -41,6 +42,8 @@ import {
 } from './state.js';
 import { ttyTui, type TuiOptions, type TuiOutcome, type TuiReviewRun } from './tui.js';
 
+export { piReply, type Backend, type BackendChoice };
+
 const require = createRequire(import.meta.url);
 const PKG_VERSION: string = (require('../package.json') as { version?: string }).version ?? '0.0.0';
 
@@ -50,15 +53,15 @@ Reviews this branch against a base (commits plus uncommitted changes to tracked 
 reviews a GitHub pull request in an isolated temporary checkout.
 On an interactive terminal, opens the stateful TUI immediately: resumes the last saved review
 under .git/secondlook/ (flagging if files moved since) or runs a live review right inside the
-TUI. From there you can inspect diffs, triage (dismiss/done), fix with pi, open in $EDITOR,
-copy a fix prompt, re-review incrementally, or post comments to GitHub.
+TUI. From there you can inspect diffs, triage (dismiss/done), fix with pi/claude/codex, open in
+$EDITOR, copy a fix prompt, re-review incrementally, or post comments to GitHub.
 
 Subcommands:
   secondlook [options] [pr]         Open stateful TUI (resume saved review, or review if none)
   secondlook review [options] [pr]  Run or incrementally re-run a review now (--fresh skips cache)
   secondlook status [options]       Show saved review score, staleness, triage counts, and last post
   secondlook post [summary|inline]  Post the last saved review to GitHub without re-running the model
-  secondlook fix [n] [options]      Address open saved findings with pi, --copy, --print, or --editor
+  secondlook fix [n] [options]      Address open saved findings via pi/claude/codex, --copy, --print, or --editor
   secondlook threads [options]      Score open CodeRabbit review threads on a PR with no model
 
 Review options:
@@ -70,7 +73,9 @@ Review options:
                       or inline (posts hunk findings as inline review threads + summary)
   --inline            Shorthand for --post inline
   --fresh             Ignore cached unchanged files and re-review everything
-  --model <id>        Model for the sessions, as pi names it (default: pi's own)
+  --backend <name>    Model backend: auto (default), pi, claude, codex, anthropic, or openai
+                      (also via SECONDLOOK_BACKEND; auto checks CLIs then API keys)
+  --model <id>        Model for the sessions (backend default if omitted)
   --thinking <level>  Thinking level for the sessions (default: medium)
   --no-tools          Review from the diff alone, without reading other files
   --types <list>      What to look for: logic, syntax, style, or all (default: logic).
@@ -106,11 +111,13 @@ against your current working tree, open/dismissed/addressed counts, and last PR 
 
 const POST_USAGE = `Usage: secondlook post [summary | inline] [options] [<pr-ref>]
 
-Post the last saved review from .git/secondlook/ to GitHub without re-running the model.
+Post the last saved review from .git/secondlook/ (or a raw v1 Result JSON via --state) to
+GitHub without re-running the model.
 
   --inline            Shorthand for \`secondlook post inline\`
   --pr [ref]          Post the saved review for a pull request
   --base <ref>        Base ref the local review used (default: origin/HEAD)
+  --state <file>      Post from a raw v1 Result JSON file (used by CI/GitHub Action)
   --all               Include syntax/style notes when posting inline (default: open logic findings)
   -v, --verbose       Include full second-look confirmations and note details
   --json              Print the post result as JSON
@@ -120,17 +127,18 @@ Post the last saved review from .git/secondlook/ to GitHub without re-running th
 const FIX_USAGE = `Usage: secondlook fix [<index>] [options]
 
 Address open findings from the last saved review in .git/secondlook/ without re-running the model.
-Defaults to launching an interactive \`pi\` session seeded with all open logic findings (or one
-specific finding when <index> is given, 1-based).
+Defaults to launching an interactive coding CLI (pi, claude, or codex) seeded with all open logic
+findings (or one specific finding when <index> is given, 1-based).
 
-  --copy              Copy the structured fix prompt to the system clipboard instead of launching pi
+  --copy              Copy the structured fix prompt to the system clipboard instead of launching a CLI
   --print             Print the structured fix prompt to stdout
   --editor            Open the finding at file:line in $VISUAL or $EDITOR
   --all               Include syntax/style notes alongside logic findings
   --pr [ref]          Use saved state for a pull request (supports --copy and --print)
   --base <ref>        Base ref the local review used (default: origin/HEAD)
-  --model <id>        Model passed to interactive pi
-  --thinking <level>  Thinking level passed to interactive pi
+  --backend <name>    Interactive CLI to launch: pi, claude, or codex (default: auto)
+  --model <id>        Model passed to the interactive CLI
+  --thinking <level>  Thinking level passed to the interactive CLI
   -h, --help          Show this help
 `;
 
@@ -169,9 +177,8 @@ const DIFF_FLAGS = [
   '--dst-prefix=b/',
 ] as const;
 
-// shortcut: fixed limits, make them flags if a machine or a plan needs other numbers.
+// shortcut: fixed limit, make it a flag if a machine or a plan needs another number.
 const SESSIONS_AT_ONCE = 3;
-const SESSION_MS = 30 * 60_000;
 
 export interface Session {
   prompt: string;
@@ -179,6 +186,7 @@ export interface Session {
   cwd: string;
   model: string | undefined;
   thinking: string | undefined;
+  backend?: BackendChoice;
   signal?: AbortSignal;
 }
 
@@ -205,145 +213,16 @@ export interface Deps {
   stateStore?: () => Promise<StateStore | undefined>;
   /** Resolve the active local branch name (or `'detached'`). */
   currentBranch?: () => Promise<string>;
-  /** Host actions for addressing findings (fix with pi, open in $EDITOR, copy fix prompt). */
+  /** Host actions for addressing findings (fix with interactive CLI, open in $EDITOR, copy fix prompt). */
   actions?: {
-    fixWithPi: (cwd: string, prompt: string, options?: { model?: string; thinking?: string }) => Promise<void>;
+    fixWithPi: (
+      cwd: string,
+      prompt: string,
+      options?: { model?: string; thinking?: string; backend?: BackendChoice },
+    ) => Promise<void>;
     openInEditor: (cwd: string, filePath: string, line: number) => Promise<void>;
     copyToClipboard: (text: string) => Promise<void>;
   };
-}
-
-interface PiEvent {
-  type?: string;
-  message?: {
-    role?: string;
-    content?: unknown;
-    stopReason?: string;
-    errorMessage?: string;
-    usage?: { totalTokens?: number; cost?: { total?: number } };
-  };
-}
-
-/** The last assistant text of a `pi --mode json` run, and what the whole run used. */
-export function piReply(stdout: string): { text: string; usage: Usage } {
-  let text: string | undefined;
-  let tokens = 0;
-  let usd = 0;
-  let failure: string | undefined;
-  for (const line of stdout.split('\n')) {
-    if (!line.startsWith('{')) continue;
-    let event: PiEvent;
-    try {
-      event = JSON.parse(line) as PiEvent;
-    } catch {
-      continue;
-    }
-    const message = event.message;
-    if (event.type !== 'message_end' || message?.role !== 'assistant') continue;
-    // pi retries a failed model call itself, so an error counts only when no reply came after it.
-    failure = message.stopReason === 'error' ? (message.errorMessage ?? 'pi stopped with an error') : undefined;
-    if (failure !== undefined) continue;
-    tokens += message.usage?.totalTokens ?? 0;
-    usd += message.usage?.cost?.total ?? 0;
-    if (!Array.isArray(message.content)) continue;
-    const parts = (message.content as { type?: string; text?: string }[])
-      .filter((part) => part.type === 'text')
-      .map((part) => part.text ?? '');
-    // A turn that only calls tools has no text. Keep the last one that says something.
-    if (parts.join('').trim()) text = parts.join('');
-  }
-  if (failure !== undefined) throw new Error(failure);
-  if (text === undefined) throw new Error('pi gave no reply');
-  return { text, usage: { tokens, usd } };
-}
-
-/**
- * One review session through `pi -p`. It loads nothing from the repository or from the user's pi setup:
- * a change under review could otherwise bring its own extension, skill or AGENTS.md and steer or run code in the reviewer.
- */
-function piSession(session: Session): Promise<{ text: string; usage?: Usage }> {
-  const args = [
-    '-p',
-    '--mode',
-    'json',
-    '--no-session',
-    '--no-extensions',
-    '--no-skills',
-    '--no-prompt-templates',
-    '--no-context-files',
-    // Empty on purpose. Left out, pi appends SYSTEM.md and APPEND_SYSTEM.md from the user's settings and from the
-    // project under review, which a change can edit. Empty keeps pi's own prompt and stops both.
-    '--system-prompt',
-    '',
-    '--append-system-prompt',
-    '',
-    '--no-mcp',
-    '--no-approve',
-    ...(session.tools.length > 0 ? ['--tools', session.tools.join(',')] : ['--no-tools']),
-    ...(session.model ? ['--model', session.model] : []),
-    ...(session.thinking ? ['--thinking', session.thinking] : []),
-  ];
-  // Defense-in-depth: never expose GitHub tokens to the untrusted model subprocess; posting runs in host code after sessions exit.
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env['GH_TOKEN'];
-  delete env['GITHUB_TOKEN'];
-  return new Promise((resolve, reject) => {
-    if (session.signal?.aborted) {
-      reject(new Error('review cancelled'));
-      return;
-    }
-    const useGroup = process.platform !== 'win32';
-    // shortcut: macOS and Linux only. On Windows npm installs pi as pi.cmd, which spawn can't start without a shell. Use cross-spawn when someone needs it.
-    const child = spawn('pi', args, { cwd: session.cwd, timeout: SESSION_MS, env, detached: useGroup });
-    let stdout = '';
-    let stderr = '';
-    const killTree = (): void => {
-      if (useGroup && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-          return;
-        } catch {
-          // Process group may already have exited; fall back to direct child kill.
-        }
-      }
-      child.kill('SIGKILL');
-    };
-    const onAbort = (): void => {
-      killTree();
-    };
-    session.signal?.addEventListener('abort', onAbort, { once: true });
-    const detachAbort = (): void => {
-      session.signal?.removeEventListener('abort', onAbort);
-    };
-    // Decoded as a stream: a chunk can end in the middle of a character, and a mangled path would lose its finding.
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-    child.on('error', (error) => {
-      detachAbort();
-      reject(new Error(`could not start pi: ${error.message}`));
-    });
-    child.on('close', (code, signal) => {
-      detachAbort();
-      if (session.signal?.aborted) {
-        reject(new Error('review cancelled'));
-        return;
-      }
-      if (code !== 0) {
-        reject(
-          new Error(`pi ${signal ? `was stopped by ${signal}` : `exited with ${code}`}: ${stderr.trim().slice(-400)}`),
-        );
-        return;
-      }
-      try {
-        resolve(piReply(stdout));
-      } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
-    // A session that dies early closes its stdin. The close handler reports that, so the write error is not a second failure.
-    child.stdin.on('error', () => {});
-    child.stdin.end(session.prompt);
-  });
 }
 
 const run = promisify(execFile);
@@ -367,7 +246,7 @@ function runGh(args: readonly string[], cwd: string, stdin?: string): Promise<st
   });
 }
 
-/** The real git and the real pi, with git run in `cwd`. */
+/** The real git, gh, and model backend runner, with git run in `cwd`. */
 export function realDeps(cwd: string = process.cwd()): Deps {
   const noColor = Boolean(process.env['NO_COLOR']);
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && process.env['TERM'] !== 'dumb');
@@ -379,7 +258,7 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
     git: runGit,
     gh: (args, stdin) => runGh(args, cwd, stdin),
-    session: piSession,
+    session: (session) => runBackendSession(session),
     write: (text) => process.stdout.write(`${text}\n`),
     ...(progress ? { progress } : {}),
     ...(interactive ? { tui: ttyTui } : {}),
@@ -1070,7 +949,7 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   return 0;
 }
 
-/** `secondlook post`: post the last saved review to GitHub without calling a model. */
+/** `secondlook post`: post the last saved review (or a `--state` Result JSON) to GitHub without calling a model. */
 async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const { values, positionals } = parseArgs({
     args: normalizeArgv(argv),
@@ -1078,6 +957,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
     options: {
       pr: { type: 'string' },
       base: { type: 'string' },
+      state: { type: 'string' },
       post: { type: 'string' },
       all: { type: 'boolean', default: false },
       verbose: { type: 'boolean', short: 'v', default: false },
@@ -1099,7 +979,63 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
       rest.push(pos);
     }
   }
+  if (mode !== 'summary' && mode !== 'inline') {
+    throw new Error(`--post takes summary or inline, not "${values.post}"`);
+  }
   if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"`);
+
+  // CI / standalone mode: post directly from a raw v1 Result JSON file with zero model calls.
+  if (values.state !== undefined) {
+    const loaded = await priorFrom(resolvePath(deps.cwd, values.state));
+    if (loaded.status === 'absent') throw new Error(`state file not found: ${values.state}`);
+    if (loaded.status === 'corrupt') throw new Error(`corrupt state file: ${loaded.reason}`);
+    const result = loaded.result;
+
+    let prTarget: PrTarget;
+    if (rest[0] !== undefined && values.pr !== undefined) {
+      throw new Error('pass a pull request once, with --pr or as an argument');
+    }
+    const rawPr = rest[0] ?? (values.pr && values.pr !== 'current' ? values.pr : undefined);
+    if (rawPr !== undefined) {
+      const pr = parsePr(rawPr, true);
+      if (!pr) throw new Error(`"${rawPr}" is not a pull request number or URL`);
+      let repo = pr.repo ?? (await originRepoSlug(deps.git));
+      if (!repo) {
+        const meta = JSON.parse(await deps.gh(['pr', 'view', pr.number, '--json', 'url'])) as PrMeta;
+        repo = meta.url ? parsePr(meta.url, false)?.repo : undefined;
+      }
+      if (!repo) throw new Error(`could not determine repository for pull request #${pr.number}`);
+      prTarget = { repo, number: pr.number };
+    } else {
+      prTarget = (await currentBranchPr(deps.gh)).target;
+    }
+
+    let posted: PostResult;
+    if (mode === 'inline') {
+      const baseRef = values.base ?? 'origin/HEAD';
+      if (baseRef.startsWith('-')) throw new Error(`"${baseRef}" is not a ref`);
+      const local = await readLocalTarget(baseRef, deps);
+      if (local.head.endsWith('-dirty')) {
+        throw new Error('cannot post from a dirty working tree (commit and push first)');
+      }
+      if (local.head !== result.head) {
+        throw new Error(
+          `cannot post: checked-out commit ${local.head.slice(0, 12)} differs from state file commit ${result.head.slice(0, 12)}`,
+        );
+      }
+      const selected = values.all ? result.findings : result.findings.filter(counts);
+      posted = await postInline(prTarget, result, local.diff, deps.gh, {
+        verbose: values.verbose,
+        findings: selected,
+      });
+    } else {
+      posted = await postSummary(prTarget, result, deps.gh, { verbose: values.verbose });
+    }
+    deps.onResult?.(result, posted);
+    deps.write(values.json ? JSON.stringify(posted, null, 2) : postNotice(posted));
+    return 0;
+  }
+
   const parsed = parseTargetRef(values.pr, rest[0], values.base);
   const store = deps.stateStore ? await deps.stateStore() : undefined;
   const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
@@ -1160,6 +1096,7 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
       print: { type: 'boolean', default: false },
       editor: { type: 'boolean', default: false },
       all: { type: 'boolean', default: false },
+      backend: { type: 'string' },
       model: { type: 'string' },
       thinking: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
@@ -1169,6 +1106,8 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     deps.write(FIX_USAGE);
     return 0;
   }
+  const explicitBackend = parseBackend(values.backend);
+  const envBackend = parseBackend(process.env['SECONDLOOK_BACKEND']);
   const modeCount = Number(values.copy) + Number(values.print) + Number(values.editor);
   if (modeCount > 1) throw new Error('--copy, --print, and --editor cannot be used together');
   if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
@@ -1233,9 +1172,18 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     await deps.actions.openInEditor(root, first.path, first.line);
     return 0;
   }
+  if (explicitBackend === 'anthropic' || explicitBackend === 'openai') {
+    throw new Error(
+      `--backend "${explicitBackend}" is a direct API backend and has no interactive fix CLI (use pi, claude, codex, or --copy / --print / --editor)`,
+    );
+  }
+  const fixBackend =
+    explicitBackend ??
+    (envBackend === 'pi' || envBackend === 'claude' || envBackend === 'codex' ? envBackend : undefined);
   await deps.actions.fixWithPi(root, prompt, {
     ...(values.model ? { model: values.model } : {}),
     ...(values.thinking ? { thinking: values.thinking } : {}),
+    ...(fixBackend ? { backend: fixBackend } : {}),
   });
   return 0;
 }
@@ -1250,6 +1198,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       base: { type: 'string' },
       post: { type: 'string' },
       fresh: { type: 'boolean', default: false },
+      backend: { type: 'string' },
       model: { type: 'string' },
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
@@ -1300,6 +1249,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
+  const backend = parseBackend(values.backend ?? process.env['SECONDLOOK_BACKEND']);
 
   const baseRef = parsed.baseRef;
   const tty = values['no-color'] ? { ...deps.tty, color: false } : deps.tty;
@@ -1375,6 +1325,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
               cwd: target.cwd,
               model: values.model,
               thinking: values.thinking ?? DEFAULT_THINKING,
+              ...(backend ? { backend } : {}),
               ...(opts.signal ? { signal: opts.signal } : {}),
             });
           }),
@@ -1392,6 +1343,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
 
       const savedMatchesSession =
         saved !== undefined &&
+        saved.options?.backend === backend &&
         saved.options?.model === values.model &&
         (saved.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING) &&
         (values.context === undefined || saved.options?.context === values.context);
@@ -1458,6 +1410,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           types: [...types],
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
+          ...(backend ? { backend } : {}),
           ...(values.model ? { model: values.model } : {}),
           ...(values.thinking ? { thinking: values.thinking } : {}),
           ...(values['no-tools'] ? { noTools: true } : {}),
@@ -1494,6 +1447,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       values.types !== undefined ||
       values.impact !== undefined ||
       values.context !== undefined ||
+      values.backend !== undefined ||
       values.model !== undefined ||
       values.thinking !== undefined ||
       values['no-tools'] ||
@@ -1637,9 +1591,12 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
             ...(id.kind === 'branch' && repoRoot
               ? {
                   onFix: async (_selected, prompt) => {
+                    const interactiveBackend =
+                      backend === 'pi' || backend === 'claude' || backend === 'codex' ? backend : undefined;
                     await deps.actions!.fixWithPi(repoRoot!, prompt, {
                       ...(values.model ? { model: values.model } : {}),
                       ...(values.thinking ? { thinking: values.thinking } : {}),
+                      ...(interactiveBackend ? { backend: interactiveBackend } : {}),
                     });
                   },
                   onEdit: async (finding) => {

@@ -18,6 +18,9 @@ sl post
 # Post open logic findings as deduplicated inline threads + summary
 sl post inline
 sl post --inline --all   # also include syntax and style notes
+
+# Or post from a raw v1 Result JSON file (used by CI / GitHub Actions)
+sl post inline --state pr-42.json --base origin/main --pr owner/repo#42
 ```
 
 Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Successful posts update `posted` fingerprints and `lastPost` in `.git/secondlook/` so the inspector tags posted findings immediately.
@@ -71,6 +74,6 @@ Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a t
 
 ## Token isolation and output safety
 
-- Every review subprocess (`pi -p`) runs with `GH_TOKEN` and `GITHUB_TOKEN` removed from its environment. Model sessions cannot call GitHub APIs.
+- Every review subprocess (`pi`, `claude`, `codex`) runs with `GH_TOKEN` and `GITHUB_TOKEN` removed from its environment, and direct API backends (`anthropic`, `openai`) never receive GitHub credentials. Model sessions cannot call GitHub APIs.
 - Posting always runs in host code after all model sessions exit.
 - All model-generated text is treated as untrusted and escaped by `src/format.ts` before it reaches GitHub: Markdown/HTML markup is escaped, and zero-width spaces are inserted after `@` and `#` so a model cannot trigger user mentions or cross-link issues.
