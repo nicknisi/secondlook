@@ -1,17 +1,23 @@
 name: secondlook
-description: Review a pull request with secondlook on your own runner and keep one comment with its 1 to 5 score up to date
+description: Review a pull request with secondlook (hosted or self-hosted) and post a sticky 1 to 5 score summary or inline review threads
 inputs:
   source:
     description: Where the score comes from. review runs secondlook's own review. coderabbit scores the review threads CodeRabbit has open on the pull request, with no model
     default: review
+  post:
+    description: How to post results to the pull request. summary updates one sticky comment. inline posts deduplicated inline hunk comments plus a summary (review mode only)
+    default: summary
   pr:
     description: The pull request number, for events that do not carry one
     default: ${{ github.event.pull_request.number }}
   base:
     description: What the pull request is compared against
     default: ${{ github.event.pull_request.base.sha }}
+  backend:
+    description: Model backend (auto, pi, claude, codex, anthropic, or openai). Empty auto-detects installed CLIs then ANTHROPIC_API_KEY / OPENAI_API_KEY
+    default: ''
   model:
-    description: Model for the review sessions, as pi names it. Empty uses pi's default
+    description: Model for the review sessions (backend default if empty)
     default: ''
   thinking:
     description: Thinking level for the review sessions (default in CLI is medium)
@@ -42,8 +48,10 @@ runs:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
         SOURCE: ${{ inputs.source }}
+        POST: ${{ inputs.post }}
         PR: ${{ inputs.pr }}
         BASE: ${{ inputs.base }}
+        BACKEND: ${{ inputs.backend }}
         MODEL: ${{ inputs.model }}
         THINKING: ${{ inputs.thinking }}
         TYPES: ${{ inputs.types }}

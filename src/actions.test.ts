@@ -104,4 +104,28 @@ require('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.
       process.env['PATH'] = prevPath;
     }
   });
+
+  it('falls back to claude when pi is not installed and guides the user when no CLI exists', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'secondlook-claude-fix-'));
+    const out = join(tempDir, 'args.json');
+    const stub = `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.argv.slice(2)));\n`;
+    await writeFile(join(tempDir, 'claude'), stub);
+    await chmod(join(tempDir, 'claude'), 0o755);
+    const prevPath = process.env['PATH'];
+    process.env['PATH'] = tempDir;
+    try {
+      await fixWithPi(tempDir, 'Fix finding 1', { model: 'sonnet', thinking: 'high' });
+      expect(JSON.parse(await readFile(out, 'utf8'))).toEqual([
+        '--model',
+        'sonnet',
+        '--effort',
+        'high',
+        'Fix finding 1',
+      ]);
+      process.env['PATH'] = join(tempDir, 'empty');
+      await expect(fixWithPi(tempDir, 'Fix finding 1')).rejects.toThrow(/secondlook fix --copy/);
+    } finally {
+      process.env['PATH'] = prevPath;
+    }
+  });
 });

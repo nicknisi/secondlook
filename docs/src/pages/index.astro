@@ -5,7 +5,7 @@ import PiSessionMock from '../components/PiSessionMock.astro';
 
 const title = 'secondlook: code review that checks its own work';
 const description =
-  'A local code review that verifies every blocking finding against the actual code and scores the change 1 to 5. Run it from the CLI, inside pi, in GitHub Actions, or as a host-free TypeScript library.';
+  'Bring-your-own-model code review that verifies every blocking finding against the actual code and scores the change 1 to 5. Replace paid PR bots on personal repos or run a pre-push second opinion alongside Greptile and CodeRabbit.';
 const canonical = 'https://secondlook.nisi.sh/';
 ---
 
@@ -92,12 +92,13 @@ const canonical = 'https://secondlook.nisi.sh/';
       <section class="hero">
         <div class="container hero-grid">
           <div class="hero-copy">
-            <p class="eyebrow">CLI &middot; Pi &middot; GitHub Action &middot; TypeScript Library</p>
+            <p class="eyebrow">BYOK &middot; No Subscription &middot; CLI &middot; GitHub Action &middot; Pi &middot; Library</p>
             <h1>Code review that checks its own work.</h1>
             <p class="lead">
-              secondlook reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass
-              to verify every blocker against the actual code, and computes a deterministic 1 to 5 score. It reads your
-              existing <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.greptile/</code>, and
+              Bring your own API key or coding-agent plan (<code>Anthropic</code>, <code>OpenAI</code>,{' '}
+              <code>Claude Code</code>, <code>Codex</code>, or <code>pi</code>). Replace paid PR bots on personal repos,
+              or catch blockers before pushing alongside Greptile and CodeRabbit. Reads your existing{' '}
+              <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.greptile/</code>, and{' '}
               <code>.coderabbit.yaml</code> from the base commit, with no config folder of its own.
             </p>
 
@@ -211,6 +212,53 @@ const canonical = 'https://secondlook.nisi.sh/';
         </div>
       </section>
 
+      <section class="section alt-bg">
+        <div class="container">
+          <div class="section-head">
+            <h2>Start with the workflow you actually need</h2>
+            <p>
+              Use secondlook as your only PR reviewer on personal projects without another subscription, or drop it in
+              alongside the reviewer your team already runs.
+            </p>
+          </div>
+
+          <div class="trust-grid">
+            <div class="trust-item">
+              <div class="card-tag">Personal &amp; indie repos</div>
+              <h3>Replace paid PR review bots</h3>
+              <p>
+                Run <code>sl</code> locally with Claude Code, Codex, pi, or an API key, or drop the{' '}
+                <code>ubuntu-latest</code> GitHub Action with <code>post: inline</code> and one secret into any repo.
+                Follows your existing <code>AGENTS.md</code> / <code>CLAUDE.md</code> on day one.
+              </p>
+              <a class="card-link inline-link" href="/guides/github-action/">Hosted Action recipe &rarr;</a>
+            </div>
+
+            <div class="trust-item">
+              <div class="card-tag">Greptile &amp; team repos</div>
+              <h3>Catch blockers before you push</h3>
+              <p>
+                Run <code>sl</code> on your branch before opening a PR. secondlook reads supported{' '}
+                <code>.greptile/</code> rules and <code>.coderabbit.yaml</code> path filters from the base commit,
+                verifies every blocker against the real code, and drops false alarms.
+              </p>
+              <a class="card-link inline-link" href="/concepts/repository-rules/#compatibility">Compatibility table &rarr;</a>
+            </div>
+
+            <div class="trust-item">
+              <div class="card-tag">CodeRabbit PRs</div>
+              <h3>Triage open threads (zero tokens)</h3>
+              <p>
+                Run <code>sl threads --pr 42</code> with authenticated <code>gh</code> to rank unresolved CodeRabbit
+                threads by severity on the same 1 to 5 scale. No model call, zero tokens spent, and nothing posted unless
+                you pass <code>--post</code>.
+              </p>
+              <a class="card-link inline-link" href="/guides/coderabbit-threads/">CodeRabbit thread scoring &rarr;</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section class="section">
         <div class="container">
           <div class="section-head">
@@ -265,9 +313,9 @@ const canonical = 'https://secondlook.nisi.sh/';
               <div class="card-tag">Terminal</div>
               <h3>CLI &amp; Stateful TUI</h3>
               <p>
-                Run <code>sl</code> to resume saved reviews under <code>.git/secondlook/</code> or review live in a
-                two-pane TUI: filter, triage, fix with <code>pi</code> or <code>$EDITOR</code>, re-review incrementally,
-                or post directly to GitHub.
+                Run <code>sl</code> with auto-detected <code>pi</code>, <code>claude</code>, <code>codex</code>,{' '}
+                <code>ANTHROPIC_API_KEY</code>, or <code>OPENAI_API_KEY</code>. Triage, fix with your CLI or{' '}
+                <code>$EDITOR</code>, re-review incrementally, or post to GitHub.
               </p>
               <span class="card-link">Explore CLI &amp; TUI &rarr;</span>
             </a>
@@ -286,9 +334,9 @@ const canonical = 'https://secondlook.nisi.sh/';
               <div class="card-tag">CI / CD</div>
               <h3>GitHub Action</h3>
               <p>
-                Keep one <code>&lt;!-- secondlook --&gt;</code> comment updated on every push, fail builds below
-                <code>min-score</code>, or score CodeRabbit&rsquo;s open threads on <code>ubuntu-latest</code> with no
-                model.
+                Post deduplicated inline PR threads (<code>post: inline</code>) or one sticky{' '}
+                <code>&lt;!-- secondlook --&gt;</code> summary on standard <code>ubuntu-latest</code> runners with your
+                API key, self-hosted runners, or zero-model CodeRabbit mode.
               </p>
               <span class="card-link">Configure GitHub Action &rarr;</span>
             </a>
@@ -298,7 +346,7 @@ const canonical = 'https://secondlook.nisi.sh/';
               <h3>Host-Free TypeScript Library</h3>
               <p>
                 Import <code>review()</code>, diff parsers, rule loaders, and GitHub-safe formatters with zero
-                dependency on <code>pi</code>, git, or disk. Pass any <code>Host</code> implementation.
+                dependency on any CLI, git, or disk. Pass any <code>Host</code> implementation.
               </p>
               <span class="card-link">Browse Library Reference &rarr;</span>
             </a>
@@ -378,10 +426,11 @@ const canonical = 'https://secondlook.nisi.sh/';
               </p>
             </div>
             <div class="trust-item">
-              <h3>Stripped tokens &amp; clean sessions</h3>
+              <h3>Stripped tokens &amp; isolated sessions</h3>
               <p>
-                Review subprocesses run with <code>GH_TOKEN</code> and <code>GITHUB_TOKEN</code> removed, and with
-                extensions, skills, context files, and MCP disabled.
+                Direct API sessions confine <code>read</code>, <code>grep</code>, and <code>find</code> strictly inside
+                the repo root. CLI backends (<code>pi</code>, <code>claude</code>, <code>codex</code>) run with{' '}
+                <code>GH_TOKEN</code> removed and repo hooks, extensions, MCP, and working-tree instructions disabled.
               </p>
             </div>
             <div class="trust-item">
@@ -1183,6 +1232,11 @@ const canonical = 'https://secondlook.nisi.sh/';
         margin: 0;
         font-size: 0.92rem;
         color: var(--muted);
+      }
+
+      .trust-item .inline-link {
+        display: inline-block;
+        margin-top: 0.85rem;
       }
 
       .bottom-cta {

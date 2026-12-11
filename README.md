@@ -4,16 +4,19 @@
   <img alt="secondlook: code review that checks its own work" src="./assets/banner-light.svg" width="420" />
 </picture>
 
-A local code review that checks its own work. It reviews a branch or GitHub pull request through read-only model sessions, runs a second pass to verify every blocking finding against the actual code, and scores the change from 1 to 5. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
+
+secondlook reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass to verify every blocking finding against the actual code, and computes a deterministic 1 to 5 score. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
-Four ways to run it, all on the same engine:
+## Pick your first run
 
-- **[CLI & Stateful TUI](https://secondlook.nisi.sh/guides/cli-and-tui/):** `secondlook` (or `sl`) with automatic `.git/secondlook/` state, two-pane keyboard TUI (triage, fix with `pi` or `$EDITOR`, incremental re-review, PR posting), and zero-model `status` / `fix` / `post` subcommands.
-- **[Pi Integration](https://secondlook.nisi.sh/guides/pi-integration/):** `/review` and the typed `secondlook` tool inside [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
-- **[GitHub Action](https://secondlook.nisi.sh/guides/github-action/):** Automated sticky PR comments on self-hosted runners, or CodeRabbit thread scoring on `ubuntu-latest`.
-- **[TypeScript Library](https://secondlook.nisi.sh/reference/library/):** `import { review } from '@nicknisi/secondlook'` as a host-free engine with zero `pi`, git, or disk imports.
+| Goal                                               | First command                                                                                                      | Prerequisites                                                                          | Payoff                                                                                                                             |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| **Replace a paid PR bot (personal repos)**         | `sl` locally, or add the [`ubuntu-latest` Action](#github-action-no-self-hosted-runner-needed) with `post: inline` | Node >= 22 + one of: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `claude`, `codex`, or `pi` | Verified inline PR reviews using your existing API key or coding-agent plan, reading your `AGENTS.md` / `CLAUDE.md` automatically. |
+| **Catch blockers before pushing (Greptile repos)** | `sl` on your branch                                                                                                | Node >= 22 + any backend above                                                         | Reviews locally against supported `.greptile/` repo rules before you push. Dashboard-only learnings do not carry over.             |
+| **Triage a CodeRabbit PR (zero tokens)**           | `sl threads --pr 42`                                                                                               | Authenticated [`gh`](https://cli.github.com/) CLI (no model needed)                    | Organizes unresolved CodeRabbit threads by severity into a 1 to 5 score with no model call and nothing posted.                     |
 
 ## Install
 
@@ -23,27 +26,95 @@ mise use -g npm:@nicknisi/secondlook    # or via mise
 pi install npm:@nicknisi/secondlook     # /review command + secondlook tool in pi
 ```
 
-The CLI and Pi extension run review sessions through [`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent), and PR workflows use [`gh`](https://cli.github.com/). The library imports neither (enforced by `src/boundary.test.ts`).
+## Backends (auto-detected)
+
+You do not need `pi` installed to run `secondlook`. By default (`--backend auto`), secondlook picks the first available backend in this order (override with `--backend <name>` or `SECONDLOOK_BACKEND`):
+
+| Backend     | How it authenticates                                                   | Notes                                                                                                                                              |
+| ----------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pi`        | `pi /login` or provider env var                                        | Isolated `pi -p` sessions; works with subscriptions and 20+ providers                                                                              |
+| `claude`    | Signed-in Claude Code CLI                                              | Isolated `claude -p` (`Read,Grep,Glob` only; settings, hooks, skills, and MCP disabled)                                                            |
+| `codex`     | Signed-in Codex CLI                                                    | Isolated `codex exec` (`--sandbox read-only`, `--ephemeral`, user config and working-tree `AGENTS.md` disabled)                                    |
+| `anthropic` | `ANTHROPIC_API_KEY` (optional `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`) | Built-in direct Messages API with repo-confined read-only tools. Zero extra CLI install; works on macOS, Linux, and Windows                        |
+| `openai`    | `OPENAI_API_KEY` (optional `OPENAI_BASE_URL`, `OPENAI_MODEL`)          | Built-in direct Chat Completions API with repo-confined read-only tools. Also works with OpenRouter, Ollama, and other OpenAI-compatible endpoints |
+
+PR workflows (`--pr`, `--post`, `--inline`, `sl threads`) also use [`gh`](https://cli.github.com/). The TypeScript library (`@nicknisi/secondlook`) imports none of these (enforced by `src/boundary.test.ts`).
 
 ## Quickstart
 
 ```bash
-# Open the stateful TUI (resumes saved .git/secondlook/ review, or runs live)
+# Review your current branch in the stateful TUI (resumes saved state, or runs live)
 sl
 
 # Force an incremental (or --fresh) review of a branch or GitHub PR
 sl review
+sl --backend anthropic          # or claude, codex, openai, pi
 sl 42
 sl https://github.com/owner/repo/pull/42
 
 # Check saved status, fix open findings, or post to GitHub without re-running the model
 sl status
-sl fix
-sl post inline
+sl fix                          # launches pi, claude, or codex (or --copy / --print / --editor)
+sl post inline                  # deduplicated inline PR threads + summary
 
-# Score CodeRabbit's unresolved review threads with no model
+# Triage unresolved CodeRabbit threads with no model
 sl threads --pr 42
 ```
+
+## GitHub Action (no self-hosted runner needed)
+
+Run verified inline PR reviews on standard `ubuntu-latest` runners with one API key secret and `actions/cache` for incremental re-reviews:
+
+```yaml
+name: review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+concurrency:
+  group: review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  review:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/secondlook
+          key: secondlook-pr-${{ github.event.pull_request.number }}-${{ github.sha }}
+          restore-keys: |
+            secondlook-pr-${{ github.event.pull_request.number }}-
+      - uses: nicknisi/secondlook@main
+        with:
+          post: inline
+          min-score: 5
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+```
+
+Also supports `OPENAI_API_KEY`, sticky `post: summary` comments, self-hosted runners (using `pi`, `claude`, or `codex` subscriptions), and `source: coderabbit` (zero-model thread scoring). See the [GitHub Action guide](https://secondlook.nisi.sh/guides/github-action/).
+
+## Rules compatibility
+
+secondlook reads existing repo guidance from the **base commit** only. See the full [Repository Rules compatibility table](https://secondlook.nisi.sh/concepts/repository-rules/#compatibility) for exact honored vs. ignored settings:
+
+- **`AGENTS.md` / `CLAUDE.md`**: Honored (cascading root to leaf).
+- **`.greptile/`** (`config.json`, `rules.md`, `files.json`, legacy `greptile.json`): Repo rules, scopes, `disabledRules`, `instructions`, `ignorePatterns`, and file refs honored; web dashboard learnings and hosted integrations do not carry over.
+- **`.coderabbit.yaml`**: `path_filters` (v2/v3) and `path_instructions` honored; hosted bot settings (`auto_review`, `chat`, `tools`, dashboard learnings) are ignored.
+
+## Four ways to run it
+
+- **[CLI & Stateful TUI](https://secondlook.nisi.sh/guides/cli-and-tui/):** `secondlook` (or `sl`) with automatic `.git/secondlook/` state, two-pane keyboard TUI, incremental re-review, and zero-model `status` / `fix` / `post` subcommands.
+- **[GitHub Action](https://secondlook.nisi.sh/guides/github-action/):** Automated inline PR threads or sticky summary comments on `ubuntu-latest` (direct API keys) or self-hosted runners, plus zero-model CodeRabbit thread scoring.
+- **[Pi Integration](https://secondlook.nisi.sh/guides/pi-integration/):** `/review` and the typed `secondlook` tool inside [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
+- **[TypeScript Library](https://secondlook.nisi.sh/reference/library/):** `import { review } from '@nicknisi/secondlook'` as a host-free engine with zero CLI, git, or disk imports.
 
 ## Documentation
 
@@ -55,7 +126,7 @@ sl threads --pr 42
 - [CodeRabbit Thread Scoring](https://secondlook.nisi.sh/guides/coderabbit-threads/)
 - [How a Review Runs](https://secondlook.nisi.sh/concepts/how-it-works/)
 - [Scoring & Impact](https://secondlook.nisi.sh/concepts/scoring-and-impact/)
-- [Repository Rules](https://secondlook.nisi.sh/concepts/repository-rules/)
+- [Repository Rules & Compatibility](https://secondlook.nisi.sh/concepts/repository-rules/)
 - [Incremental Re-review](https://secondlook.nisi.sh/concepts/incremental-rereview/)
 - [Security Model](https://secondlook.nisi.sh/concepts/security/)
 - [CLI Flags & Exit Codes](https://secondlook.nisi.sh/reference/cli/)

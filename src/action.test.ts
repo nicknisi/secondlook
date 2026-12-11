@@ -23,8 +23,12 @@ case " $* " in
   *) expr=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && expr="$2"; shift; done; echo "\${FAKE_COMMENTS:-[]}" | jq -r "$expr";;
 esac
 `;
-    // The review command: prints its arguments and what it can see of the workflow token, and exits with $FAKE_STATUS.
+    // The review command: logs each invocation with its token visibility, prints args, and exits with $FAKE_STATUS on review runs.
     const review = `#!/usr/bin/env bash
+echo "cmd $* token=\${GH_TOKEN:-none} gh_token=\${GITHUB_TOKEN:-none}" >> "${dir}/cmd.log"
+if [ "\${1:-}" = "post" ]; then
+  exit 0
+fi
 echo "## Confidence Score: 3/5"
 echo "args: $*"
 echo "review sees: \${GH_TOKEN:-nothing} \${GITHUB_TOKEN:-nothing}"
@@ -35,13 +39,16 @@ exit "\${FAKE_STATUS:-0}"
     await chmod(join(dir, 'gh'), 0o755);
     await chmod(join(dir, 'review'), 0o755);
     await writeFile(join(dir, 'calls.log'), '');
+    await writeFile(join(dir, 'cmd.log'), '');
   });
 
   afterEach(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  const run = (env: Record<string, string> = {}): { status: number; calls: string[]; posted: Promise<string> } => {
+  const run = (
+    env: Record<string, string> = {},
+  ): { status: number; calls: string[]; cmdCalls: string[]; posted: Promise<string> } => {
     const result = spawnSync('bash', [script], {
       encoding: 'utf8',
       env: {
@@ -59,7 +66,15 @@ exit "\${FAKE_STATUS:-0}"
     const calls = execFileSync('cat', [join(dir, 'calls.log')], { encoding: 'utf8' })
       .split('\n')
       .filter(Boolean);
-    return { status: result.status ?? -1, calls, posted: readFile(join(dir, 'posted.md'), 'utf8').catch(() => '') };
+    const cmdCalls = execFileSync('cat', [join(dir, 'cmd.log')], { encoding: 'utf8' })
+      .split('\n')
+      .filter(Boolean);
+    return {
+      status: result.status ?? -1,
+      calls,
+      cmdCalls,
+      posted: readFile(join(dir, 'posted.md'), 'utf8').catch(() => ''),
+    };
   };
 
   it('posts a first comment that starts with its marker', async () => {
@@ -142,8 +157,44 @@ exit "\${FAKE_STATUS:-0}"
   });
 
   it('posts nothing when the review could not run', async () => {
-    const { status, calls } = run({ FAKE_STATUS: '2' });
+    const { status, calls, cmdCalls } = run({ FAKE_STATUS: '2' });
     expect(status).toBe(2);
     expect(calls).toEqual([]);
+    expect(cmdCalls).toHaveLength(1);
+  });
+
+  it('forwards BACKEND and supports post=inline while keeping tokens stripped during review', async () => {
+    const { status, calls, cmdCalls } = run({
+      BACKEND: 'anthropic',
+      POST: 'inline',
+      FAKE_STATUS: '1',
+      MIN_SCORE: '5',
+    });
+    expect(status).toBe(1);
+    // Inline mode delegates posting to `secondlook post inline` instead of issue-comment gh api calls.
+    expect(calls).toEqual([]);
+    expect(cmdCalls).toHaveLength(2);
+    expect(cmdCalls[0]).toContain('--backend anthropic');
+    expect(cmdCalls[0]).toContain('token=none gh_token=none');
+    expect(cmdCalls[1]).toContain(
+      `post inline --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --base abc123 --pr someone/repo#7`,
+    );
+    expect(cmdCalls[1]).toContain('token=ghs_workflowtoken');
+  });
+
+  it('skips post=inline when the review fails with status 2', () => {
+    const failed = run({ POST: 'inline', FAKE_STATUS: '2' });
+    expect(failed.status).toBe(2);
+    expect(failed.calls).toEqual([]);
+    expect(failed.cmdCalls).toHaveLength(1);
+  });
+
+  it('refuses invalid post modes and post=inline with source=coderabbit', () => {
+    expect(run({ POST: 'invalid' })).toMatchObject({ status: 2, calls: [], cmdCalls: [] });
+    expect(run({ SOURCE: 'coderabbit', POST: 'inline', BASE: '' })).toMatchObject({
+      status: 2,
+      calls: [],
+      cmdCalls: [],
+    });
   });
 });

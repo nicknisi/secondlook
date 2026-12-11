@@ -1,24 +1,26 @@
 ---
 title: Repository Rules
-description: How secondlook reads AGENTS.md, CLAUDE.md, .greptile/, and .coderabbit.yaml from the base commit.
+description: How secondlook reads AGENTS.md, CLAUDE.md, .greptile/, and .coderabbit.yaml from the base commit, plus an exact compatibility table.
 ---
 
 secondlook has no configuration directory of its own. Instead, `loadRules()` reads the guidance and review configs your repository already maintains and applies them automatically to every changed file.
 
 All rule and guidance files are read exclusively from the **base commit** through `host.readBase()`, never from the working tree or PR head. A pull request cannot weaken or delete the rules it is checked against. Every file that contributed to a run is listed in `Result.sources`.
 
-## Supported sources
+## Compatibility
 
-| Source | Scope | What secondlook reads |
+If you already use Greptile, CodeRabbit, or agent instruction files, here is exactly what secondlook honors locally versus what stays inside a hosted service:
+
+| Source | Honored by secondlook | Ignored / not available locally |
 | --- | --- | --- |
-| `AGENTS.md`, `CLAUDE.md` | Cascading (repo root down to each changed file's directory) | Plain-text guidance. Exact duplicates and pointer-only files (such as symlinks or single-line `@AGENTS.md` imports) are skipped. Guides larger than 20,000 characters are passed as reference file paths instead of being inlined into the prompt. |
-| `.greptile/config.json` (or legacy `greptile.json`) | Cascading | `rules` (respecting `enabled`, `id`, `severity`, and `scope`), `disabledRules`, `instructions`, and `ignorePatterns`. Legacy `greptile.json` is ignored when a `.greptile/` folder exists beside it. |
-| `.greptile/rules.md` | Cascading | Free-form review rules text merged into guidance. |
-| `.greptile/files.json` | Cascading | `files` reference list (`path`, `description`, `scope`) passed so reviewers know which docs to read. |
-| `.coderabbit.yaml` / `.coderabbit.yml` | Repository root | `reviews.path_instructions` (scoped prose) and `reviews.path_filters` (both v2 `reviews.path_filters` and v3 `reviews.behavior.path_filters`). |
+| **`AGENTS.md`, `CLAUDE.md`** | Cascading plain-text guidance (root down to each changed file's directory). Exact duplicates and single-line pointer files (`@AGENTS.md` / symlinks) are skipped; files over 20,000 chars are passed as reference paths. | Tool-specific commands meant for the author (such as "run `pnpm test`") are ignored by the reviewer. |
+| **`.greptile/config.json`** (or legacy `greptile.json`) | `rules` (`id`, `rule`, `severity`, `scope`, `enabled`), `disabledRules`, `instructions`, and `ignorePatterns` (cascading). Legacy `greptile.json` is ignored when `.greptile/` sits beside it. | Hosted Greptile dashboard settings, web-learned PR feedback/learnings, Slack/Linear integrations, and `triggerOnUpdates` / comment style flags. |
+| **`.greptile/rules.md`** | Cascading free-form review rules text merged into guidance. | None. |
+| **`.greptile/files.json`** | `files` reference list (`path`, `description`, `scope`) passed so reviewers know which docs to read. | External URLs or dashboard-only indexed docs. |
+| **`.coderabbit.yaml` / `.coderabbit.yml`** (repo root) | `reviews.path_instructions` (scoped prose) and `reviews.path_filters` (both v2 `reviews.path_filters` and v3 `reviews.behavior.path_filters`). | Hosted CodeRabbit service settings (`auto_review`, `chat`, `tools`, `knowledge_base`, `tone_instructions`, dashboard learnings). |
 
 :::note
-Rules configured only inside a hosted review service's web dashboard cannot be read locally unless exported into the repository.
+Rules, memories, and learnings configured only inside a hosted review service's web dashboard cannot be read locally unless exported into the repository.
 :::
 
 ## How cascading works

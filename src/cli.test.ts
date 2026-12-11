@@ -1265,4 +1265,84 @@ setTimeout(() => {}, 30000);
       stale: false,
     });
   });
+
+  it('forwards --backend and SECONDLOOK_BACKEND to review sessions and rejects invalid values', async () => {
+    const first = fake();
+    expect(await main(['--backend', 'anthropic'], first.deps)).toBe(0);
+    expect(first.sessions[0]?.backend).toBe('anthropic');
+
+    const prev = process.env['SECONDLOOK_BACKEND'];
+    process.env['SECONDLOOK_BACKEND'] = 'openai';
+    try {
+      const fromEnv = fake();
+      expect(await main([], fromEnv.deps)).toBe(0);
+      expect(fromEnv.sessions[0]?.backend).toBe('openai');
+    } finally {
+      if (prev === undefined) delete process.env['SECONDLOOK_BACKEND'];
+      else process.env['SECONDLOOK_BACKEND'] = prev;
+    }
+
+    await expect(main(['--backend', 'bogus'], fake().deps)).rejects.toThrow('--backend takes auto or one of');
+  });
+
+  it('posts inline and clean reviews from a raw --state Result file with zero model calls', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-post-state-'));
+    const stateFile = join(dir, 'pr-7.json');
+    const reviewRun = fake({ cwd: dir, reply: blocker });
+    expect(await main(['--state', stateFile, '--comment'], reviewRun.deps)).toBe(0);
+
+    const postedPayloads: string[] = [];
+    const postRun = fake({
+      cwd: dir,
+      gh: (args, stdin) => {
+        if (args[0] === 'api' && args[1] === 'graphql') {
+          return JSON.stringify({
+            data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
+          });
+        }
+        if (args.includes('repos/someone/repo/pulls/7/reviews') && stdin) {
+          postedPayloads.push(stdin);
+          return JSON.stringify({ html_url: 'https://github.com/someone/repo/pull/7#pullrequestreview-1' });
+        }
+        throw new Error(`unexpected gh ${args.join(' ')}`);
+      },
+    });
+    expect(
+      await main(['post', 'inline', '--state', stateFile, '--base', BASE, '--pr', 'someone/repo#7'], postRun.deps),
+    ).toBe(0);
+    expect(postRun.sessions).toHaveLength(0);
+    expect(postedPayloads).toHaveLength(1);
+    const payload = JSON.parse(postedPayloads[0] ?? '{}') as {
+      commit_id: string;
+      comments?: { path: string; line: number; body: string }[];
+    };
+    expect(payload.commit_id).toBe(HEAD);
+    expect(payload.comments?.[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
+    expect(postRun.out[0]).toContain('posted 1 inline comment');
+
+    // Clean 5/5 state file still posts a review summary without throwing.
+    const cleanFile = join(dir, 'pr-8.json');
+    expect(await main(['--state', cleanFile, '--comment'], fake({ cwd: dir }).deps)).toBe(0);
+    const cleanPayloads: string[] = [];
+    const cleanPost = fake({
+      cwd: dir,
+      gh: (args, stdin) => {
+        if (args.includes('repos/someone/repo/pulls/8/reviews') && stdin) {
+          cleanPayloads.push(stdin);
+          return JSON.stringify({ html_url: 'https://github.com/someone/repo/pull/8#pullrequestreview-2' });
+        }
+        throw new Error(`unexpected gh ${args.join(' ')}`);
+      },
+    });
+    expect(
+      await main(['post', 'inline', '--state', cleanFile, '--base', BASE, '--pr', 'someone/repo#8'], cleanPost.deps),
+    ).toBe(0);
+    expect(JSON.parse(cleanPayloads[0] ?? '{}')).not.toHaveProperty('comments');
+
+    // Refuses when checked-out commit differs from the state file.
+    const mismatch = fake({ cwd: dir, status: ' M src/jobs.ts\n' });
+    await expect(
+      main(['post', 'inline', '--state', stateFile, '--base', BASE, '--pr', 'someone/repo#7'], mismatch.deps),
+    ).rejects.toThrow('dirty working tree');
+  });
 });

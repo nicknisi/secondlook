@@ -1,0 +1,1096 @@
+import { execFile, spawn } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { delimiter, isAbsolute, join, posix, relative, resolve as resolvePath, sep } from 'node:path';
+import { promisify } from 'node:util';
+import type { Tool, Usage } from './types.js';
+
+export type Backend = 'pi' | 'claude' | 'codex' | 'anthropic' | 'openai';
+export type BackendChoice = Backend | 'auto';
+
+export const BACKENDS: readonly Backend[] = ['pi', 'claude', 'codex', 'anthropic', 'openai'];
+export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-6';
+export const DEFAULT_OPENAI_MODEL = 'gpt-5.4';
+
+// shortcut: fixed limits, make them flags if a machine or a plan needs other numbers.
+const SESSION_MS = 30 * 60_000;
+const API_REQUEST_MS = 5 * 60_000;
+const MAX_API_TURNS = 24;
+const MAX_READ_LINES = 400;
+const MAX_READ_BYTES = 32 * 1024;
+const MAX_GREP_LINES = 100;
+const MAX_GREP_BYTES = 16 * 1024;
+const MAX_FIND_FILES = 200;
+
+const DIRECT_SYSTEM_PROMPT =
+  'You are a read-only code reviewer. Follow the instructions in the user prompt carefully and reply with the exact JSON requested.';
+
+const execFileAsync = promisify(execFile);
+
+export interface BackendSession {
+  prompt: string;
+  tools: readonly Tool[];
+  cwd: string;
+  model: string | undefined;
+  thinking: string | undefined;
+  backend?: BackendChoice;
+  signal?: AbortSignal;
+}
+
+export interface BackendRuntime {
+  env?: NodeJS.ProcessEnv;
+  fetch?: typeof fetch;
+  hasCommand?: (command: string) => boolean;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Parse a `--backend` or `SECONDLOOK_BACKEND` value. */
+export function parseBackend(value: string | undefined): BackendChoice | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  if (trimmed === 'auto' || BACKENDS.includes(trimmed as Backend)) return trimmed as BackendChoice;
+  throw new Error(`--backend takes auto or one of ${BACKENDS.join(', ')}, not "${value}"`);
+}
+
+/** Check whether an executable is available on `PATH` without spawning a subprocess. */
+export function commandExists(command: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const pathValue = env['PATH'] ?? env['Path'] ?? '';
+  if (!pathValue) return false;
+  const exts =
+    process.platform === 'win32' ? (env['PATHEXT'] ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : [''];
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, `${command}${ext}`);
+      try {
+        accessSync(candidate, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
+        return true;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return false;
+}
+
+/** Helpful setup message when a requested CLI backend is missing from `PATH`. */
+export function missingCliHint(command: 'pi' | 'claude' | 'codex'): string {
+  if (command === 'pi') {
+    return 'could not find `pi` on PATH. Install it with `npm install -g @earendil-works/pi-coding-agent` and run `pi /login`, or use another backend (`--backend claude|codex|anthropic|openai` or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`).';
+  }
+  if (command === 'claude') {
+    return 'could not find `claude` (Claude Code CLI) on PATH. Install Claude Code and sign in, or use another backend (`--backend pi|codex|anthropic|openai` or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`).';
+  }
+  return 'could not find `codex` (OpenAI Codex CLI) on PATH. Install Codex CLI and sign in, or use another backend (`--backend pi|claude|anthropic|openai` or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`).';
+}
+
+/** Resolve `auto` or an explicit backend name against the current environment and installed CLIs. */
+export function resolveBackend(choice: BackendChoice = 'auto', runtime: BackendRuntime = {}): Backend {
+  const env = runtime.env ?? process.env;
+  const has = runtime.hasCommand ?? ((cmd: string) => commandExists(cmd, env));
+
+  if (choice !== 'auto') {
+    if (choice === 'anthropic') {
+      if (!env['ANTHROPIC_API_KEY']?.trim()) {
+        throw new Error('backend "anthropic" requires ANTHROPIC_API_KEY to be set');
+      }
+      return 'anthropic';
+    }
+    if (choice === 'openai') {
+      if (!env['OPENAI_API_KEY']?.trim() && !env['OPENAI_BASE_URL']?.trim()) {
+        throw new Error('backend "openai" requires OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)');
+      }
+      return 'openai';
+    }
+    if (!has(choice)) throw new Error(missingCliHint(choice));
+    return choice;
+  }
+
+  if (has('pi')) return 'pi';
+  if (has('claude')) return 'claude';
+  if (has('codex')) return 'codex';
+  if (env['ANTHROPIC_API_KEY']?.trim()) return 'anthropic';
+  if (env['OPENAI_API_KEY']?.trim() || env['OPENAI_BASE_URL']?.trim()) return 'openai';
+
+  throw new Error(
+    [
+      'no model backend found. Configure one of:',
+      '  - Direct API (no extra CLI): export ANTHROPIC_API_KEY=... or export OPENAI_API_KEY=...',
+      '  - Claude Code subscription:  install `claude` and sign in',
+      '  - Codex CLI subscription:    install `codex` and sign in',
+      '  - Pi CLI:                    npm install -g @earendil-works/pi-coding-agent && pi /login',
+    ].join('\n'),
+  );
+}
+
+/** Pick the first installed interactive coding CLI (`pi`, `claude`, or `codex`) for `secondlook fix`. */
+export function resolveInteractiveAgent(
+  preferred: BackendChoice | undefined,
+  runtime: BackendRuntime = {},
+): 'pi' | 'claude' | 'codex' | undefined {
+  const env = runtime.env ?? process.env;
+  const has = runtime.hasCommand ?? ((cmd: string) => commandExists(cmd, env));
+  if (preferred === 'pi' || preferred === 'claude' || preferred === 'codex') {
+    return has(preferred) ? preferred : undefined;
+  }
+  for (const candidate of ['pi', 'claude', 'codex'] as const) {
+    if (has(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** Defense-in-depth: never expose GitHub tokens to untrusted review subprocesses. */
+function sanitizedEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  delete env['GH_TOKEN'];
+  delete env['GITHUB_TOKEN'];
+  return env;
+}
+
+function spawnCli(
+  command: 'pi' | 'claude' | 'codex',
+  args: readonly string[],
+  cwd: string,
+  stdinText: string,
+  options: { signal?: AbortSignal; env: NodeJS.ProcessEnv },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('review cancelled'));
+      return;
+    }
+    const useGroup = process.platform !== 'win32';
+    // shortcut: macOS and Linux only for CLI subprocesses. On Windows npm installs CLIs as *.cmd, which spawn can't start without a shell.
+    const child = spawn(command, [...args], {
+      cwd,
+      timeout: SESSION_MS,
+      env: sanitizedEnv(options.env),
+      detached: useGroup,
+    });
+    let stdout = '';
+    let stderr = '';
+    const killTree = (): void => {
+      if (useGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Process group may already have exited; fall back to direct child kill.
+        }
+      }
+      child.kill('SIGKILL');
+    };
+    const onAbort = (): void => {
+      killTree();
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    const detachAbort = (): void => {
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+    // Decoded as a stream: a chunk can end in the middle of a character, and a mangled path would lose its finding.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      detachAbort();
+      if (error.code === 'ENOENT') {
+        reject(new Error(missingCliHint(command)));
+        return;
+      }
+      reject(new Error(`could not start ${command}: ${error.message}`));
+    });
+    child.on('close', (code, signal) => {
+      detachAbort();
+      if (options.signal?.aborted) {
+        reject(new Error('review cancelled'));
+        return;
+      }
+      if (code !== 0) {
+        reject(
+          new Error(
+            `${command} ${signal ? `was stopped by ${signal}` : `exited with ${code}`}: ${stderr.trim().slice(-400)}`,
+          ),
+        );
+        return;
+      }
+      resolve(stdout);
+    });
+    // A session that dies early closes its stdin. The close handler reports that, so the write error is not a second failure.
+    child.stdin.on('error', () => {});
+    child.stdin.end(stdinText);
+  });
+}
+
+// ---------- Pi backend ----------
+
+interface PiEvent {
+  type?: string;
+  message?: {
+    role?: string;
+    content?: unknown;
+    stopReason?: string;
+    errorMessage?: string;
+    usage?: { totalTokens?: number; cost?: { total?: number } };
+  };
+}
+
+/** Build isolated `pi -p` arguments. Loads nothing from the repository or the user's pi setup. */
+export function piArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+  return [
+    '-p',
+    '--mode',
+    'json',
+    '--no-session',
+    '--no-extensions',
+    '--no-skills',
+    '--no-prompt-templates',
+    '--no-context-files',
+    // Empty on purpose. Left out, pi appends SYSTEM.md and APPEND_SYSTEM.md from the user's settings and from the
+    // project under review, which a change can edit. Empty keeps pi's own prompt and stops both.
+    '--system-prompt',
+    '',
+    '--append-system-prompt',
+    '',
+    '--no-mcp',
+    '--no-approve',
+    ...(session.tools.length > 0 ? ['--tools', session.tools.join(',')] : ['--no-tools']),
+    ...(session.model ? ['--model', session.model] : []),
+    ...(session.thinking ? ['--thinking', session.thinking] : []),
+  ];
+}
+
+/** The last assistant text of a `pi --mode json` run, and what the whole run used. */
+export function piReply(stdout: string): { text: string; usage: Usage } {
+  let text: string | undefined;
+  let tokens = 0;
+  let usd = 0;
+  let failure: string | undefined;
+  for (const line of stdout.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    let event: PiEvent;
+    try {
+      event = JSON.parse(line) as PiEvent;
+    } catch {
+      continue;
+    }
+    const message = event.message;
+    if (event.type !== 'message_end' || message?.role !== 'assistant') continue;
+    // pi retries a failed model call itself, so an error counts only when no reply came after it.
+    failure = message.stopReason === 'error' ? (message.errorMessage ?? 'pi stopped with an error') : undefined;
+    if (failure !== undefined) continue;
+    tokens += message.usage?.totalTokens ?? 0;
+    usd += message.usage?.cost?.total ?? 0;
+    if (!Array.isArray(message.content)) continue;
+    const parts = (message.content as { type?: string; text?: string }[])
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text ?? '');
+    // A turn that only calls tools has no text. Keep the last one that says something.
+    if (parts.join('').trim()) text = parts.join('');
+  }
+  if (failure !== undefined) throw new Error(failure);
+  if (text === undefined) throw new Error('pi gave no reply');
+  return { text, usage: { tokens, usd } };
+}
+
+// ---------- Claude Code CLI backend ----------
+
+const CLAUDE_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+function claudeEffort(thinking: string | undefined): string | undefined {
+  if (!thinking) return undefined;
+  const norm = thinking.trim().toLowerCase();
+  if (norm === 'minimal') return 'low';
+  return CLAUDE_EFFORTS.has(norm) ? norm : undefined;
+}
+
+/** Build isolated `claude -p` arguments. Disables settings, hooks, CLAUDE.md auto-load, skills, and MCP servers. */
+export function claudeArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+  const effort = claudeEffort(session.thinking);
+  const tools = session.tools.length > 0 ? 'Read,Grep,Glob' : '';
+  return [
+    '-p',
+    '--output-format',
+    'json',
+    '--no-session-persistence',
+    '--setting-sources',
+    '',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--permission-mode',
+    'dontAsk',
+    '--system-prompt',
+    DIRECT_SYSTEM_PROMPT,
+    '--tools',
+    tools,
+    ...(tools ? ['--allowedTools', tools] : []),
+    ...(session.model ? ['--model', session.model] : []),
+    ...(effort ? ['--effort', effort] : []),
+  ];
+}
+
+interface ClaudeJson {
+  result?: unknown;
+  structured_output?: unknown;
+  is_error?: unknown;
+  subtype?: unknown;
+  total_cost_usd?: unknown;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_creation_input_tokens?: number;
+    cache_read_input_tokens?: number;
+  };
+}
+
+/** Parse a `claude -p --output-format json` response and extract reply text and usage. */
+export function claudeReply(stdout: string): { text: string; usage: Usage } {
+  const trimmed = stdout.trim();
+  let parsed: ClaudeJson | undefined;
+  try {
+    const raw: unknown = JSON.parse(trimmed);
+    if (isRecord(raw)) parsed = raw as ClaudeJson;
+  } catch {
+    // Fallback if non-JSON warnings preceded the final JSON line.
+    for (const line of trimmed.split('\n').reverse()) {
+      const candidate = line.trim();
+      if (!candidate.startsWith('{')) continue;
+      try {
+        const raw: unknown = JSON.parse(candidate);
+        if (isRecord(raw)) {
+          parsed = raw as ClaudeJson;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  if (!parsed) throw new Error('claude returned invalid JSON output');
+  const subtype = typeof parsed.subtype === 'string' ? parsed.subtype : '';
+  if (parsed.is_error === true || subtype.startsWith('error')) {
+    const detail =
+      typeof parsed.result === 'string' && parsed.result.trim()
+        ? parsed.result.trim()
+        : subtype || 'claude stopped with an error';
+    throw new Error(detail);
+  }
+  const text =
+    typeof parsed.result === 'string' && parsed.result.trim()
+      ? parsed.result
+      : parsed.structured_output !== undefined
+        ? JSON.stringify(parsed.structured_output)
+        : undefined;
+  if (text === undefined) throw new Error('claude gave no reply');
+  const u = parsed.usage;
+  const tokens =
+    (u?.input_tokens ?? 0) +
+    (u?.output_tokens ?? 0) +
+    (u?.cache_creation_input_tokens ?? 0) +
+    (u?.cache_read_input_tokens ?? 0);
+  const usd = typeof parsed.total_cost_usd === 'number' ? parsed.total_cost_usd : 0;
+  return { text, usage: { tokens, usd } };
+}
+
+// ---------- Codex CLI backend ----------
+
+function codexEffort(thinking: string | undefined): string | undefined {
+  if (!thinking) return undefined;
+  const norm = thinking.trim().toLowerCase();
+  if (norm === 'minimal' || norm === 'low') return 'low';
+  if (norm === 'medium') return 'medium';
+  if (norm === 'high') return 'high';
+  if (norm === 'xhigh' || norm === 'max') return 'xhigh';
+  return undefined;
+}
+
+/** Build isolated `codex exec` arguments in a read-only sandbox with user config, rules, and working-tree AGENTS.md disabled. */
+export function codexArgs(session: Pick<BackendSession, 'cwd' | 'model' | 'thinking'>): string[] {
+  const effort = codexEffort(session.thinking);
+  return [
+    'exec',
+    '--sandbox',
+    'read-only',
+    '--ephemeral',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '-c',
+    'project_doc_max_bytes=0',
+    '--json',
+    '--color',
+    'never',
+    '--skip-git-repo-check',
+    '-C',
+    session.cwd,
+    ...(session.model ? ['-m', session.model] : []),
+    ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
+    '-',
+  ];
+}
+
+interface CodexEvent {
+  type?: string;
+  message?: string;
+  error?: { message?: string };
+  item?: { type?: string; item_type?: string; text?: string };
+  usage?: { input_tokens?: number; output_tokens?: number };
+}
+
+/** Parse a `codex exec --json` JSONL stream and extract the final agent message and cumulative token usage. */
+export function codexReply(stdout: string): { text: string; usage: Usage } {
+  let text: string | undefined;
+  let tokens = 0;
+  let failure: string | undefined;
+  for (const line of stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) continue;
+    let event: CodexEvent;
+    try {
+      event = JSON.parse(trimmed) as CodexEvent;
+    } catch {
+      continue;
+    }
+    if (event.type === 'error') {
+      failure = event.message ?? 'codex stopped with an error';
+      continue;
+    }
+    if (event.type === 'turn.failed') {
+      failure = event.error?.message ?? event.message ?? 'codex turn failed';
+      continue;
+    }
+    if (event.type === 'item.completed') {
+      const itemType = event.item?.type ?? event.item?.item_type;
+      if ((itemType === 'agent_message' || itemType === 'assistant_message') && typeof event.item?.text === 'string') {
+        text = event.item.text;
+        failure = undefined;
+      }
+      continue;
+    }
+    if (event.type === 'turn.completed' && event.usage) {
+      // Codex turn.completed usage is cumulative across the thread; keep the latest total.
+      tokens = (event.usage.input_tokens ?? 0) + (event.usage.output_tokens ?? 0);
+    }
+  }
+  if (failure !== undefined) throw new Error(failure);
+  if (text === undefined) throw new Error('codex gave no reply');
+  return { text, usage: { tokens, usd: 0 } };
+}
+
+// ---------- Repo-confined read-only tools for direct API backends ----------
+
+function isInsideRoot(rootReal: string, target: string): boolean {
+  const rel = relative(rootReal, target);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+async function confinePath(
+  cwd: string,
+  inputPath?: string,
+): Promise<{ rootReal: string; targetReal: string; relPosix: string }> {
+  const rootReal = await realpath(resolvePath(cwd));
+  const raw = inputPath?.trim();
+  if (!raw || raw === '.') return { rootReal, targetReal: rootReal, relPosix: '' };
+  if (isAbsolute(raw)) throw new Error(`path must be relative to the repository: "${raw}"`);
+  const joined = resolvePath(rootReal, raw);
+  if (!isInsideRoot(rootReal, joined)) {
+    throw new Error(`path escapes repository root: "${raw}"`);
+  }
+  const targetReal = await realpath(joined);
+  if (!isInsideRoot(rootReal, targetReal)) {
+    throw new Error(`symlink escapes repository root: "${raw}"`);
+  }
+  const relPosix = relative(rootReal, targetReal).split(sep).join('/');
+  return { rootReal, targetReal, relPosix };
+}
+
+/** Execute one strictly repo-confined read-only tool (`read`, `grep`, `find`) for direct API review sessions. */
+export async function executeRepoTool(
+  cwd: string,
+  name: string,
+  rawArgs: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (name === 'read') {
+    const filePath = typeof rawArgs['path'] === 'string' ? rawArgs['path'] : '';
+    if (!filePath.trim()) return 'Error: missing required "path" argument.';
+    let target: { targetReal: string; relPosix: string };
+    try {
+      target = await confinePath(cwd, filePath);
+    } catch (error) {
+      return `Error: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    try {
+      const info = await stat(target.targetReal);
+      if (info.isDirectory()) return `Error: "${filePath}" is a directory; use find to list files.`;
+      const content = await readFile(target.targetReal, 'utf8');
+      const lines = content.split('\n');
+      const rawOffset = typeof rawArgs['offset'] === 'number' ? Math.floor(rawArgs['offset']) : 1;
+      const offset = Math.max(1, rawOffset);
+      const rawLimit = typeof rawArgs['limit'] === 'number' ? Math.floor(rawArgs['limit']) : 200;
+      const limit = Math.max(1, Math.min(rawLimit, MAX_READ_LINES));
+      if (offset > lines.length) {
+        return `File "${target.relPosix}" has ${lines.length} lines (requested offset ${offset}).`;
+      }
+      const out: string[] = [];
+      let bytes = 0;
+      let lastLine = offset - 1;
+      for (let i = offset - 1; i < Math.min(lines.length, offset - 1 + limit); i++) {
+        const formatted = `${i + 1}: ${lines[i] ?? ''}`;
+        if (out.length > 0 && bytes + formatted.length + 1 > MAX_READ_BYTES) break;
+        out.push(formatted);
+        bytes += formatted.length + 1;
+        lastLine = i + 1;
+      }
+      const suffix =
+        lastLine < lines.length
+          ? `\n... (${lines.length - lastLine} more lines; pass offset=${lastLine + 1} to continue)`
+          : '';
+      return `${out.join('\n')}${suffix}`;
+    } catch (error) {
+      return `Error reading "${filePath}": ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  if (name === 'grep') {
+    const pattern = typeof rawArgs['pattern'] === 'string' ? rawArgs['pattern'] : '';
+    if (!pattern) return 'Error: missing required "pattern" argument.';
+    const subPath = typeof rawArgs['path'] === 'string' ? rawArgs['path'] : undefined;
+    const literal = rawArgs['literal'] === true;
+    let confined: { rootReal: string; relPosix: string };
+    try {
+      confined = await confinePath(cwd, subPath);
+    } catch (error) {
+      return `Error: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    const args = [
+      'grep',
+      '-n',
+      '-I',
+      '--no-color',
+      '--max-count',
+      '20',
+      literal ? '-F' : '-E',
+      '-e',
+      pattern,
+      '--',
+      ...(confined.relPosix ? [confined.relPosix] : []),
+    ];
+    try {
+      const { stdout } = await execFileAsync('git', args, {
+        cwd: confined.rootReal,
+        maxBuffer: 4 << 20,
+        ...(signal ? { signal } : {}),
+      });
+      const lines = stdout.split('\n').filter(Boolean);
+      const out: string[] = [];
+      let bytes = 0;
+      for (const line of lines.slice(0, MAX_GREP_LINES)) {
+        if (out.length > 0 && bytes + line.length + 1 > MAX_GREP_BYTES) break;
+        out.push(line);
+        bytes += line.length + 1;
+      }
+      const omitted = lines.length - out.length;
+      return `${out.join('\n')}${omitted > 0 ? `\n... (${omitted} more matches truncated)` : ''}`;
+    } catch (error) {
+      const err = error as { code?: unknown; stderr?: string; message?: string };
+      if (err.code === 1 && !(err.stderr ?? '').trim()) return 'No matches found.';
+      return `Error running grep: ${(err.stderr ?? err.message ?? String(error)).trim()}`;
+    }
+  }
+
+  if (name === 'find') {
+    const pattern = typeof rawArgs['pattern'] === 'string' ? rawArgs['pattern'].trim() : '';
+    const subPath = typeof rawArgs['path'] === 'string' ? rawArgs['path'] : undefined;
+    let confined: { rootReal: string; relPosix: string };
+    try {
+      confined = await confinePath(cwd, subPath);
+    } catch (error) {
+      return `Error: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    const args = ['ls-files', '--', ...(confined.relPosix ? [confined.relPosix] : [])];
+    try {
+      const { stdout } = await execFileAsync('git', args, {
+        cwd: confined.rootReal,
+        maxBuffer: 4 << 20,
+        ...(signal ? { signal } : {}),
+      });
+      let files = stdout.split('\n').filter(Boolean);
+      if (pattern) {
+        const isGlob = /[*?[\]{}]/.test(pattern);
+        const lower = pattern.toLowerCase();
+        files = files.filter((file) =>
+          isGlob
+            ? posix.matchesGlob(file, pattern) || posix.matchesGlob(posix.basename(file), pattern)
+            : file.toLowerCase().includes(lower),
+        );
+      }
+      if (files.length === 0) return 'No files found.';
+      const shown = files.slice(0, MAX_FIND_FILES);
+      const omitted = files.length - shown.length;
+      return `${shown.join('\n')}${omitted > 0 ? `\n... (${omitted} more files truncated)` : ''}`;
+    } catch (error) {
+      return `Error listing files: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+
+  return `Error: unknown tool "${name}".`;
+}
+
+interface ToolSpec {
+  name: 'read' | 'grep' | 'find';
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+const REPO_TOOL_SPECS: readonly ToolSpec[] = [
+  {
+    name: 'read',
+    description: 'Read a file inside the repository with 1-based line numbers.',
+    parameters: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: 'Repository-relative file path.' },
+        offset: { type: 'integer', description: '1-based starting line number (default 1).' },
+        limit: { type: 'integer', description: 'Maximum number of lines to read (default 200, max 400).' },
+      },
+    },
+  },
+  {
+    name: 'grep',
+    description: 'Search tracked repository files for a regex or literal pattern.',
+    parameters: {
+      type: 'object',
+      required: ['pattern'],
+      properties: {
+        pattern: { type: 'string', description: 'Extended regex (or literal string when literal=true).' },
+        path: { type: 'string', description: 'Optional repository-relative file or directory to restrict search.' },
+        literal: { type: 'boolean', description: 'Treat pattern as a fixed literal string instead of regex.' },
+      },
+    },
+  },
+  {
+    name: 'find',
+    description: 'List tracked repository file paths matching an optional substring or glob pattern.',
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Optional substring or glob pattern (e.g. "*.ts" or "auth").' },
+        path: { type: 'string', description: 'Optional repository-relative directory prefix.' },
+      },
+    },
+  },
+];
+
+function enabledTools(requested: readonly Tool[]): ToolSpec[] {
+  const wanted = new Set<string>(requested);
+  return REPO_TOOL_SPECS.filter((spec) => wanted.has(spec.name));
+}
+
+function combinedSignal(outer: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return outer ? AbortSignal.any([outer, timeout]) : timeout;
+}
+
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 529]);
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new Error('review cancelled');
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error('review cancelled'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchJsonWithRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  let lastError: Error | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) throw new Error('review cancelled');
+    let response: Response;
+    try {
+      response = await fetchImpl(url, { ...init, signal: combinedSignal(signal, API_REQUEST_MS) });
+    } catch (error) {
+      if (signal?.aborted) throw new Error('review cancelled');
+      lastError = error instanceof Error ? error : new Error(String(error));
+      if (attempt < 2) {
+        await sleep(1000 * (attempt + 1), signal);
+        continue;
+      }
+      throw lastError;
+    }
+
+    const rawText = await response.text();
+    if (response.ok) {
+      const parsed: unknown = JSON.parse(rawText);
+      if (!isRecord(parsed)) throw new Error('API returned a non-object JSON response');
+      return parsed;
+    }
+
+    let detail = rawText.trim().slice(0, 400);
+    try {
+      const errBody: unknown = JSON.parse(rawText);
+      if (isRecord(errBody) && isRecord(errBody['error']) && typeof errBody['error']['message'] === 'string') {
+        detail = errBody['error']['message'];
+      }
+    } catch {
+      // Keep raw response snippet.
+    }
+    lastError = new Error(`HTTP ${response.status}: ${detail || response.statusText}`);
+    if (RETRYABLE_STATUS.has(response.status) && attempt < 2) {
+      const retryAfter = Number(response.headers.get('retry-after'));
+      const waitMs =
+        Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 15_000) : 1000 * (attempt + 1);
+      await sleep(waitMs, signal);
+      continue;
+    }
+    throw lastError;
+  }
+  throw lastError ?? new Error('API request failed');
+}
+
+// ---------- Direct Anthropic Messages API backend ----------
+
+function anthropicThinkingConfig(
+  thinking: string | undefined,
+  model: string,
+): { thinking: Record<string, unknown>; output_config?: { effort: string }; maxTokens: number } | undefined {
+  if (!thinking) return undefined;
+  const norm = thinking.trim().toLowerCase();
+  if (norm === 'off' || norm === 'none') return undefined;
+  const effort = norm === 'minimal' ? 'low' : CLAUDE_EFFORTS.has(norm) ? norm : undefined;
+  if (!effort) return undefined;
+
+  const version = /^claude-(?:[a-z]+-)?(\d+)(?:-(\d+))?(?:$|-)/i.exec(model);
+  if (!version) return undefined;
+  const major = Number(version[1]);
+  const minor = version[2] !== undefined ? Number(version[2]) : 0;
+
+  // Claude 4.6+ and 5.x use adaptive thinking + output_config.effort (budget_tokens returns 400 on 4.7+ / 5.x).
+  if (major >= 5 || (major === 4 && minor >= 6)) {
+    return {
+      thinking: { type: 'adaptive' },
+      output_config: { effort },
+      maxTokens: 16384,
+    };
+  }
+  // Claude 4.0-4.5 use manual extended thinking with budget_tokens.
+  if (major === 4) {
+    const budget = effort === 'low' ? 2048 : effort === 'medium' ? 4096 : effort === 'high' ? 8192 : 16384;
+    return {
+      thinking: { type: 'enabled', budget_tokens: budget },
+      maxTokens: Math.max(8192, budget + 4096),
+    };
+  }
+  return undefined;
+}
+
+interface AnthropicBlock {
+  type?: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  input?: unknown;
+}
+
+/** Run one isolated review session directly against the Anthropic Messages API. */
+export async function anthropicSession(
+  session: BackendSession,
+  runtime: BackendRuntime = {},
+): Promise<{ text: string; usage: Usage }> {
+  const env = runtime.env ?? process.env;
+  const fetchImpl = runtime.fetch ?? fetch;
+  const apiKey = env['ANTHROPIC_API_KEY']?.trim();
+  if (!apiKey) throw new Error('backend "anthropic" requires ANTHROPIC_API_KEY to be set');
+
+  const baseUrl = (env['ANTHROPIC_BASE_URL']?.trim() || 'https://api.anthropic.com').replace(/\/+$/, '');
+  const model = session.model?.trim() || env['ANTHROPIC_MODEL']?.trim() || DEFAULT_ANTHROPIC_MODEL;
+  const thinkingCfg = anthropicThinkingConfig(session.thinking, model);
+  const maxTokens = thinkingCfg?.maxTokens ?? 8192;
+  const tools = enabledTools(session.tools).map((spec) => ({
+    name: spec.name,
+    description: spec.description,
+    input_schema: spec.parameters,
+  }));
+
+  const messages: { role: 'user' | 'assistant'; content: unknown }[] = [{ role: 'user', content: session.prompt }];
+  let totalTokens = 0;
+
+  for (let turn = 0; turn < MAX_API_TURNS; turn++) {
+    const finalTurn = turn === MAX_API_TURNS - 1;
+    const body: Record<string, unknown> = {
+      model,
+      max_tokens: maxTokens,
+      system: DIRECT_SYSTEM_PROMPT,
+      messages,
+      ...(thinkingCfg ? { thinking: thinkingCfg.thinking } : {}),
+      ...(thinkingCfg?.output_config ? { output_config: thinkingCfg.output_config } : {}),
+      ...(!finalTurn && tools.length > 0 ? { tools } : {}),
+    };
+
+    const reply = await fetchJsonWithRetry(
+      fetchImpl,
+      `${baseUrl}/v1/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify(body),
+      },
+      session.signal,
+    );
+
+    if (isRecord(reply['usage'])) {
+      const u = reply['usage'];
+      totalTokens +=
+        (typeof u['input_tokens'] === 'number' ? u['input_tokens'] : 0) +
+        (typeof u['output_tokens'] === 'number' ? u['output_tokens'] : 0) +
+        (typeof u['cache_creation_input_tokens'] === 'number' ? u['cache_creation_input_tokens'] : 0) +
+        (typeof u['cache_read_input_tokens'] === 'number' ? u['cache_read_input_tokens'] : 0);
+    }
+
+    const blocks = Array.isArray(reply['content']) ? (reply['content'] as AnthropicBlock[]) : [];
+    const toolUses = blocks.filter(
+      (b) => b.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string',
+    );
+
+    if (reply['stop_reason'] === 'tool_use' && toolUses.length > 0 && !finalTurn) {
+      messages.push({ role: 'assistant', content: blocks });
+      const results = await Promise.all(
+        toolUses.map(async (call) => ({
+          type: 'tool_result',
+          tool_use_id: call.id!,
+          content: await executeRepoTool(
+            session.cwd,
+            call.name!,
+            isRecord(call.input) ? call.input : {},
+            session.signal,
+          ),
+        })),
+      );
+      if (turn === MAX_API_TURNS - 2) {
+        messages.push({
+          role: 'user',
+          content: [...results, { type: 'text', text: 'Tool call limit reached. Reply now with the final JSON only.' }],
+        });
+      } else {
+        messages.push({ role: 'user', content: results });
+      }
+      continue;
+    }
+
+    const text = blocks
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text!)
+      .join('\n')
+      .trim();
+    if (!text) throw new Error('anthropic API gave no reply');
+    return { text, usage: { tokens: totalTokens, usd: 0 } };
+  }
+
+  throw new Error('anthropic API exceeded maximum tool turns without a final reply');
+}
+
+// ---------- Direct OpenAI (and OpenAI-compatible) Chat Completions API backend ----------
+
+function openaiReasoningEffort(
+  thinking: string | undefined,
+  model: string,
+  hasCustomBaseUrl: boolean,
+): 'low' | 'medium' | 'high' | undefined {
+  if (!thinking || hasCustomBaseUrl || !/^(o[134]|gpt-5)/i.test(model)) return undefined;
+  switch (thinking.trim().toLowerCase()) {
+    case 'minimal':
+    case 'low':
+      return 'low';
+    case 'medium':
+      return 'medium';
+    case 'high':
+    case 'xhigh':
+    case 'max':
+      return 'high';
+    default:
+      return undefined;
+  }
+}
+
+interface OpenAiToolCall {
+  id?: string;
+  type?: string;
+  function?: { name?: string; arguments?: string };
+}
+
+function extractOpenAiText(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .filter((part): part is { type?: string; text?: string } => isRecord(part))
+      .map((part) => (typeof part.text === 'string' ? part.text : ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+/** Run one isolated review session directly against the OpenAI (or OpenAI-compatible) Chat Completions API. */
+export async function openaiSession(
+  session: BackendSession,
+  runtime: BackendRuntime = {},
+): Promise<{ text: string; usage: Usage }> {
+  const env = runtime.env ?? process.env;
+  const fetchImpl = runtime.fetch ?? fetch;
+  const apiKey = env['OPENAI_API_KEY']?.trim() ?? '';
+  const customBaseUrl = env['OPENAI_BASE_URL']?.trim();
+  if (!apiKey && !customBaseUrl) {
+    throw new Error('backend "openai" requires OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)');
+  }
+
+  const baseUrl = (customBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const model = session.model?.trim() || env['OPENAI_MODEL']?.trim() || DEFAULT_OPENAI_MODEL;
+  const reasoningEffort = openaiReasoningEffort(session.thinking, model, Boolean(customBaseUrl));
+  const tools = enabledTools(session.tools).map((spec) => ({
+    type: 'function',
+    function: { name: spec.name, description: spec.description, parameters: spec.parameters },
+  }));
+
+  const messages: Record<string, unknown>[] = [
+    { role: 'system', content: DIRECT_SYSTEM_PROMPT },
+    { role: 'user', content: session.prompt },
+  ];
+  let totalTokens = 0;
+
+  for (let turn = 0; turn < MAX_API_TURNS; turn++) {
+    const finalTurn = turn === MAX_API_TURNS - 1;
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+      ...(!finalTurn && tools.length > 0 ? { tools } : {}),
+    };
+
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (apiKey) headers['authorization'] = `Bearer ${apiKey}`;
+
+    const reply = await fetchJsonWithRetry(
+      fetchImpl,
+      `${baseUrl}/chat/completions`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      session.signal,
+    );
+
+    if (isRecord(reply['usage'])) {
+      const u = reply['usage'];
+      if (typeof u['total_tokens'] === 'number') {
+        totalTokens += u['total_tokens'];
+      } else {
+        totalTokens +=
+          (typeof u['prompt_tokens'] === 'number' ? u['prompt_tokens'] : 0) +
+          (typeof u['completion_tokens'] === 'number' ? u['completion_tokens'] : 0);
+      }
+    }
+
+    const choices = Array.isArray(reply['choices']) ? reply['choices'] : [];
+    const first = choices[0];
+    const message = isRecord(first) && isRecord(first['message']) ? first['message'] : undefined;
+    if (!message) throw new Error('openai API returned no choices');
+
+    const toolCalls = Array.isArray(message['tool_calls'])
+      ? (message['tool_calls'] as OpenAiToolCall[]).filter(
+          (c) => typeof c.id === 'string' && typeof c.function?.name === 'string',
+        )
+      : [];
+
+    if (toolCalls.length > 0 && !finalTurn) {
+      messages.push({
+        role: 'assistant',
+        content: message['content'] ?? null,
+        tool_calls: toolCalls,
+      });
+      const results = await Promise.all(
+        toolCalls.map(async (call) => {
+          let parsedArgs: Record<string, unknown> = {};
+          const rawArgs = call.function?.arguments ?? '{}';
+          try {
+            const parsed: unknown = JSON.parse(rawArgs);
+            if (isRecord(parsed)) parsedArgs = parsed;
+          } catch {
+            return {
+              role: 'tool',
+              tool_call_id: call.id!,
+              content: 'Error: tool arguments were not valid JSON.',
+            };
+          }
+          return {
+            role: 'tool',
+            tool_call_id: call.id!,
+            content: await executeRepoTool(session.cwd, call.function!.name!, parsedArgs, session.signal),
+          };
+        }),
+      );
+      messages.push(...results);
+      if (turn === MAX_API_TURNS - 2) {
+        messages.push({ role: 'user', content: 'Tool call limit reached. Reply now with the final JSON only.' });
+      }
+      continue;
+    }
+
+    const text = extractOpenAiText(message['content']);
+    if (!text) throw new Error('openai API gave no reply');
+    return { text, usage: { tokens: totalTokens, usd: 0 } };
+  }
+
+  throw new Error('openai API exceeded maximum tool turns without a final reply');
+}
+
+// ---------- Unified dispatcher ----------
+
+/** Run one isolated review session using the selected (or auto-detected) backend. */
+export async function runBackendSession(
+  session: BackendSession,
+  runtime: BackendRuntime = {},
+): Promise<{ text: string; usage?: Usage }> {
+  const env = runtime.env ?? process.env;
+  const backend = resolveBackend(session.backend ?? 'auto', runtime);
+
+  if (backend === 'anthropic') return anthropicSession(session, runtime);
+  if (backend === 'openai') return openaiSession(session, runtime);
+  if (backend === 'claude') {
+    const stdout = await spawnCli('claude', claudeArgs(session), session.cwd, session.prompt, {
+      env,
+      ...(session.signal ? { signal: session.signal } : {}),
+    });
+    return claudeReply(stdout);
+  }
+  if (backend === 'codex') {
+    const stdout = await spawnCli('codex', codexArgs(session), session.cwd, session.prompt, {
+      env,
+      ...(session.signal ? { signal: session.signal } : {}),
+    });
+    return codexReply(stdout);
+  }
+  const stdout = await spawnCli('pi', piArgs(session), session.cwd, session.prompt, {
+    env,
+    ...(session.signal ? { signal: session.signal } : {}),
+  });
+  return piReply(stdout);
+}

@@ -1,6 +1,6 @@
 ---
 title: Quickstart
-description: Install secondlook and run your first verified code review on a local branch or GitHub pull request.
+description: Install secondlook, pick a backend (direct API or coding CLI), and run your first verified code review on a local branch or GitHub pull request.
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
@@ -8,9 +8,9 @@ import BrandBanner from '../../../components/BrandBanner.astro';
 
 <BrandBanner />
 
-**secondlook** reviews a branch or GitHub pull request through read-only model sessions, runs a second pass to verify every blocking finding against the actual code, and scores the change from 1 to 5.
+**secondlook** is bring-your-own-model code review that checks its own work. It reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass to verify every blocking finding against the actual code, and scores the change from 1 to 5.
 
-It always runs a built-in bug review and automatically picks up the rules your repository already has: `AGENTS.md`, `CLAUDE.md`, `.greptile/`, and `.coderabbit.yaml`. No extra config folder required.
+Use it as your only PR reviewer on personal repos without paying a bot subscription, or run it before pushing alongside Greptile or CodeRabbit at work. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 ## Install
 
@@ -39,18 +39,29 @@ It always runs a built-in bug review and automatically picks up the rules your r
 
 Installing globally registers both `secondlook` and the shorthand alias `sl`.
 
-### Requirements
+## Requirements & model backends
 
 - **Node.js >= 22**
-- **[`pi`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)** signed in to your model provider (used by the standalone CLI and Pi extension; not imported by the TypeScript library)
-- **[`gh`](https://cli.github.com/)** authenticated with GitHub (needed only for `--pr`, `--post`, `--inline`, and `secondlook threads`)
-- **macOS or Linux** for the CLI (Windows installs `pi` as `pi.cmd`). The TypeScript library has no OS limit.
+- **One model backend** (auto-detected by default, or chosen with `--backend` / `SECONDLOOK_BACKEND`):
 
-## Run your first review
+| Backend | Setup | Best for |
+| --- | --- | --- |
+| `pi` | `npm install -g @earendil-works/pi-coding-agent` and `pi /login` | Multi-provider subscriptions and API keys |
+| `claude` | Install Claude Code CLI and sign in | Existing Claude Pro/Max subscribers ($0 extra locally) |
+| `codex` | Install OpenAI Codex CLI and sign in | Existing ChatGPT Plus/Pro subscribers ($0 extra locally) |
+| `anthropic` | `export ANTHROPIC_API_KEY=sk-ant-...` (optional `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`) | Zero-install local reviews, Windows, and `ubuntu-latest` GitHub Actions |
+| `openai` | `export OPENAI_API_KEY=sk-...` (optional `OPENAI_MODEL`, `OPENAI_BASE_URL`) | OpenAI, OpenRouter, Ollama, and other OpenAI-compatible endpoints |
 
-### Review the current branch
+- **[`gh`](https://cli.github.com/)** authenticated with GitHub (needed only for `--pr`, `--post`, `--inline`, and `secondlook threads`).
+- **OS support:** Direct API backends (`anthropic`, `openai`) and the TypeScript library work on macOS, Linux, and Windows. CLI subprocess backends (`pi`, `claude`, `codex`) target macOS and Linux.
 
-Run `secondlook` (or `sl`) inside any git repository to open the stateful TUI for your branch (including tracked uncommitted edits) compared against `origin/HEAD`:
+With `--backend auto` (the default), secondlook checks `pi`, `claude`, `codex`, `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` / `OPENAI_BASE_URL` in order.
+
+## Choose your first run
+
+### 1. Review your current branch
+
+Run `sl` inside any git repository to open the stateful TUI for your branch (including tracked uncommitted edits) compared against `origin/HEAD`:
 
 ```bash
 sl
@@ -58,62 +69,55 @@ sl
 
 If a saved review already exists under `.git/secondlook/`, `sl` opens it immediately with zero model calls and tells you if files changed since. Otherwise it runs a live review right inside the TUI.
 
-To force a fresh run from the command line, compare against another base, or run without the TUI:
+To pick a specific backend, compare against another base, or run without the TUI:
 
 ```bash
+sl --backend anthropic    # force direct Anthropic API (or claude, codex, openai, pi)
 sl review --base main     # run an incremental review against main
 sl review --fresh         # ignore file cache and re-review everything
 sl --plain                # print plain terminal output instead of the TUI
 ```
 
-### Check status, fix findings, or post later (0 model calls)
+### 2. Replace paid PR bots on GitHub Actions (`ubuntu-latest`)
 
-Because every run saves state under `.git/secondlook/`, follow-up commands work without spending more tokens:
+Drop the composite Action into `.github/workflows/review.yml` with `post: inline` and an `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` repository secret. No self-hosted runner and no extra CLI install required. See the complete copy-paste workflow in the [GitHub Action guide](/guides/github-action/).
+
+### 3. Triage a CodeRabbit PR with zero model calls
+
+If your team already uses CodeRabbit, inspect open threads by severity with only `gh` (no model call, nothing posted):
+
+```bash
+sl threads --pr 42
+```
+
+## Follow-up commands (0 model calls)
+
+Every local or PR review saves state under `.git/secondlook/`, so follow-up commands work without spending more tokens:
 
 ```bash
 sl status                 # saved score, staleness, triage counts, and last post
-sl fix                    # launch interactive pi seeded with open findings
+sl fix                    # launch pi, claude, or codex seeded with open findings
+sl fix --copy             # copy structured fix prompt to clipboard (works with API-only setups)
 sl fix 1 --editor         # open finding #1 at file:line in $VISUAL / $EDITOR
 sl post                   # upsert one sticky summary comment from saved state
 sl post inline            # post open findings as inline PR threads + summary
 ```
 
-### Review a GitHub pull request
+### Review a GitHub pull request locally
 
 Pass a PR number, `owner/repo#number`, or full GitHub URL. secondlook checks the PR head out into a temporary worktree or partial clone and cleans it up afterwards, leaving your working tree untouched:
 
 ```bash
-secondlook 42
-secondlook owner/repo#42
-secondlook https://github.com/owner/repo/pull/42
+sl 42
+sl owner/repo#42
+sl https://github.com/owner/repo/pull/42
 ```
 
 When reviewing a PR, the PR title and description are automatically passed as `--context` unless you override it.
 
-### Post results to the PR
-
-```bash
-# Upsert one sticky summary comment on PR #42
-secondlook --pr 42 --post
-
-# Post hunk findings as inline review threads (deduped on re-runs) + summary
-secondlook --pr 42 --inline
-```
-
-### Score CodeRabbit threads with no model
-
-```bash
-secondlook threads --pr 42
-```
-
-## What happens next
-
-- **On an interactive TTY:** `sl` opens the stateful TUI immediately (including on clean 5/5 results). If no review is saved yet, it runs live inside the TUI with a stage checklist and OSC 9;4 terminal tab progress. From there you can filter (`All` / `Open` / `Handled`), inspect diff snippets and second-look proof, triage (`d` dismiss / `m` done), fix with `pi` (`f`) or `$EDITOR` (`e`), copy a fix prompt (`c`), re-review incrementally (`r`), or post straight to GitHub (`s` / `i`).
-- **Non-interactive (`--plain`, `--json`, `--comment`, `--post`):** Runs headlessly, saves state under `.git/secondlook/`, and writes directly to stdout.
-
 ## Four ways to use secondlook
 
 1. [CLI & Interactive TUI](/guides/cli-and-tui/) for local branch and PR reviews from your terminal.
-2. [Pi Integration](/guides/pi-integration/) for `/review` and the `secondlook` tool inside pi sessions.
-3. [GitHub Action](/guides/github-action/) for automated PR comments on self-hosted runners (or `ubuntu-latest` for CodeRabbit threads).
+2. [GitHub Action](/guides/github-action/) for automated inline PR threads or sticky summary comments on `ubuntu-latest` or self-hosted runners, plus zero-model CodeRabbit thread scoring.
+3. [Pi Integration](/guides/pi-integration/) for `/review` and the `secondlook` tool inside pi sessions.
 4. [TypeScript Library](/reference/library/) to embed the host-free `review()` engine into your own tooling.

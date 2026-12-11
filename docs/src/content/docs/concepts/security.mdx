@@ -1,6 +1,6 @@
 ---
 title: Security Model
-description: How secondlook isolates model sessions, defends against prompt injection, and sanitizes PR comments.
+description: How secondlook isolates model sessions across every backend, defends against prompt injection, and sanitizes PR comments.
 ---
 
 Code under review is untrusted input. A pull request can contain prompt injections in comments, diffs, PR descriptions, or modified config files. secondlook builds several concrete boundaries around that assumption.
@@ -11,31 +11,24 @@ Repository guidance (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`)
 
 A pull request cannot edit `AGENTS.md` or `.greptile/config.json` to disable rules, add ignore patterns, or inject reviewer instructions.
 
-## 2. Isolated `pi -p` review sessions
+## 2. Isolated review sessions (per backend)
 
-When the CLI runs a model session, it launches `pi -p` with strict isolation flags:
+Every backend isolates model sessions so a repository under review cannot run hooks, plugins, MCP servers, or modified instruction files:
 
-- `--no-session`
-- `--no-extensions`
-- `--no-skills`
-- `--no-prompt-templates`
-- `--no-context-files`
-- `--no-mcp`
-- `--no-approve`
-- `--system-prompt ""` and `--append-system-prompt ""` (prevents loading `SYSTEM.md` or `APPEND_SYSTEM.md` from either the repository or the user's pi config)
-- Read-only tools only: `--tools read,grep,find` (or `--no-tools` when `--no-tools` is passed)
-
-A repository under review cannot ship a malicious pi extension, skill, or MCP server to execute code during review.
+- **Direct API (`anthropic` and `openai`):** Strictly isolated by construction. No extensions, skills, hooks, MCP servers, or shell execution exist. The built-in `read`, `grep`, and `find` tools resolve real paths with `realpath` and block `..` traversal, absolute paths, and symlinks pointing outside the repository root, and `git grep` separates patterns with `-e <pattern> --` so patterns cannot inject flags.
+- **`pi` (`pi -p`):** Launches with `--no-session`, `--no-extensions`, `--no-skills`, `--no-prompt-templates`, `--no-context-files`, `--no-mcp`, `--no-approve`, `--system-prompt ""`, `--append-system-prompt ""`, and read-only `--tools read,grep,find` (or `--no-tools`).
+- **`claude` (`claude -p`):** Launches with `--no-session-persistence`, `--setting-sources ""` (disables user/project/local settings, hooks, plugins, and working-tree `CLAUDE.md`), `--strict-mcp-config`, `--disable-slash-commands`, `--permission-mode dontAsk`, a fixed `--system-prompt`, and strictly read-only `--tools Read,Grep,Glob` (or `--tools ""`).
+- **`codex` (`codex exec`):** Launches with `--sandbox read-only`, `--ephemeral`, `--ignore-user-config`, `--ignore-rules`, and `-c project_doc_max_bytes=0` (disables reading working-tree `AGENTS.md`). Note that `codex exec` does not support `--no-tools` and always runs inside its read-only OS sandbox.
 
 :::caution
-Review sessions can still read files accessible to the OS user running `secondlook` (via `read`, `grep`, and `find`). On shared machines or self-hosted CI runners, run `secondlook` as a dedicated OS user that cannot read unrelated sensitive files.
+CLI subprocess backends (`pi`, `claude`, `codex`) can read files accessible to the OS user running `secondlook` depending on each CLI's sandboxing. On shared machines or self-hosted CI runners, run `secondlook` as a dedicated OS user without access to unrelated sensitive files, or use the direct `anthropic` / `openai` backends whose tools are confined to the repository root.
 :::
 
 ## 3. Token isolation
 
-Both the standalone CLI (`src/cli.ts`) and the GitHub Action (`action.sh`) strip `GH_TOKEN` and `GITHUB_TOKEN` from the environment before spawning review subprocesses.
+Both the standalone CLI (`src/backends.ts`) and the GitHub Action (`action.sh`) strip `GH_TOKEN` and `GITHUB_TOKEN` from the environment before running review sessions.
 
-Model sessions never see GitHub credentials. Posting to GitHub (`--post`, `--inline`, or `action.sh`) always happens in host code **after** all model sessions exit.
+Model sessions never see GitHub credentials. Posting to GitHub (`--post`, `--inline`, `action.sh` summary updates, and `action.sh`'s `post inline --state` step) always runs in host code with zero model calls **after** all model sessions exit.
 
 ## 4. Prompt fencing
 
@@ -50,4 +43,4 @@ Everything a model writes (`title`, `why`, `check`, rubric verdicts) is treated 
 
 ## 6. Host-free library boundary
 
-`src/boundary.test.ts` enforces that every engine file outside `src/pi.ts` imports only local `./` modules, Node built-ins (`node:*`), and the `yaml` parser. The core library never touches disk, network, git, or `pi`.
+`src/boundary.test.ts` enforces that every engine file outside `src/pi.ts` imports only local `./` modules, Node built-ins (`node:*`), and the `yaml` parser. The core library never touches disk, network, git, or any CLI.

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { basename, isAbsolute, relative, resolve as resolvePath } from 'node:path';
+import { resolveInteractiveAgent, type BackendChoice } from './backends.js';
 
 /** Resolve a repository-relative finding path while blocking path traversal outside `cwd`. */
 export function resolveRepoFile(cwd: string, filePath: string): string {
@@ -117,12 +118,36 @@ export async function openInEditor(
   await runInteractive(command, args, cwd);
 }
 
-/** Launch an interactive `pi` session in `cwd` seeded with a fix prompt for selected findings. */
+/** Launch an interactive coding CLI (`pi`, `claude`, or `codex`) in `cwd` seeded with a fix prompt for selected findings. */
 export async function fixWithPi(
   cwd: string,
   prompt: string,
-  options: { model?: string; thinking?: string } = {},
+  options: { model?: string; thinking?: string; backend?: BackendChoice } = {},
 ): Promise<void> {
+  const agent = resolveInteractiveAgent(options.backend);
+  if (!agent) {
+    throw new Error(
+      'no interactive coding CLI found (`pi`, `claude`, or `codex`). Use `secondlook fix --copy`, `--print`, or `--editor` instead.',
+    );
+  }
+  if (agent === 'claude') {
+    const effort =
+      options.thinking && ['low', 'medium', 'high', 'xhigh', 'max'].includes(options.thinking.toLowerCase())
+        ? options.thinking.toLowerCase()
+        : undefined;
+    const args = [
+      ...(options.model ? ['--model', options.model] : []),
+      ...(effort ? ['--effort', effort] : []),
+      prompt,
+    ];
+    await runInteractive('claude', args, cwd);
+    return;
+  }
+  if (agent === 'codex') {
+    const args = [...(options.model ? ['-m', options.model] : []), prompt];
+    await runInteractive('codex', args, cwd);
+    return;
+  }
   const args = [
     ...(options.model ? ['--model', options.model] : []),
     ...(options.thinking ? ['--thinking', options.thinking] : []),
