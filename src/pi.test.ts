@@ -1,16 +1,66 @@
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import { describe, expect, it } from 'vitest';
+import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Deps } from './cli.js';
-import { argvOf, register, tokenize, toolArgv } from './pi.js';
+import { argvOf, completeReviewArgs, register, tokenize, toolArgv, whimsicalStage } from './pi.js';
+import type { Result } from './types.js';
 
 type CommandHandler = (args: string, ctx: unknown) => Promise<void>;
-type ToolExecute = (
-  toolCallId: string,
-  params: unknown,
-  signal: AbortSignal | undefined,
-  onUpdate: ((partial: { content: { type: string; text: string }[]; details: unknown }) => void) | undefined,
-  ctx: unknown,
-) => Promise<{ content: { type: string; text: string }[]; details: unknown }>;
+type CommandDef = {
+  description?: string;
+  getArgumentCompletions?: (prefix: string) => { value: string; label: string; description?: string }[] | null;
+  handler: CommandHandler;
+};
+type WidgetComponent = { render(width: number): string[]; invalidate(): void; dispose?(): void };
+type WidgetFactory = (tui: { requestRender: () => void }, theme: Theme) => WidgetComponent;
+type MessageRenderer = (
+  message: { role: 'custom'; customType: string; content: string; display: boolean; details?: unknown },
+  options: {
+    expanded: boolean;
+    outputPad: number;
+    keyHint: (k: string, d: string) => string;
+    keyText: (k: string) => string;
+  },
+  theme: Theme,
+) => WidgetComponent | undefined;
+type ToolDef = {
+  name: string;
+  execute: (
+    toolCallId: string,
+    params: unknown,
+    signal: AbortSignal | undefined,
+    onUpdate: ((partial: { content: { type: string; text: string }[]; details: unknown }) => void) | undefined,
+    ctx: unknown,
+  ) => Promise<{ content: { type: string; text: string }[]; details: unknown }>;
+  renderCall?: (args: unknown, theme: Theme, context: unknown) => WidgetComponent;
+  renderResult?: (
+    result: { content: { type: string; text: string }[]; details: unknown },
+    options: { expanded: boolean; isPartial: boolean },
+    theme: Theme,
+    context: unknown,
+  ) => WidgetComponent;
+};
+
+const ANSI_STRIP = /\u001b(?:\[[0-9;?]*[A-Za-z]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+const stripAnsi = (text: string): string => text.replace(ANSI_STRIP, '');
+
+/** Plain pass-through theme that preserves visible text and lets tests inspect semantic styling hooks. */
+function fakeTheme(): Theme {
+  return {
+    fg: (_color: string, text: string) => text,
+    bg: (_color: string, text: string) => text,
+    bold: (text: string) => text,
+    italic: (text: string) => text,
+  } as unknown as Theme;
+}
+
+function ansiTheme(): Theme {
+  return {
+    fg: (color: string, text: string) => `\u001b[36m${text}\u001b[39m${color ? '' : ''}`,
+    bg: (_color: string, text: string) => `\u001b[48;5;236m${text}\u001b[49m`,
+    bold: (text: string) => `\u001b[1m${text}\u001b[22m`,
+    italic: (text: string) => `\u001b[3m${text}\u001b[23m`,
+  } as unknown as Theme;
+}
 
 const DIFF = [
   'diff --git a/a.ts b/a.ts',
@@ -24,26 +74,42 @@ const DIFF = [
 ].join('\n');
 
 function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
-  const sent: { customType: string; content: string; display: boolean }[] = [];
+  const sent: { customType: string; content: string; display: boolean; details?: unknown }[] = [];
   const options: unknown[] = [];
   const waited: number[] = [];
   const notices: string[] = [];
   const status: (string | undefined)[] = [];
-  const seen: { cwd?: string; argv: string[][] } = { argv: [] };
+  const widgets: { key: string; content: WidgetFactory | string[] | undefined; options?: unknown }[] = [];
+  const mountedWidgets: WidgetComponent[] = [];
+  let renderRequests = 0;
+  let workingIndicatorCalls = 0;
+  const seen: { cwd?: string; argv: string[][]; signals: (AbortSignal | undefined)[] } = { argv: [], signals: [] };
   let spinnerUsed = 0;
   let tuiUsed = 0;
-  let handler: CommandHandler | undefined;
-  let registeredTool: { name: string; execute: ToolExecute } | undefined;
+  let command: CommandDef | undefined;
+  let registeredTool: ToolDef | undefined;
+  const messageRenderers = new Map<string, MessageRenderer>();
+  const eventHandlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  const theme = fakeTheme();
 
   const pi = {
-    registerCommand: (_name: string, opts: { handler: CommandHandler }) => (handler = opts.handler),
-    registerTool: (def: { name: string; execute: ToolExecute }) => (registeredTool = def),
+    on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+      const list = eventHandlers.get(event) ?? [];
+      list.push(handler);
+      eventHandlers.set(event, list);
+      return () => {};
+    },
+    registerCommand: (_name: string, opts: CommandDef) => (command = opts),
+    registerTool: (def: ToolDef) => (registeredTool = def),
+    registerMessageRenderer: (customType: string, renderer: MessageRenderer) => {
+      messageRenderers.set(customType, renderer);
+    },
     sendMessage: (message: (typeof sent)[number], how?: unknown) => {
       sent.push(message);
       options.push(how);
     },
   };
-  // SAFETY: register() touches only registerCommand, registerTool, and sendMessage, and the test supplies all three.
+
   register(pi as unknown as ExtensionAPI, (cwd) => {
     seen.cwd = cwd;
     return {
@@ -53,7 +119,10 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
         seen.argv.push([...args]);
         return git(args);
       },
-      session: async () => ({ text: '{"findings":[]}' }),
+      session: async (session) => {
+        seen.signals.push(session.signal);
+        return { text: '{"findings":[]}' };
+      },
       write: () => {},
       // Simulate realDeps() on an interactive TTY to verify Pi strips color, stderr spinner, and alt-screen TUI.
       tty: { color: true, width: 120 },
@@ -70,39 +139,83 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
       ...extra,
     };
   });
-  const ctx = (hasUI: boolean) => ({
-    cwd: '/work',
-    hasUI,
-    waitForIdle: async () => void waited.push(seen.argv.length),
-    ui: { setStatus: (_key: string, text?: string) => status.push(text), notify: (text: string) => notices.push(text) },
-  });
-  const run = (args: string, hasUI = true): Promise<void> => {
-    if (!handler) throw new Error('no command was registered');
-    return handler(args, ctx(hasUI));
+
+  const makeCtx = (opts: { hasUI?: boolean; mode?: 'tui' | 'rpc' | 'print'; idle?: boolean } = {}) => {
+    const hasUI = opts.hasUI ?? true;
+    const mode = opts.mode ?? 'tui';
+    const idle = opts.idle ?? true;
+    return {
+      cwd: '/work',
+      hasUI,
+      mode,
+      isIdle: () => idle,
+      waitForIdle: async () => void waited.push(seen.argv.length),
+      ui: {
+        setStatus: (_key: string, text?: string) => status.push(text),
+        setWidget: (key: string, content: WidgetFactory | string[] | undefined, widgetOpts?: unknown) => {
+          const prev = mountedWidgets.at(-1);
+          if (prev?.dispose) prev.dispose();
+          widgets.push({ key, content, options: widgetOpts });
+          if (typeof content === 'function') {
+            const comp = content({ requestRender: () => (renderRequests += 1) }, theme);
+            mountedWidgets.push(comp);
+          }
+        },
+        setWorkingIndicator: () => {
+          workingIndicatorCalls += 1;
+        },
+        notify: (text: string) => notices.push(text),
+      },
+    };
   };
-  const runTool = async (params: unknown) => {
+
+  const run = (
+    args: string,
+    opts: { hasUI?: boolean; mode?: 'tui' | 'rpc' | 'print'; idle?: boolean } = {},
+  ): Promise<void> => {
+    if (!command) throw new Error('no command was registered');
+    return command.handler(args, makeCtx(opts));
+  };
+
+  const runTool = async (
+    params: unknown,
+    opts: { signal?: AbortSignal; hasUI?: boolean; mode?: 'tui' | 'rpc' } = {},
+  ) => {
     if (!registeredTool) throw new Error('no tool was registered');
-    const updates: string[] = [];
+    const updates: { text: string; details: unknown }[] = [];
     const reply = await registeredTool.execute(
       'call-1',
       params,
-      undefined,
-      (u) => updates.push(u.content[0]?.text ?? ''),
-      ctx(true),
+      opts.signal,
+      (u) => updates.push({ text: u.content[0]?.text ?? '', details: u.details }),
+      makeCtx(opts),
     );
     return { reply, updates, name: registeredTool.name };
   };
+
+  const emit = (event: string, payload: unknown, ctx = makeCtx()) => {
+    for (const fn of eventHandlers.get(event) ?? []) fn(payload, ctx);
+  };
+
   return {
     run,
     runTool,
+    emit,
+    makeCtx,
     sent,
     options,
     waited,
     notices,
     status,
+    widgets,
+    mountedWidgets,
+    renderRequests: () => renderRequests,
+    workingIndicatorCalls: () => workingIndicatorCalls,
     seen,
     spinnerUsed: () => spinnerUsed,
     tuiUsed: () => tuiUsed,
+    getTool: () => registeredTool,
+    getMessageRenderer: (type: string) => messageRenderers.get(type),
   };
 }
 
@@ -114,8 +227,12 @@ const repo: Deps['git'] = async (args) => {
   throw new Error("Command failed: git cat-file\nfatal: path 'x' does not exist in 'b'");
 };
 
-describe('tokenize and argvOf', () => {
-  it('handles quoted arguments, threads subcommand, bare PR numbers, PR URLs, and base refs', () => {
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
+  it('handles quoted arguments, subcommands, bare PR refs, and base refs', () => {
     expect(tokenize('--context "dev prototype" --post \'inline\'')).toEqual([
       '--context',
       'dev prototype',
@@ -132,83 +249,463 @@ describe('tokenize and argvOf', () => {
     ]);
     expect(argvOf('nicknisi/secondlook#1')).toEqual(['--pr', 'nicknisi/secondlook#1']);
     expect(argvOf('threads --pr 12 --post')).toEqual(['threads', '--pr', '12', '--post']);
+    expect(argvOf('status --json')).toEqual(['status', '--json']);
+    expect(argvOf('post inline --pr 42')).toEqual(['post', 'inline', '--pr', '42']);
+    expect(argvOf('review --fresh')).toEqual(['review', '--fresh']);
     expect(argvOf('--pr 12')).toEqual(['--pr', '12']);
     expect(argvOf('--base main')).toEqual(['--base', 'main']);
     expect(argvOf('')).toEqual([]);
   });
 
-  it('builds CLI argv from typed tool parameters', () => {
-    expect(toolArgv({ pr: '42', post: 'inline', impact: 'model', context: 'fix bug', verbose: true })).toEqual([
-      '--pr',
-      '42',
-      '--post=inline',
-      '--impact',
-      'model',
-      '--context=fix bug',
-      '--verbose',
-    ]);
+  it('builds CLI argv from typed tool parameters including fresh', () => {
+    expect(
+      toolArgv({ pr: '42', post: 'inline', impact: 'model', context: 'fix bug', fresh: true, verbose: true }),
+    ).toEqual(['--pr', '42', '--post=inline', '--impact', 'model', '--context=fix bug', '--fresh', '--verbose']);
     expect(toolArgv({ threads: true, pr: '42', post: 'summary' })).toEqual(['threads', '--pr', '42', '--post=summary']);
+  });
+
+  it('provides context-aware completions that preserve earlier arguments', () => {
+    const root = completeReviewArgs('');
+    expect(root?.map((i) => i.label)).toContain('status');
+    expect(root?.map((i) => i.label)).toContain('--post');
+
+    const flag = completeReviewArgs('42 --po');
+    expect(flag).toEqual([{ value: '42 --post ', label: '--post', description: 'Post to PR: summary or inline' }]);
+
+    const postModes = completeReviewArgs('42 --post ');
+    expect(postModes?.map((i) => i.value)).toEqual(['42 --post summary', '42 --post inline']);
+
+    const inlineEq = completeReviewArgs('42 --impact=mo');
+    expect(inlineEq).toEqual([
+      {
+        value: '42 --impact=model',
+        label: '--impact=model',
+        description: 'Signals plus one rubric model session',
+      },
+    ]);
+
+    const postSub = completeReviewArgs('post in');
+    expect(postSub?.map((i) => i.value)).toEqual(['post inline']);
+
+    // Already-used flags are omitted on later tokens.
+    const nextFlags = completeReviewArgs('--fresh --');
+    expect(nextFlags?.map((i) => i.label)).not.toContain('--fresh');
+    expect(completeReviewArgs('--nope')).toBeNull();
+  });
+
+  it('rotates brand-appropriate whimsical phrases by stage and tick', () => {
+    expect(whimsicalStage('verify', 0)).toBe('Taking a second look');
+    expect(whimsicalStage('verify-2', 0)).toBe('Taking a second look');
+    expect(whimsicalStage('verify', 50)).toBe('Fact-checking the blockers');
+    expect(whimsicalStage('review', 0)).toBe('Side-eyeing the diff');
+    expect(whimsicalStage('impact', 0)).toBe('Weighing the blast radius');
+    expect(whimsicalStage('unknown-stage', 0)).toBe('Taking a closer look');
   });
 });
 
 describe('/review', () => {
-  it('reviews in the session directory with live status updates, strips ANSI/spinner/TUI, and sends plain text', async () => {
-    const { run, sent, options, waited, status, seen, spinnerUsed, tuiUsed } = setup(repo, {
-      session: async ({ prompt }) => ({
-        text: prompt.startsWith('Another reviewer')
-          ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 2 adds it."}]}'
-          : '{"findings":[{"priority":"P1","path":"a.ts","line":2,"title":"Bug","why":"Breaks."}]}',
-      }),
+  it('mounts an animated tracking-eyes widget in TUI mode, streams branded status, and sends structured details', async () => {
+    vi.useFakeTimers();
+    let resolveReview: ((value: { text: string }) => void) | undefined;
+    let callCount = 0;
+
+    const {
+      run,
+      sent,
+      options,
+      waited,
+      status,
+      widgets,
+      mountedWidgets,
+      renderRequests,
+      workingIndicatorCalls,
+      seen,
+      spinnerUsed,
+      tuiUsed,
+    } = setup(repo, {
+      session: async ({ prompt }) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveReview = resolve;
+          });
+        }
+        return {
+          text: prompt.startsWith('Another reviewer')
+            ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 2 adds it."}]}'
+            : '{"findings":[]}',
+        };
+      },
     });
-    await run('main');
+
+    const pending = run('main');
+    await vi.advanceTimersByTimeAsync(150);
+
+    // Widget mounted above the editor and animating without touching Pi's global working indicator.
+    expect(workingIndicatorCalls()).toBe(0);
+    expect(widgets[0]).toMatchObject({ key: 'secondlook', options: { placement: 'aboveEditor' } });
+    expect(renderRequests()).toBeGreaterThan(0);
+
+    const frameA = mountedWidgets[0]!.render(80).join('\n');
+    expect(frameA).toContain('secondlook');
+    expect(frameA).toContain('Side-eyeing the diff');
+    expect(frameA).toContain('reviewing 1 file (general)');
+
+    // Advance into a blink/movement frame and ensure lines stay bounded.
+    await vi.advanceTimersByTimeAsync(65 * 46);
+    const frameB = mountedWidgets[0]!.render(80);
+    expect(frameB.join('\n')).not.toBe(frameA);
+    for (const line of frameB) expect(stripAnsi(line).length).toBeLessThanOrEqual(80);
+
+    resolveReview?.({
+      text: '{"findings":[{"priority":"P1","path":"a.ts","line":2,"title":"Bug","why":"Breaks."}]}',
+    });
+    await pending;
+
     expect(seen.cwd).toBe('/work');
     expect(seen.argv).toContainEqual(['merge-base', 'main', 'a'.repeat(40)]);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ customType: 'review', display: true });
+    expect(sent[0]).toMatchObject({
+      customType: 'review',
+      display: true,
+      details: { result: { score: 3 } },
+    });
     expect(sent[0]?.content).toContain('Confidence  3/5  1 blocking finding');
-    // Never leaks raw ANSI color escapes, stderr spinner bytes, or alt-screen TUI into Pi.
     expect(sent[0]?.content).not.toContain('\u001b');
     expect(spinnerUsed()).toBe(0);
     expect(tuiUsed()).toBe(0);
-    // Without this a review that ends while the agent is busy is steered into that run.
     expect(options).toEqual([{ triggerTurn: false }]);
-    // It waited for the turn to end before it looked at any file.
     expect(waited).toEqual([0]);
-    expect(status[0]).toBe('secondlook: starting…');
-    expect(status).toContain('secondlook: reviewing 1 file (general)…');
-    expect(status).toContain('secondlook: verifying 1 blocking finding…');
+    expect(status[0]).toContain('(◑_◑) secondlook:');
+    expect(status.some((s) => s?.includes('Side-eyeing the diff') && s.includes('reviewing 1 file'))).toBe(true);
+    expect(status.some((s) => s?.includes('Taking a second look') && s.includes('verifying 1 blocking finding'))).toBe(
+      true,
+    );
+    expect(status.at(-1)).toBeUndefined();
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
+  });
+
+  it('skips component widget factory in RPC mode and uses footer status only', async () => {
+    const { run, widgets, status } = setup(repo);
+    await run('', { mode: 'rpc' });
+    expect(widgets).toHaveLength(0);
+    expect(status[0]).toContain('(◑_◑) secondlook:');
     expect(status.at(-1)).toBeUndefined();
   });
 
-  it('shows a failure as a notice, and sends nothing', async () => {
-    const { run, sent, notices, status } = setup(async () => {
+  it('shows waiting-for-turn label when invoked while the agent is busy', async () => {
+    const { run, status } = setup(repo);
+    await run('', { idle: false });
+    expect(status[0]).toContain('waiting for turn to finish');
+    expect(status.some((s) => s?.includes('reading diff'))).toBe(true);
+  });
+
+  it('routes /review status directly without turning it into --base status', async () => {
+    const { run, sent, seen } = setup(repo, {
+      currentBranch: async () => 'feat/demo',
+      stateStore: async () => ({
+        load: async () => undefined,
+        save: async () => {},
+        clear: async () => {},
+      }),
+    });
+    await run('status');
+    expect(seen.argv).toEqual([]);
+    expect(sent[0]?.content).toContain('no saved review for feat/demo');
+  });
+
+  it('shows a failure as a notice, clears widget and status, and sends nothing', async () => {
+    const { run, sent, notices, status, widgets } = setup(async () => {
       throw new Error('fatal: not a git repository');
     });
     await run('');
     expect(notices).toEqual(['Review failed: fatal: not a git repository']);
     expect(sent).toHaveLength(0);
     expect(status.at(-1)).toBeUndefined();
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
   });
 
   it('lets the failure through when there is no UI to show it in', async () => {
     const { run, notices } = setup(async () => {
       throw new Error('fatal: not a git repository');
     });
-    await expect(run('', false)).rejects.toThrow('not a git repository');
+    await expect(run('', { hasUI: false })).rejects.toThrow('not a git repository');
     expect(notices).toHaveLength(0);
   });
 });
 
-describe('secondlook Pi tool', () => {
-  it('runs a review, streams progress updates, and returns plain text plus structured details', async () => {
-    const { runTool, spinnerUsed, tuiUsed } = setup(repo);
+describe('secondlook Pi tool and lifecycle', () => {
+  it('runs a review with animated widget, streams progress snapshots, and returns plain text plus details', async () => {
+    const { runTool, spinnerUsed, tuiUsed, widgets, workingIndicatorCalls } = setup(repo);
     const { name, reply, updates } = await runTool({ base: 'main' });
     expect(name).toBe('secondlook');
     expect(spinnerUsed()).toBe(0);
     expect(tuiUsed()).toBe(0);
-    expect(updates).toEqual(['reviewing 1 file (general)…']);
+    expect(workingIndicatorCalls()).toBe(0);
+    expect(widgets[0]).toMatchObject({ key: 'secondlook', options: { placement: 'aboveEditor' } });
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
+    expect(updates.map((u) => u.text)).toEqual(['reviewing 1 file (general)…', 'reviewed 1 file (general)']);
+    expect(updates[0]?.details).toMatchObject({
+      progress: { active: [{ stage: 'review', label: 'reviewing 1 file (general)' }] },
+    });
     expect(reply.content[0]?.text).toContain('Confidence  5/5  nothing blocking');
     expect(reply.content[0]?.text).not.toContain('\u001b');
     expect(reply.details).toMatchObject({ result: { score: 5 } });
+  });
+
+  it('cancels in-flight review sessions when AbortSignal aborts and cleans up widget and status', async () => {
+    const controller = new AbortController();
+    let receivedSignal: AbortSignal | undefined;
+    const { runTool, widgets, status } = setup(repo, {
+      session: async (session) => {
+        receivedSignal = session.signal;
+        controller.abort();
+        throw new Error('review cancelled');
+      },
+    });
+    await expect(runTool({ base: 'main' }, { signal: controller.signal })).rejects.toThrow('review cancelled');
+    expect(receivedSignal).toBe(controller.signal);
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
+    expect(status.at(-1)).toBeUndefined();
+  });
+
+  it('keeps the remaining review widget mounted when overlapping runs finish out of order', async () => {
+    const resolvers: ((value: { text: string }) => void)[] = [];
+    const { runTool, widgets, status } = setup(repo, {
+      session: () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    });
+
+    const first = runTool({ base: 'main' });
+    const second = runTool({ base: 'main' });
+    await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+
+    // Finish the second (top) run while the first is still running: widget should re-mount for run 1, not clear.
+    resolvers[1]!({ text: '{"findings":[]}' });
+    await second;
+    expect(widgets.at(-1)?.content).toBeTypeOf('function');
+    expect(status.at(-1)).toBeDefined();
+
+    // Finish the first run: now widget and status clear completely.
+    resolvers[0]!({ text: '{"findings":[]}' });
+    await first;
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
+    expect(status.at(-1)).toBeUndefined();
+  });
+
+  it('cleans up active timers and widgets on session_shutdown and is a no-op when idle', async () => {
+    vi.useFakeTimers();
+    let release: ((value: { text: string }) => void) | undefined;
+    const { runTool, emit, widgets, status, renderRequests } = setup(repo, {
+      session: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+
+    // No-op when idle.
+    emit('session_shutdown', { reason: 'quit' });
+    expect(widgets).toHaveLength(0);
+    expect(status).toHaveLength(0);
+
+    const pending = runTool({ base: 'main' });
+    await vi.advanceTimersByTimeAsync(150);
+    const beforeShutdown = renderRequests();
+    expect(beforeShutdown).toBeGreaterThan(0);
+
+    emit('session_shutdown', { reason: 'reload' });
+    expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
+    expect(status.at(-1)).toBeUndefined();
+
+    // Timer is stopped after shutdown.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(renderRequests()).toBe(beforeShutdown);
+
+    release?.({ text: '{"findings":[]}' });
+    await pending;
+  });
+});
+
+describe('branded tool and message renderers', () => {
+  const sampleResult: Result = {
+    version: 1,
+    head: 'a7c550d2b4e19999999999999999999999999999',
+    score: 3,
+    findings: [
+      {
+        priority: 'P1',
+        type: 'logic',
+        path: 'src/auth/session.ts',
+        line: 84,
+        title: 'Expired token\u001b[31m accepted\u001b[0m',
+        why: 'expiresAt is optional on legacy rows.\u001b]8;;https://evil.example\u0007',
+        lens: 'general',
+        check: 'Line 84 skips null expiry.',
+      },
+      {
+        priority: 'P2',
+        was: 'P1',
+        type: 'logic',
+        path: 'src/retry.ts',
+        line: 12,
+        title: 'Unbounded backoff',
+        why: 'No cap on retry delay.',
+        lens: 'general',
+        check: 'Caller caps attempts at 3.',
+      },
+    ],
+    dropped: [],
+    coverage: { files: 4, reviewed: 4, cached: 0, failed: [] },
+    files: [],
+    tools: ['read', 'grep', 'find'],
+    impact: {
+      level: 4,
+      band: 'high',
+      by: 'model',
+      reasons: [{ signal: 'sensitive-area', detail: 'src/auth/session.ts', from: 'signals' }],
+      rubric: [{ category: 'impact', verdict: 3, label: 'high', why: 'Touches session auth.' }],
+    },
+    sources: ['AGENTS.md', '.greptile/config.json'],
+    usage: { ms: 18200, runs: 3, tokens: 1200, usd: 0.02 },
+  };
+
+  const keyHint = (_id: string, desc: string) => `ctrl+o ${desc}`;
+  const keyText = () => 'ctrl+o';
+
+  it('renders call summary, live partial progress, errors, and compact/expanded review cards safely', () => {
+    const { getTool, getMessageRenderer } = setup(repo);
+    const tool = getTool()!;
+    const msgRenderer = getMessageRenderer('review')!;
+    const theme = ansiTheme();
+
+    // renderCall
+    const callText = stripAnsi(
+      tool.renderCall!({ pr: '42', post: 'inline', impact: 'model', fresh: true }, theme, {}).render(100).join('\n'),
+    );
+    expect(callText).toBe('(◑_◑) secondlook PR #42 --post=inline --impact=model --fresh');
+
+    // renderResult (partial)
+    const partialText = stripAnsi(
+      tool.renderResult!(
+        {
+          content: [{ type: 'text', text: 'verifying 1 blocking finding…' }],
+          details: {
+            progress: {
+              startedAt: Date.now() - 4200,
+              initialLabel: 'starting',
+              completed: [{ stage: 'review', label: 'reviewed 4 files (general)', state: 'done', ms: 3100 }],
+              active: [{ stage: 'verify', label: 'verifying 1 blocking finding', startedAt: Date.now() - 1000 }],
+            },
+          },
+        },
+        { expanded: false, isPartial: true },
+        theme,
+        { isError: false, keyHint, keyText },
+      )
+        .render(100)
+        .join('\n'),
+    );
+    expect(partialText).toContain('✓ reviewed 4 files (general)');
+    expect(partialText).toContain('Taking a second look (verifying 1 blocking finding)');
+
+    // renderResult (error)
+    const errText = stripAnsi(
+      tool.renderResult!(
+        { content: [{ type: 'text', text: 'review cancelled' }], details: {} },
+        { expanded: false, isPartial: false },
+        theme,
+        { isError: true, keyHint, keyText },
+      )
+        .render(100)
+        .join('\n'),
+    );
+    expect(errText).toContain('(×_×) secondlook  review cancelled');
+
+    // renderResult (compact blockers card + ANSI sanitization)
+    const compactRaw = tool.renderResult!(
+      { content: [{ type: 'text', text: 'plain' }], details: { result: sampleResult } },
+      { expanded: false, isPartial: false },
+      theme,
+      { isError: false, keyHint, keyText },
+    ).render(100);
+    const compact = stripAnsi(compactRaw.join('\n'));
+    expect(compact).toContain('(ಠ_ಠ)  3/5 hold up  1 blocking finding');
+    expect(compact).toContain('a7c550d2b4e1 · 4/4 files · impact 4/5 high · 3 sessions · 18.2s');
+    expect(compact).toContain('P1  src/auth/session.ts:84  Expired token accepted [verified]');
+    expect(compact).toContain('P2  src/retry.ts:12  Unbounded backoff (was P1)');
+    expect(compact).toContain('ctrl+o to expand');
+    // Untrusted ANSI/OSC escapes injected by model text were stripped.
+    expect(compactRaw.join('\n')).not.toContain('\u001b[31m');
+    expect(compactRaw.join('\n')).not.toContain('evil.example');
+
+    // renderResult (expanded shows why, second look, rubric, rules)
+    const expanded = stripAnsi(
+      tool.renderResult!(
+        { content: [{ type: 'text', text: 'plain' }], details: { result: sampleResult } },
+        { expanded: true, isPartial: false },
+        theme,
+        { isError: false, keyHint, keyText },
+      )
+        .render(100)
+        .join('\n'),
+    );
+    expect(expanded).toContain('expiresAt is optional on legacy rows.');
+    expect(expanded).toContain('second look: Line 84 skips null expiry.');
+    expect(expanded).toContain('Touches session auth.');
+    expect(expanded).toContain('rules: AGENTS.md, .greptile/config.json');
+
+    // Clean 5/5 gets shades mascot + "ship it"
+    const clean5 = stripAnsi(
+      msgRenderer(
+        {
+          role: 'custom',
+          customType: 'review',
+          content: 'Confidence  5/5  nothing blocking',
+          display: true,
+          details: { result: { ...sampleResult, score: 5, findings: [], impact: undefined } },
+        },
+        { expanded: false, outputPad: 1, keyHint, keyText },
+        theme,
+      )!
+        .render(80)
+        .join('\n'),
+    );
+    expect(clean5).toContain('(⌐■_■)  5/5 ship it  nothing blocking');
+
+    // Narrow width fits every line without overflowing visible columns and preserves background resets.
+    const narrow = msgRenderer(
+      {
+        role: 'custom',
+        customType: 'review',
+        content: 'plain',
+        display: true,
+        details: { result: sampleResult },
+      },
+      { expanded: false, outputPad: 1, keyHint, keyText },
+      theme,
+    )!.render(40);
+    for (const row of narrow) {
+      expect(stripAnsi(row).length).toBeLessThanOrEqual(40);
+      expect(row).not.toContain('\u001b[0m');
+    }
+
+    // Plain fallback (e.g. /review status) renders cleanly without details.result.
+    const fallback = stripAnsi(
+      msgRenderer(
+        {
+          role: 'custom',
+          customType: 'review',
+          content: 'no saved review for main',
+          display: true,
+        },
+        { expanded: false, outputPad: 1, keyHint, keyText },
+        theme,
+      )!
+        .render(80)
+        .join('\n'),
+    );
+    expect(fallback).toContain('(◑_◑) secondlook  no saved review for main');
   });
 });

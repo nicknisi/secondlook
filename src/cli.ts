@@ -209,6 +209,8 @@ export interface Deps {
   tty?: Pick<TextOptions, 'color' | 'width'>;
   /** Optional structured callback for callers such as the Pi tool so they need not parse formatted output. */
   onResult?: (result: Result, posted?: PostResult) => void;
+  /** Optional cancellation signal for non-interactive callers such as Pi tools. */
+  signal?: AbortSignal;
   /** Automatic local review store (in `realDeps`, backed by `<git-common-dir>/secondlook`). */
   stateStore?: () => Promise<StateStore | undefined>;
   /** Resolve the active local branch name (or `'detached'`). */
@@ -647,6 +649,7 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
   const progress = values.quiet ? undefined : deps.progress;
   const tty = values['no-color'] ? { ...deps.tty, color: false } : deps.tty;
   try {
+    if (deps.signal?.aborted) throw new Error('review cancelled');
     progress?.emit({ stage: 'threads', label: 'reading CodeRabbit review threads', state: 'start' });
     const raw =
       values.pr && values.pr !== 'current'
@@ -663,6 +666,7 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
     progress?.emit({ stage: 'threads', label: `read pull request #${pr.number} threads`, state: 'done' });
 
     let posted: PostResult | undefined;
+    if (deps.signal?.aborted) throw new Error('review cancelled');
     if (values.post === 'summary') {
       const target: PrTarget = pr.repo ? { repo: pr.repo, number: pr.number } : (await currentBranchPr(deps.gh)).target;
       progress?.emit({ stage: 'post', label: `posting summary to ${target.repo}#${target.number}`, state: 'start' });
@@ -1278,11 +1282,14 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     canPost: boolean;
     prLabel?: string;
   }> => {
+    const signal = opts.signal ?? deps.signal;
     const progress: ProgressReporter | undefined = opts.onProgress
       ? { emit: opts.onProgress, stop: () => {} }
       : values.quiet
         ? undefined
         : deps.progress;
+
+    if (signal?.aborted) throw new Error('review cancelled');
 
     let target: Target;
     try {
@@ -1293,6 +1300,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     }
 
     try {
+      if (signal?.aborted) throw new Error('review cancelled');
       if (!target.diff.trim()) {
         progress?.stop();
         return { target, moved: false, canPost: false };
@@ -1318,7 +1326,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         ...(progress ? { progress: (event) => progress.emit(event) } : {}),
         run: (request) =>
           slot(async () => {
-            if (opts.signal?.aborted) throw new Error('review cancelled');
+            if (signal?.aborted) throw new Error('review cancelled');
             return deps.session({
               prompt: request.prompt,
               tools: request.tools,
@@ -1326,7 +1334,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
               model: values.model,
               thinking: values.thinking ?? DEFAULT_THINKING,
               ...(backend ? { backend } : {}),
-              ...(opts.signal ? { signal: opts.signal } : {}),
+              ...(signal ? { signal } : {}),
             });
           }),
         readBase: async (path) => {
@@ -1371,12 +1379,13 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         },
         host,
       );
+      if (signal?.aborted) throw new Error('review cancelled');
       const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
       if (result.usage.runs > 0 && broke >= result.usage.runs) {
         throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
       }
       const moved = target.checkMoved ? await target.checkMoved() : false;
-      if (opts.signal?.aborted) throw new Error('review cancelled');
+      if (signal?.aborted) throw new Error('review cancelled');
       if (explicitState !== undefined && !moved) {
         await writeFile(explicitState, `${JSON.stringify(result, null, 2)}\n`);
       }
@@ -1634,7 +1643,11 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
 
   // ---------- Path B: Non-interactive CLI / CI / Pi ----------
   const progress = values.quiet ? undefined : deps.progress;
-  const pass = await executeReviewPass({ fresh: values.fresh, validatePost: Boolean(postMode) });
+  const pass = await executeReviewPass({
+    fresh: values.fresh,
+    validatePost: Boolean(postMode),
+    ...(deps.signal ? { signal: deps.signal } : {}),
+  });
   try {
     const { target, result, moved, postTarget } = pass;
     const leftOut = `not reviewed: ${target.untracked} new ${target.untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`;
@@ -1646,6 +1659,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       return 0;
     }
     if (moved && (values.json || values.comment || postMode)) throw new Error(staleWarning);
+    if (deps.signal?.aborted) throw new Error('review cancelled');
 
     let posted: PostResult | undefined;
     if (postMode && postTarget) {
