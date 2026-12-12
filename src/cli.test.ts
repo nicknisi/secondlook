@@ -1345,4 +1345,28 @@ setTimeout(() => {}, 30000);
       main(['post', 'inline', '--state', stateFile, '--base', BASE, '--pr', 'someone/repo#7'], mismatch.deps),
     ).rejects.toThrow('dirty working tree');
   });
+
+  it('forwards deps.signal to model sessions and throws "review cancelled" when aborted', async () => {
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const f = fake();
+    const deps: Deps = {
+      ...f.deps,
+      signal: controller.signal,
+      session: async (session) => {
+        seenSignal = session.signal;
+        controller.abort();
+        throw new Error('review cancelled');
+      },
+    };
+    await expect(main([], deps)).rejects.toThrow(/^review cancelled$/);
+    expect(seenSignal).toBe(controller.signal);
+
+    // Already-aborted signal stops before invoking any model session.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const skipped = fake();
+    await expect(main([], { ...skipped.deps, signal: preAborted.signal })).rejects.toThrow(/^review cancelled$/);
+    expect(skipped.sessions).toHaveLength(0);
+  });
 });

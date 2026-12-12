@@ -22,26 +22,28 @@ Pi loads `./src/pi.ts` via the `pi.extensions` entry in `package.json`. Both the
 /review owner/repo#42                            review a PR in another repo
 /review https://github.com/owner/repo/pull/42    review a PR by URL
 /review 42 --post inline                         review PR #42 and post inline threads
+/review status                                   check saved review score and staleness
+/review post inline                              post the last saved review to the PR
 /review threads --pr 42 --post                   score CodeRabbit threads and post summary
 /review --context "dev-only preview"             quoted arguments are preserved
 ```
 
 ### Argument rules
 
-The command tokenizer respects single quotes, double quotes, and backslash escapes. How the first word is interpreted depends on what it looks like:
+The command tokenizer respects single quotes, double quotes, and backslash escapes, and supports tab completion for subcommands, flags, and flag values. How the first word is interpreted depends on what it looks like:
 
 | First argument | Interpreted as |
 | --- | --- |
 | PR number, `owner/repo#number`, or GitHub PR URL | `--pr <arg>` |
-| `threads` | `secondlook threads` subcommand |
+| `threads`, `status`, `post`, or `review` | Passed through as a CLI subcommand |
 | Any flag starting with `-` | Passed directly to CLI |
 | Any other bare word (for example `main`) | `--base <arg>` |
 
 ### How `/review` behaves inside pi
 
 - **Waits for idle:** If you invoke `/review` mid-turn while the agent is editing files, it waits until the turn finishes so it reviews the completed work.
-- **Status bar progress:** Live progress streams into pi's status bar (`secondlook: reviewing…`, `secondlook: second look…`) instead of writing raw spinner bytes over pi's TUI.
-- **Clean transcript output:** Results are sent into the transcript with ANSI colors disabled (`color: false`, width `100`) and `triggerTurn: false`, so the findings sit right in the model's context. Your very next prompt can simply be `"fix the P1"`.
+- **Animated working widget:** While a review runs in interactive mode, an above-editor widget displays secondlook's tracking eyes (`(◐_◐)` / `(◑_◑)`), comet rail, completed stage checkmarks, elapsed time, and stage-matched status lines without touching pi's global working spinner. Footer status updates act as a compact fallback in RPC mode.
+- **Branded cards + clean transcript handoff:** In pi's TUI, results render as compact, expandable score cards (reactive mascot, score badge, findings, and `ctrl+o` to expand). The underlying message content remains plain ANSI-free text (`triggerTurn: false`) so your next prompt can simply be `"fix the P1"`.
 
 <PiSessionMock />
 
@@ -61,8 +63,9 @@ The extension also registers a typed `secondlook` tool that the pi agent can cal
 | `context` | `string` | PR title + body | Stated scope for reviewers and impact Alignment. |
 | `model` | `string` | pi's default | Model id passed to review sessions. |
 | `thinking` | `string` | `'medium'` | Thinking level for review sessions. |
+| `fresh` | `boolean` | `false` | Ignore cached unchanged files and re-review everything. |
 | `noTools` | `boolean` | `false` | Review from the diff alone without `read`, `grep`, or `find`. |
 | `verbose` | `boolean` | `false` | Include full second-look confirmations and syntax/style note details. |
 | `threads` | `boolean` | `false` | Score unresolved CodeRabbit threads with no model instead of running a review. |
 
-While executing, the tool streams stage updates through `onUpdate` and returns both formatted plain-text output and structured `{ result, posted }` data in `details`.
+While executing, the tool mounts the same animated tracking-eyes widget above the editor, streams stage snapshots into its custom tool renderer, honors pi's abort signal (Escape cancels in-flight review sessions), and returns both plain-text output and structured `{ result, posted }` data in `details`.
