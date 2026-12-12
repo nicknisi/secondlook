@@ -1,5 +1,12 @@
 # @nicknisi/secondlook
 
+## 0.5.0
+
+### Minor Changes
+
+- a2e403a: Add multi-backend model support (`--backend auto|pi|claude|codex|anthropic|openai` and `SECONDLOOK_BACKEND`) including zero-install direct Anthropic and OpenAI/OpenAI-compatible API runners with repo-confined read-only tools, interactive `sl fix` fallback across `pi`/`claude`/`codex`, `secondlook post --state` for token-isolated CI posting, and GitHub Action `backend` and `post: inline` inputs for `ubuntu-latest` workflows.
+- 8b6e0b5: Upgrade the Pi extension (`src/pi.ts`) with an animated tracking-eyes working widget above the editor for both `/review` and the `secondlook` tool (leaving Pi's global working spinner untouched), branded expandable message and tool renderers, real Escape cancellation via `AbortSignal`, `/review` subcommand passthrough (`status`, `post`, `review`, `threads`) with argument autocomplete, a `fresh` parameter on the `secondlook` tool, and clean `session_shutdown` timer teardown.
+
 ## 0.4.1
 
 ### Patch Changes
