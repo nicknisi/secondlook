@@ -181,6 +181,80 @@ export interface TuiIO {
   clearInterval?: (id: ReturnType<typeof globalThis.setInterval>) => void;
 }
 
+export interface DashboardPr {
+  number: number;
+  title: string;
+  author: { login: string } | null;
+  isDraft: boolean;
+  updatedAt: string;
+}
+
+export interface DashboardOptions {
+  repo: string;
+  prs: readonly DashboardPr[];
+  settings: string;
+  signal?: AbortSignal;
+}
+
+/** The picker can only return a listed number or cancel. It has no access to review actions. */
+export function runDashboard(options: DashboardOptions, io: TuiIO): Promise<number | undefined> {
+  const { repo, prs, settings, signal } = options;
+  if (signal?.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    let cursor = 0;
+    const render = (): void => {
+      const { cols, rows } = io.size();
+      const style = (code: string, text: string): string => (io.color ? `\u001b[${code}m${text}\u001b[0m` : text);
+      const lines = [
+        style('1;36', `  (ಠ_ಠ) secondlook  ·  ${oneLine(repo)}  ·  Open PRs (${prs.length})`),
+        `  ${oneLine(settings)}    ${style('2', 'sl config to change defaults')}`,
+        '',
+      ];
+      const count = Math.max(1, Math.floor((rows - lines.length - 2) / 2));
+      const start = Math.max(0, cursor - count + 1);
+      const now = io.now?.() ?? Date.now();
+      if (!prs.length) lines.push('  No open pull requests.');
+      for (const [index, pr] of prs.slice(start, start + count).entries()) {
+        const active = cursor === start + index;
+        const title = `${active ? '›' : ' '} #${pr.number}  ${oneLine(pr.title)}`;
+        const age = formatRelativeAge(pr.updatedAt, now);
+        const meta = `    ${pr.isDraft ? 'Draft' : 'Ready'}  ·  @${oneLine(pr.author?.login ?? 'unknown')}  ·  updated ${age || 'unknown'}`;
+        lines.push(active ? style('1;36', title) : title, style('2', meta));
+      }
+      lines.push('', prs.length ? '  ↑↓ j/k move    Enter review    q/Esc quit' : '  q/Esc quit');
+      const frame = lines
+        .slice(0, rows)
+        .map((line) => truncateStyled(line, cols))
+        .join('\n');
+      io.write(`${SYNC_START}${HOME_CLEAR}${frame}${SYNC_END}`);
+    };
+
+    const cancel = (): void => finish();
+    const finish = (number?: number): void => {
+      offKey();
+      offResize?.();
+      signal?.removeEventListener('abort', cancel);
+      io.write(`${SYNC_START}${SHOW_CURSOR}${ALT_EXIT}${SYNC_END}`);
+      resolve(number);
+    };
+    const offKey = io.onKey((key) => {
+      if (key === 'q' || key === '\u001b' || key === '\u0003') return cancel();
+      if (!prs.length) return;
+      if (key === '\r' || key === '\n') return finish(prs[cursor]!.number);
+      if (key === 'j' || key === '\u001b[B') cursor = Math.min(cursor + 1, prs.length - 1);
+      else if (key === 'k' || key === '\u001b[A') cursor = Math.max(cursor - 1, 0);
+      else if (key === 'g') cursor = 0;
+      else if (key === 'G') cursor = prs.length - 1;
+      else return;
+      render();
+    });
+    const offResize = io.onResize?.(render);
+    signal?.addEventListener('abort', cancel, { once: true });
+    io.write(`${SYNC_START}${ALT_ENTER}${HIDE_CURSOR}${SYNC_END}`);
+    render();
+  });
+}
+
 export interface TuiReviewRun {
   state?: ReviewState;
   staleness?: Staleness;
@@ -1750,10 +1824,18 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 }
 
 /** Open the interactive TUI on the real process stdin/stdout TTY, restoring raw mode cleanly on exit and across subprocesses. */
-export async function ttyTui(options: Omit<TuiOptions, 'io'> & { color: boolean }): Promise<TuiOutcome> {
+export function ttyTui(options: Omit<TuiOptions, 'io'> & { color: boolean }): Promise<TuiOutcome> {
+  return withTty(options.color, (io) => runTui({ ...options, io }));
+}
+
+export function ttyDashboard(options: DashboardOptions & { color: boolean }): Promise<number | undefined> {
+  return withTty(options.color, (io) => runDashboard(options, io));
+}
+
+async function withTty<T>(color: boolean, run: (io: TuiIO) => Promise<T>): Promise<T> {
   const { stdin, stdout } = process;
   const colorTerm = (process.env['COLORTERM'] ?? '').toLowerCase();
-  const truecolor = options.color && (colorTerm === 'truecolor' || colorTerm === '24bit');
+  const truecolor = color && (colorTerm === 'truecolor' || colorTerm === '24bit');
   const osc = Boolean(stdout.isTTY && !process.env['CI']);
   const wasRaw = stdin.isRaw;
   let activeKeyHandler: ((key: string) => void) | undefined;
@@ -1773,44 +1855,41 @@ export async function ttyTui(options: Omit<TuiOptions, 'io'> & { color: boolean 
 
   enterRaw();
   try {
-    return await runTui({
-      ...options,
-      io: {
-        write: (chunk) => {
-          stdout.write(chunk);
-        },
-        size: () => ({ cols: stdout.columns || 120, rows: stdout.rows || 32 }),
-        color: options.color,
-        truecolor,
-        osc,
-        onKey: (handler) => {
-          activeKeyHandler = handler;
-          stdin.on('data', handler);
-          return () => {
-            if (activeKeyHandler === handler) activeKeyHandler = undefined;
-            stdin.off('data', handler);
-          };
-        },
-        onResize: (handler) => {
-          activeResizeHandler = handler;
-          stdout.on('resize', handler);
-          return () => {
-            if (activeResizeHandler === handler) activeResizeHandler = undefined;
-            stdout.off('resize', handler);
-          };
-        },
-        suspend: async (fn) => {
-          if (activeResizeHandler) stdout.off('resize', activeResizeHandler);
-          leaveRaw();
-          stdout.write(`${SYNC_START}${SHOW_CURSOR}${ALT_EXIT}${SYNC_END}`);
-          try {
-            return await fn();
-          } finally {
-            stdout.write(`${SYNC_START}${ALT_ENTER}${HIDE_CURSOR}${SYNC_END}`);
-            enterRaw();
-            if (activeResizeHandler) stdout.on('resize', activeResizeHandler);
-          }
-        },
+    return await run({
+      write: (chunk) => {
+        stdout.write(chunk);
+      },
+      size: () => ({ cols: stdout.columns || 120, rows: stdout.rows || 32 }),
+      color,
+      truecolor,
+      osc,
+      onKey: (handler) => {
+        activeKeyHandler = handler;
+        stdin.on('data', handler);
+        return () => {
+          if (activeKeyHandler === handler) activeKeyHandler = undefined;
+          stdin.off('data', handler);
+        };
+      },
+      onResize: (handler) => {
+        activeResizeHandler = handler;
+        stdout.on('resize', handler);
+        return () => {
+          if (activeResizeHandler === handler) activeResizeHandler = undefined;
+          stdout.off('resize', handler);
+        };
+      },
+      suspend: async (fn) => {
+        if (activeResizeHandler) stdout.off('resize', activeResizeHandler);
+        leaveRaw();
+        stdout.write(`${SYNC_START}${SHOW_CURSOR}${ALT_EXIT}${SYNC_END}`);
+        try {
+          return await fn();
+        } finally {
+          stdout.write(`${SYNC_START}${ALT_ENTER}${HIDE_CURSOR}${SYNC_END}`);
+          enterRaw();
+          if (activeResizeHandler) stdout.on('resize', activeResizeHandler);
+        }
       },
     });
   } finally {

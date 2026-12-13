@@ -1,17 +1,13 @@
 ---
 title: Incremental Re-review & Local State
-description: How secondlook persists workspace state under .git/secondlook/ and reuses prior review results across pushes.
+description: Where secondlook saves branch and PR reviews and when it can reuse earlier results.
 ---
 
-When iterating on a branch or pull request, re-reviewing untouched files wastes time and tokens. secondlook supports incremental re-review automatically in local workspaces via `.git/secondlook/`, and explicitly in CI via `--state <file>` (or `Input.prior` in the library).
+## Automatic state
 
-## Automatic local state (`.git/secondlook/`)
-
-Whenever you run `secondlook` (or `sl`) locally, it stores a `ReviewState` v1 JSON file inside `<git-common-dir>/secondlook/` (resolved via `git rev-parse --git-common-dir`):
-
-- **Branch reviews:** `branch-<slug>-<hash>.json` (keyed by branch name and base ref).
-- **PR reviews:** `pr-<repo>-<number>-<hash>.json` (keyed by repository and PR number).
-- **Worktree-safe and clean:** Because it lives in the shared git common dir, state works seamlessly across git worktrees and never shows up in `git status`.
+- **Branch reviews:** `<git-common-dir>/secondlook/branch-<slug>-<hash>.json`, keyed by branch and base ref and shared across worktrees.
+- **PR reviews:** `$XDG_STATE_HOME/secondlook/pr-<repo>-<number>-<hash>.json` (default directory `~/.local/state/secondlook/`). Reviews for a repository and PR number are shared across checkouts, even outside Git. If no shared review exists, secondlook checks for older PR state in a matching checkout.
+- **Reuse:** A PR review rechecks the current head, merge base, and rules. Changes to the head, merge base, backend, model, thinking level, or context prevent reuse of the previous PR result.
 
 Each state file stores:
 
@@ -34,11 +30,11 @@ Pass `--fresh` on the CLI (or press `R` inside the TUI) to ignore cached files a
 For CI jobs and the [GitHub Action](/guides/github-action/) (`state-dir`), pass `--state <file>` to read and write a raw v1 `Result` JSON file directly:
 
 ```bash
-secondlook --state .secondlook-state.json
+secondlook review --state .secondlook-state.json
 secondlook post inline --state .secondlook-state.json --base origin/main --pr owner/repo#42
 ```
 
-`--state <file>` remains backward-compatible and bypasses `.git/secondlook/`. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
+`--state <file>` uses the explicit file for cache lookup. The saved v1 result includes a `secondlookCacheKey` for the target and review settings. Older files can still be posted but are not reused for a new run without that key. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
 
 ## What the per-file hash covers
 

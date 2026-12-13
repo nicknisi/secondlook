@@ -15,7 +15,7 @@ secondlook reviews a branch or GitHub pull request through isolated read-only se
 | Goal                                               | First command                                                                                                      | Prerequisites                                                                          | Payoff                                                                                                                             |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | **Replace a paid PR bot (personal repos)**         | `sl` locally, or add the [`ubuntu-latest` Action](#github-action-no-self-hosted-runner-needed) with `post: inline` | Node >= 22 + one of: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `claude`, `codex`, or `pi` | Verified inline PR reviews using your existing API key or coding-agent plan, reading your `AGENTS.md` / `CLAUDE.md` automatically. |
-| **Catch blockers before pushing (Greptile repos)** | `sl` on your branch                                                                                                | Node >= 22 + any backend above                                                         | Reviews locally against supported `.greptile/` repo rules before you push. Dashboard-only learnings do not carry over.             |
+| **Catch blockers before pushing (Greptile repos)** | `sl review` on your branch                                                                                         | Node >= 22 + any backend above                                                         | Reviews locally against supported `.greptile/` repo rules before you push. Dashboard-only learnings do not carry over.             |
 | **Triage a CodeRabbit PR (zero tokens)**           | `sl threads --pr 42`                                                                                               | Authenticated [`gh`](https://cli.github.com/) CLI (no model needed)                    | Organizes unresolved CodeRabbit threads by severity into a 1 to 5 score with no model call and nothing posted.                     |
 
 ## Install
@@ -38,18 +38,23 @@ You do not need `pi` installed to run `secondlook`. By default (`--backend auto`
 | `anthropic` | `ANTHROPIC_API_KEY` (optional `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`) | Built-in direct Messages API with repo-confined read-only tools. Zero extra CLI install; works on macOS, Linux, and Windows                        |
 | `openai`    | `OPENAI_API_KEY` (optional `OPENAI_BASE_URL`, `OPENAI_MODEL`)          | Built-in direct Chat Completions API with repo-confined read-only tools. Also works with OpenRouter, Ollama, and other OpenAI-compatible endpoints |
 
-PR workflows (`--pr`, `--post`, `--inline`, `sl threads`) also use [`gh`](https://cli.github.com/). The TypeScript library (`@nicknisi/secondlook`) imports none of these (enforced by `src/boundary.test.ts`).
+PR workflows (including the dashboard, `--pr`, `--post`, `--inline`, `sl threads`) also use [`gh`](https://cli.github.com/). The TypeScript library (`@nicknisi/secondlook`) imports none of these (enforced by `src/boundary.test.ts`).
 
 ## Quickstart
 
 ```bash
-# Review your current branch in the stateful TUI (resumes saved state, or runs live)
-sl
+sl config                       # show saved and effective backend / model
+sl config --backend codex --model gpt-5.4
 
-# Force an incremental (or --fresh) review of a branch or GitHub PR
-sl review
-sl --backend anthropic          # or claude, codex, openai, pi
-sl 42
+# Browse open PRs on a TTY. Move with j/k or arrows, Enter to review, q/Esc to quit.
+sl
+sl -C ../another-checkout
+sl -R owner/repo                # works outside Git
+
+sl --branch                     # resume or start a branch review
+sl review                       # run an incremental branch review now
+sl 42                           # skip the dashboard
+sl owner/repo#42 --backend claude --model sonnet  # one run only
 sl https://github.com/owner/repo/pull/42
 
 # Check saved status, fix open findings, or post to GitHub without re-running the model
@@ -60,6 +65,8 @@ sl post inline                  # deduplicated inline PR threads + summary
 # Triage unresolved CodeRabbit threads with no model
 sl threads --pr 42
 ```
+
+Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Without a TTY, bare `sl` still reviews the branch. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
 
 ## GitHub Action (no self-hosted runner needed)
 
@@ -111,7 +118,7 @@ secondlook reads existing repo guidance from the **base commit** only. See the f
 
 ## Four ways to run it
 
-- **[CLI & Stateful TUI](https://secondlook.nisi.sh/guides/cli-and-tui/):** `secondlook` (or `sl`) with automatic `.git/secondlook/` state, two-pane keyboard TUI, incremental re-review, and zero-model `status` / `fix` / `post` subcommands.
+- **[CLI & Stateful TUI](https://secondlook.nisi.sh/guides/cli-and-tui/):** `secondlook` (or `sl`) with saved branch and PR reviews, two-pane keyboard TUI, incremental re-review, and zero-model `status` / `fix` / `post` subcommands.
 - **[GitHub Action](https://secondlook.nisi.sh/guides/github-action/):** Automated inline PR threads or sticky summary comments on `ubuntu-latest` (direct API keys) or self-hosted runners, plus zero-model CodeRabbit thread scoring.
 - **[Pi Integration](https://secondlook.nisi.sh/guides/pi-integration/):** `/review` and the typed `secondlook` tool inside [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
 - **[TypeScript Library](https://secondlook.nisi.sh/reference/library/):** `import { review } from '@nicknisi/secondlook'` as a host-free engine with zero CLI, git, or disk imports.

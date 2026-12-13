@@ -9,10 +9,11 @@ secondlook can publish its review directly to GitHub pull requests using your au
 
 ## Posting a saved review (`secondlook post`)
 
-If you already ran `sl` or `sl review`, post the saved result from `.git/secondlook/` without calling a model again:
+After a review, post the saved result without calling a model again. Name the PR explicitly for a PR review, or omit it for the current branch:
 
 ```bash
 # Upsert one sticky summary comment from saved state
+sl post owner/repo#42
 sl post
 
 # Post open logic findings as deduplicated inline threads + summary
@@ -23,7 +24,7 @@ sl post --inline --all   # also include syntax and style notes
 sl post inline --state pr-42.json --base origin/main --pr owner/repo#42
 ```
 
-Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Successful posts update `posted` fingerprints and `lastPost` in `.git/secondlook/` so the inspector tags posted findings immediately.
+Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
 
 ## Sticky summary comments (`--post`)
 
