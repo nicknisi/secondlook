@@ -2,9 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { main, parsePr, piReply, realDeps, type Deps, type Session } from './cli.js';
-import { branchStateKey, fileStateStore } from './state.js';
+import { branchStateKey, fileStateStore, prStateKey, type ReviewState } from './state.js';
 
 const HEAD = 'a1b2c3d4'.repeat(5);
 const BASE = 'b'.repeat(40);
@@ -30,7 +30,7 @@ const blocker = (session: Session): string =>
 
 interface Fake {
   cwd?: string;
-  gh?: (args: readonly string[], stdin?: string) => string;
+  gh?: (args: readonly string[], stdin?: string, cwd?: string) => string;
   git?: (args: readonly string[], cwd?: string) => string;
   diff?: string | (() => string);
   files?: Record<string, string>;
@@ -47,10 +47,10 @@ function fake(over: Fake = {}) {
   const ghCalls: string[][] = [];
   const deps: Deps = {
     cwd: over.cwd ?? '/repo',
-    gh: async (args, stdin) => {
+    gh: async (args, stdin, cwd) => {
       ghCalls.push([...args]);
       if (over.gh === undefined) throw new Error(`unexpected gh ${args.join(' ')}`);
-      return over.gh(args, stdin);
+      return over.gh(args, stdin, cwd);
     },
     git: async (args, dir) => {
       git.push([...args]);
@@ -534,6 +534,8 @@ describe('secondlook --pr', () => {
       'pr',
       'view',
       '42',
+      '-R',
+      'nicknisi/secondlook',
       '--json',
       'number,title,body,baseRefName,baseRefOid,headRefOid,url',
     ]);
@@ -680,14 +682,27 @@ describe('secondlook --pr', () => {
     expect(reviewBody.comments[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
   });
 
-  it('opens stateful TUI immediately on TTY (resumes saved or runs live), and skips TUI with --plain', async () => {
+  it('never starts a branch review when a bare interactive launch cannot resolve a repo', async () => {
+    const run = fake();
+    await expect(
+      main([], {
+        ...run.deps,
+        tui: async () => {
+          throw new Error('started the report');
+        },
+      }),
+    ).rejects.toThrow('--repo');
+    expect(run.sessions).toHaveLength(0);
+  });
+
+  it('resumes or reviews the branch on --branch, and skips TUI with --plain', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-tui-'));
     const store = fileStateStore(dir);
     let tuiCalls = 0;
 
     // Fresh launch with no saved state opens TUI right away even for a clean 5/5 review.
     const cleanRun = fake();
-    await main([], {
+    await main(['--branch'], {
       ...cleanRun.deps,
       stateStore: async () => store,
       currentBranch: async () => 'feat/clean',
@@ -704,7 +719,7 @@ describe('secondlook --pr', () => {
 
     // Second launch on same branch resumes saved state with zero model calls.
     const resumed = fake();
-    await main([], {
+    await main(['--branch'], {
       ...resumed.deps,
       stateStore: async () => store,
       currentBranch: async () => 'feat/clean',
@@ -781,7 +796,7 @@ describe('secondlook --pr', () => {
     for (const { argv, expectSession } of cases) {
       const run = fake();
       let gotInitial: unknown = 'unset';
-      await main(argv, {
+      await main(['--branch', ...argv], {
         ...run.deps,
         stateStore: async () => store,
         currentBranch: branch,
@@ -812,7 +827,7 @@ describe('secondlook --pr', () => {
     const run = fake();
     let secondRunCached = -1;
     let thirdRunReviewed = -1;
-    await main(['--fresh'], {
+    await main(['--branch', '--fresh'], {
       ...run.deps,
       stateStore: async () => store,
       currentBranch: branch,
@@ -1067,6 +1082,428 @@ describe('secondlook --pr', () => {
     await expect(main(['--pr', '42', 'owner/repo#42'], fake().deps)).rejects.toThrow('pass a pull request once');
     await expect(main(['not-a-pr'], fake().deps)).rejects.toThrow('unexpected argument "not-a-pr"');
     await expect(main(['--pr', 'bad ref'], fake().deps)).rejects.toThrow('is not a pull request number or URL');
+  });
+});
+
+describe('PR entry routes against the explicit URL', () => {
+  const repos = [
+    {
+      slug: 'one/jobs',
+      cwd: '/one',
+      head: HEAD,
+      tip: '1'.repeat(40),
+      base: BASE,
+      diff: DIFF,
+      rule: 'Never queue cancelled jobs.',
+    },
+    {
+      slug: 'two/jobs',
+      cwd: '/two',
+      head: 'c'.repeat(40),
+      tip: '2'.repeat(40),
+      base: 'd'.repeat(40),
+      diff: DIFF.replace('queue.push(job)', 'queue.delete(job)'),
+      rule: 'Always remove cancelled jobs.',
+    },
+  ] as const;
+  const outside = '/outside';
+  const url = (slug: string) => `https://github.com/${slug}/pull/42`;
+  const listing = [
+    { number: 5, title: 'Another change', author: null, isDraft: false, updatedAt: '2026-01-01T00:00:00Z' },
+    {
+      number: 42,
+      title: 'Change the queue',
+      author: { login: 'nick' },
+      isDraft: true,
+      updatedAt: '2026-01-02T00:00:00Z',
+    },
+  ];
+
+  beforeEach(async () => {
+    vi.stubEnv('SECONDLOOK_BACKEND', undefined);
+    vi.stubEnv('SECONDLOOK_MODEL', undefined);
+    dir = await mkdtemp(join(tmpdir(), 'secondlook-routes-'));
+    await main(['config', '--backend', 'codex', '--model', 'test-v1'], {
+      ...fake().deps,
+      configPath: join(dir, 'config.json'),
+    });
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  // Git resolves objects by checkout, never by the expected test answer. Both repos have a #42.
+  async function launch(cwd: string, args: string[], states = new Map<string, ReviewState>()) {
+    const trees = new Map<string, (typeof repos)[number]>(repos.map((repo) => [repo.cwd, repo]));
+    const rules: string[] = [];
+    let selected = '';
+    let checkout = '';
+    let dashboard = false;
+    const run = fake({
+      cwd,
+      gh: (args, _stdin, directory = cwd) => {
+        if (args[1] === 'clone') {
+          const repo = repos.find((r) => r.slug === args[2])!;
+          checkout = args[3]!;
+          trees.set(checkout, repo);
+          return '';
+        }
+        const slug = args.includes('-R') ? args[args.indexOf('-R') + 1] : trees.get(directory)?.slug;
+        const repo = repos.find((r) => r.slug === slug)!;
+        if (args[1] === 'list') {
+          expect(args).toEqual(expect.arrayContaining(['-R', 'open', 'number,title,author,isDraft,updatedAt']));
+          return JSON.stringify(listing);
+        }
+        expect(args[1]).toBe('view');
+        if (args[2] !== '--json') expect(args.slice(2, 5)).toEqual(['42', '-R', repo.slug]);
+        return JSON.stringify({
+          ...listing[1],
+          url: url(repo.slug),
+          body: `Scope: ${repo.slug}`,
+          headRefOid: repo.head,
+          baseRefOid: repo.tip,
+          baseRefName: 'main',
+        });
+      },
+      git: (args, directory = cwd) => {
+        const repo = trees.get(directory);
+        if (!repo) throw new Error('not a git repository');
+        if (args[0] === 'remote') return `origin\tgit@github.com:${repo.slug}.git (fetch)\n`;
+        if (args[0] === 'rev-parse') return repo.cwd;
+        if (args[0] === 'merge-base') {
+          expect(args.slice(1)).toEqual([repo.tip, repo.head]);
+          return repo.base;
+        }
+        if (args[0] === 'worktree') {
+          if (args[1] === 'add') {
+            expect(args.slice(2)).toEqual(['--detach', expect.any(String), repo.head]);
+            checkout = args[3]!;
+            trees.set(checkout, repo);
+          } else {
+            expect(args.slice(1)).toEqual(['remove', '--force', checkout]);
+            trees.delete(checkout);
+          }
+          return '';
+        }
+        expect(directory).toBe(checkout);
+        if (args[0] === 'checkout') {
+          expect(args.slice(1)).toEqual(['--detach', repo.head]);
+          return '';
+        }
+        if (args[0] === 'fetch') {
+          expect(args.slice(-2)).toEqual([repo.tip, 'refs/pull/42/head']);
+          return '';
+        }
+        if (args.includes('diff')) {
+          expect(args.slice(-2)).toEqual([repo.base, repo.head]);
+          return repo.diff;
+        }
+        if (args[0] === 'cat-file') {
+          expect(args[2]?.split(':')[0]).toBe(repo.base);
+          if (args[2] === `${repo.base}:AGENTS.md`) {
+            rules.push(repo.rule);
+            return repo.rule;
+          }
+          throw new Error('path does not exist in base');
+        }
+        throw new Error(`unexpected git ${args.join(' ')}`);
+      },
+      reply: (session) => {
+        if (session.prompt.startsWith('You are judging how much is at stake')) {
+          return JSON.stringify(
+            Object.fromEntries(
+              ['alignment', 'impact', 'verification', 'rollback', 'detection'].map((key) => [
+                key,
+                { verdict: 1, why: 'ok' },
+              ]),
+            ),
+          );
+        }
+        return trees.get(session.cwd) === repos[0] ? blocker(session) : clean();
+      },
+    });
+    const code = await main(args, {
+      ...run.deps,
+      configPath: join(dir!, 'config.json'),
+      stateStore: async () => ({
+        load: async (key) => states.get(key),
+        save: async (key, state) => {
+          states.set(key, state);
+        },
+      }),
+      dashboard: async (opts) => {
+        dashboard = true;
+        expect(run.sessions).toHaveLength(0);
+        expect(opts.prs).toEqual(listing);
+        expect(opts.settings).not.toContain('Gemini');
+        return opts.prs[1]!.number;
+      },
+      tui: async (opts) => {
+        selected = opts.targetLabel;
+        expect(opts.canEditLocal).toBe(false);
+        expect(opts.initialState).toBeUndefined();
+        return await opts.onReview!({ fresh: false, onProgress: () => {} });
+      },
+    });
+    const state = [...states.values()].find((item) => item.target.label === selected)!;
+    expect(code).toBe(0);
+    expect(run.sessions.every((s) => s.cwd === checkout && s.cwd !== cwd)).toBe(true);
+    expect(run.ghCalls.filter((call) => call[1] === 'list')).toHaveLength(Number(dashboard));
+    const sessions = run.sessions.map(({ prompt, backend, model, thinking, tools }) => ({
+      prompt,
+      backend,
+      model,
+      thinking,
+      tools,
+    }));
+    const result = { ...state.result, usage: { ...state.result.usage, ms: 0 } };
+    return {
+      dashboard,
+      report: { selected, target: state.target, diff: state.diff, rules, result, sessions, output: run.out },
+    };
+  }
+
+  const routes = [];
+  for (const repo of repos) {
+    for (const cwd of [...repos.map((r) => r.cwd), outside]) {
+      const refs = [[url(repo.slug)], [`${repo.slug}#42`]];
+      const scopes = [
+        ['--repo', repo.slug],
+        ['--cwd', repo.cwd],
+      ];
+      if (cwd === repo.cwd) scopes.push([]);
+      const choices: { args: string[]; dashboard: boolean }[] = [];
+      for (const scope of scopes) {
+        choices.push({ args: scope, dashboard: true });
+        for (const number of ['42', '#42']) refs.push([...scope, number]);
+        if (scope[0] !== '--repo') choices.push({ args: [...scope, '--pr'], dashboard: false });
+      }
+      for (const ref of refs) {
+        const prefix = ref.slice(0, -1);
+        for (const flag of [[], ['--pr']]) {
+          for (const cmd of [[], ['review']]) {
+            choices.push({ args: [...cmd, ...prefix, ...flag, ref.at(-1)!], dashboard: false });
+          }
+        }
+      }
+      for (const warm of [false, true]) {
+        for (const choice of choices)
+          routes.push({ repo, cwd, warm, ...choice, name: choice.args.join(' ') || 'bare' });
+      }
+    }
+  }
+
+  it.each(routes)('$repo.slug from $cwd, saved=$warm: sl $name', async ({ repo, cwd, warm, args, dashboard }) => {
+    const states = new Map<string, ReviewState>();
+    if (warm) {
+      for (const other of repos) await launch(outside, [url(other.slug)], states);
+      expect(states.size).toBe(2);
+    }
+    const reference = await launch(outside, [url(repo.slug)], new Map(states));
+    const actual = await launch(cwd, args, states);
+    expect(actual.dashboard).toBe(dashboard);
+    expect(actual.report).toEqual(reference.report);
+    const { selected, target, diff, rules, result, sessions } = actual.report;
+    expect(selected).toBe(`${repo.slug}#42`);
+    expect(target).toMatchObject({ base: repo.base, pr: { repo: repo.slug, number: '42' } });
+    expect(diff).toBe(repo.diff);
+    expect(rules).toEqual([repo.rule]);
+    expect(result).toMatchObject({ head: repo.head, score: repo === repos[0] ? 3 : 5, sources: ['AGENTS.md'] });
+    expect(sessions).toHaveLength(warm ? 0 : repo === repos[0] ? 2 : 1);
+    if (!warm) {
+      expect(sessions[0]?.prompt).toContain(repo.rule);
+      expect(sessions[0]?.prompt).toContain(`Scope: ${repo.slug}`);
+      for (const s of sessions) expect(s).toMatchObject({ backend: 'codex', model: 'test-v1' });
+    }
+  });
+
+  it('invalidates old heads, bases and runner settings, including verification and impact, without overwriting defaults', async () => {
+    const configPath = join(dir!, 'config.json');
+    const states = new Map<string, ReviewState>();
+    const key = prStateKey('one/jobs', '42');
+    const run = (...extra: string[]) => launch('/two', ['-R', 'one/jobs', '--impact', 'model', ...extra], states);
+    const first = await run();
+    expect(first.report.sessions).toHaveLength(3);
+    for (const session of first.report.sessions) expect(session).toMatchObject({ backend: 'codex', model: 'test-v1' });
+    states.get(key)!.result.head = repos[1].head;
+    expect((await run()).report).toEqual(first.report);
+    states.get(key)!.target.base = repos[1].base;
+    expect((await run()).report).toEqual(first.report);
+    const config = fake();
+    const deps = { ...config.deps, configPath };
+    await main(['config', '--model', 'test-v2'], deps);
+    await main(['config'], deps);
+    expect(config.out.at(-1)).toContain('Default: codex / test-v2');
+    const changed = await run();
+    const override = await run('--backend', 'claude', '--model', 'sonnet');
+    const restored = await run('42');
+    for (const [review, backend, model] of [
+      [changed, 'codex', 'test-v2'],
+      [override, 'claude', 'sonnet'],
+      [restored, 'codex', 'test-v2'],
+    ] as const) {
+      expect(review.report.sessions).toHaveLength(3);
+      for (const s of review.report.sessions) expect(s).toMatchObject({ backend, model });
+    }
+    await main(['config', '--backend', 'claude', '--model', 'sonnet'], deps);
+    expect((await run()).report).toEqual(override.report);
+    expect(config.sessions).toHaveLength(0);
+    expect(config.git).toHaveLength(0);
+    expect(config.ghCalls).toHaveLength(0);
+  });
+
+  it('also scopes explicit --state reuse to the PR and runner, without changing report JSON', async () => {
+    const state = join(dir!, 'raw.json');
+    const args = ['--state', state];
+    const first = await launch('/one', [...args, '42']);
+    expect(first.report.sessions).toHaveLength(2);
+    const hit = await launch(outside, [...args, url('one/jobs')]);
+    expect(hit.report.sessions).toHaveLength(0);
+    expect(hit.report.result).not.toHaveProperty('secondlookCacheKey');
+    const changed = await launch('/two', [...args, 'one/jobs#42', '--model', 'test-v2']);
+    expect(changed.report.sessions).toHaveLength(2);
+    for (const s of changed.report.sessions) expect(s).toMatchObject({ backend: 'codex', model: 'test-v2' });
+    const other = await launch('/two', [...args, '42', '--model', 'test-v2']);
+    expect(other.report.sessions).toHaveLength(1);
+    expect(other.report.result.dropped).toEqual([]);
+  });
+
+  it('rejects a corrupt configuration or unpinned interactive Pi without starting the default model', async () => {
+    const configPath = join(dir!, 'config.json');
+    const run = fake();
+    const deps: Deps = {
+      ...run.deps,
+      configPath,
+      tui: async (opts) => opts.onReview!({ fresh: false, onProgress: () => {} }),
+    };
+    await expect(main(['--branch', '--backend', 'pi'], deps)).rejects.toThrow('choose a Pi model');
+    await writeFile(configPath, '{"backend":"invalid","model":"test"}');
+    await expect(main(['--branch'], deps)).rejects.toThrow('invalid settings');
+    expect(run.sessions).toHaveLength(0);
+  });
+
+  it('keeps the selected checkout and state directory independent of the launch directory', async () => {
+    const { cwd, slug } = repos[0];
+    const run = fake({
+      cwd: outside,
+      git: (args, directory) => {
+        expect(directory).toBe(cwd);
+        if (args[0] === 'remote') return `origin\tgit@github.com:${slug}.git (fetch)`;
+        throw new Error('no review expected');
+      },
+      gh: (args, _, directory) => {
+        expect(directory).toBe(cwd);
+        expect(args.slice(0, 4)).toEqual(['pr', 'list', '-R', slug]);
+        return '[]';
+      },
+    });
+    expect(
+      await main(['-C', cwd], {
+        ...run.deps,
+        ghRepo: 'two/jobs',
+        dashboard: async () => undefined,
+        tui: async () => {
+          throw new Error('unexpected review');
+        },
+      }),
+    ).toBe(0);
+    expect(run.sessions).toHaveLength(0);
+    vi.stubEnv('XDG_STATE_HOME', dir!);
+    const states = new Map<string, ReviewState>();
+    await launch(outside, [url(slug)], states);
+    const key = prStateKey(slug, '42');
+    const pr = { repo: slug, number: '42' };
+    const saved = states.get(key)!;
+    const store = await realDeps(dir).stateStore!(pr);
+    await store!.save(key, saved);
+    expect(await (await realDeps(process.cwd()).stateStore!(pr))!.load(key)).toEqual(saved);
+    expect(
+      await (await realDeps(dir).stateStore!({ repo: 'two/jobs', number: '42' }))!.load(prStateKey('two/jobs', '42')),
+    ).toBeUndefined();
+  });
+
+  it('does not trust mismatching PR metadata or run a model on cancellation during selection', async () => {
+    const run = fake({
+      gh: () =>
+        JSON.stringify({ number: 42, url: url('two/jobs'), baseRefOid: BASE, headRefOid: HEAD, baseRefName: 'main' }),
+    });
+    await expect(main([url('one/jobs')], run.deps)).rejects.toThrow(/different pull request/);
+    const abort = new AbortController();
+    expect(
+      await main(['--repo', 'one/jobs'], {
+        ...run.deps,
+        signal: abort.signal,
+        gh: async () => JSON.stringify(listing),
+        dashboard: async () => {
+          abort.abort();
+          return 42;
+        },
+        tui: async () => {
+          throw new Error('unexpected review');
+        },
+      }),
+    ).toBe(0);
+    expect(run.sessions).toHaveLength(0);
+  });
+
+  it('refuses mismatched saved targets, even under the right key, and never carries their triage', async () => {
+    const states = new Map<string, ReviewState>();
+    await launch('/one', ['two/jobs#42'], states);
+    const foreign = states.get(prStateKey('two/jobs', '42'))!;
+    foreign.lastPost = { mode: 'summary', url: url('two/jobs'), at: foreign.reviewedAt };
+    const key = prStateKey('one/jobs', '42');
+    states.set(key, foreign);
+    expect((await launch('/one', ['42'], states)).report).toEqual((await launch(outside, [url('one/jobs')])).report);
+    expect(states.get(key)?.lastPost).toBeUndefined();
+    expect(states.get(prStateKey('two/jobs', '42'))).toBe(foreign);
+  });
+
+  it('cancels before loading state and handles an empty list, missing gh, and ambiguous or absent context without sessions', async () => {
+    const run = fake({
+      git: () => 'origin\tgit@github.com:one/jobs.git (fetch)\nupstream\thttps://github.com/two/jobs.git (fetch)',
+      gh: () => JSON.stringify(listing),
+    });
+    const deps: Deps = {
+      ...run.deps,
+      tui: async () => {
+        throw new Error('unexpected report');
+      },
+      dashboard: async () => undefined,
+      stateStore: async () => {
+        throw new Error('unexpected state lookup');
+      },
+    };
+    expect(await main(['-R', 'one/jobs'], deps)).toBe(0);
+    expect(
+      await main(['-R', 'one/jobs'], {
+        ...deps,
+        gh: async () => '[]',
+        dashboard: async (opts) => {
+          expect(opts.prs).toEqual([]);
+          return undefined;
+        },
+      }),
+    ).toBe(0);
+    await expect(
+      main(['-R', 'one/jobs'], {
+        ...deps,
+        gh: async () => {
+          throw new Error('spawn gh ENOENT');
+        },
+      }),
+    ).rejects.toThrow(/gh ENOENT.*gh auth/);
+    await expect(main(['-R', 'one/jobs', 'two/jobs#42'], deps)).rejects.toThrow(/conflicts/);
+    await expect(main(['42'], deps)).rejects.toThrow(/multiple GitHub repositories.*--repo/);
+    for (const args of [['42'], ['#42'], ['--pr', '42'], ['review', '#42']]) {
+      await expect(
+        main(args, {
+          ...deps,
+          git: async () => {
+            throw new Error('not in git');
+          },
+        }),
+      ).rejects.toThrow(/--repo/);
+    }
+    expect(run.ghCalls).toHaveLength(1);
+    expect(run.sessions).toHaveLength(0);
   });
 });
 

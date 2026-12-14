@@ -13,11 +13,13 @@ import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_OPENAI_MODEL,
   executeRepoTool,
+  modelSettings,
   openaiSession,
   parseBackend,
   piArgs,
   resolveBackend,
   resolveInteractiveAgent,
+  reviewSettings,
   runBackendSession,
 } from './backends.js';
 
@@ -82,6 +84,52 @@ describe('parseBackend & resolveBackend', () => {
     expect(commandExists('pi', { PATH: binDir })).toBe(false);
     expect(resolveInteractiveAgent(undefined, { env: { PATH: binDir } })).toBe('claude');
     expect(resolveInteractiveAgent('pi', { env: { PATH: binDir } })).toBeUndefined();
+  });
+});
+
+describe('saved review settings', () => {
+  const saved = { backend: 'codex', model: 'test-v1' } as const;
+  const env = { SECONDLOOK_BACKEND: 'claude', SECONDLOOK_MODEL: 'sonnet' };
+  it('prefers flags over environment over disk, without mixing models across backends', () => {
+    expect(modelSettings(saved, {}, {})).toEqual(saved);
+    expect(modelSettings(saved, {}, env)).toEqual({ backend: 'claude', model: 'sonnet' });
+    expect(modelSettings(saved, { model: 'opus' }, env)).toEqual({ backend: 'claude', model: 'opus' });
+    expect(modelSettings(saved, { backend: 'openai' }, env)).toEqual({ backend: 'openai' });
+    expect(modelSettings(saved, { backend: 'codex' }, env)).toEqual(saved);
+    expect(modelSettings(saved, { backend: 'claude', model: 'haiku' }, env)).toEqual({
+      backend: 'claude',
+      model: 'haiku',
+    });
+    expect(modelSettings(saved, {}, { SECONDLOOK_MODEL: 'test-v2' })).toEqual({ ...saved, model: 'test-v2' });
+    expect(() => modelSettings(saved, { backend: '' }, {})).toThrow(/backend/);
+    expect(() => modelSettings(saved, { model: '  ' }, {})).toThrow(/model/);
+  });
+
+  it('pins auto and direct API defaults even if the environment changes between sessions', () => {
+    const runtime = { hasCommand: () => false, env: { OPENAI_API_KEY: 'fake', OPENAI_MODEL: 'custom' } };
+    const pinned = reviewSettings({ backend: 'auto' }, runtime);
+    runtime.env.OPENAI_MODEL = 'another';
+    expect(pinned).toEqual({ backend: 'openai', model: 'custom' });
+    expect(reviewSettings({ backend: 'anthropic' }, runtime)).toEqual({
+      backend: 'anthropic',
+      model: DEFAULT_ANTHROPIC_MODEL,
+    });
+    expect(reviewSettings(saved, { hasCommand: () => true })).toEqual(saved);
+  });
+
+  it('never switches to pi when a named backend is missing or the API fails', async () => {
+    const requested: string[] = [];
+    const session = { cwd: '/', prompt: 'review', tools: [], thinking: undefined, ...saved };
+    const runtime = {
+      hasCommand: (cmd: string) => {
+        requested.push(cmd);
+        return cmd === 'pi';
+      },
+      env: {},
+    };
+    await expect(runBackendSession(session, runtime)).rejects.toThrow(/codex/);
+    await expect(runBackendSession({ ...session, backend: 'openai' }, runtime)).rejects.toThrow(/OPENAI_API_KEY/);
+    expect(requested).toEqual(['codex']);
   });
 });
 

@@ -1,11 +1,19 @@
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { copyToClipboard, fixWithPi, openInEditor } from './actions.js';
-import { parseBackend, piReply, runBackendSession, type Backend, type BackendChoice } from './backends.js';
+import {
+  modelSettings,
+  piReply,
+  reviewSettings,
+  runBackendSession,
+  type Backend,
+  type BackendChoice,
+} from './backends.js';
+import { configCmd, describeSettings, readDefaults } from './config.js';
 import {
   fromThreads,
   review,
@@ -40,7 +48,7 @@ import {
   type Staleness,
   type StateStore,
 } from './state.js';
-import { ttyTui, type TuiOptions, type TuiOutcome, type TuiReviewRun } from './tui.js';
+import { ttyDashboard, ttyTui, type DashboardPr, type TuiOptions, type TuiOutcome, type TuiReviewRun } from './tui.js';
 
 export { piReply, type Backend, type BackendChoice };
 
@@ -51,13 +59,12 @@ const USAGE = `Usage: secondlook [subcommand] [options] [<pr-number | owner/repo
 
 Reviews this branch against a base (commits plus uncommitted changes to tracked files), or
 reviews a GitHub pull request in an isolated temporary checkout.
-On an interactive terminal, opens the stateful TUI immediately: resumes the last saved review
-under .git/secondlook/ (flagging if files moved since) or runs a live review right inside the
-TUI. From there you can inspect diffs, triage (dismiss/done), fix with pi/claude/codex, open in
-$EDITOR, copy a fix prompt, re-review incrementally, or post comments to GitHub.
+On an interactive terminal, browse open PRs for free. Enter reviews the selected PR;
+q or Esc quits. A PR reference skips the dashboard. Without a TTY, the default is a branch review.
 
 Subcommands:
-  secondlook [options] [pr]         Open stateful TUI (resume saved review, or review if none)
+  secondlook [options] [pr]         Browse open PRs or review a specific PR
+  secondlook config [options]       Show defaults or save --backend and/or --model
   secondlook review [options] [pr]  Run or incrementally re-run a review now (--fresh skips cache)
   secondlook status [options]       Show saved review score, staleness, triage counts, and last post
   secondlook post [summary|inline]  Post the last saved review to GitHub without re-running the model
@@ -65,6 +72,9 @@ Subcommands:
   secondlook threads [options]      Score open CodeRabbit review threads on a PR with no model
 
 Review options:
+  -C, --cwd <path>    Use another checkout without changing your shell directory
+  -R, --repo <o/r>    Browse that GitHub repo or qualify a PR number (also outside Git)
+  --branch            Resume the saved local branch review, or start one if absent
   --pr [ref]          Review a pull request: number, owner/repo#number, GitHub URL, or omit
                       ref to use the current branch's PR. Needs gh. Leaves your working tree
                       untouched and uses the PR title and description as --context
@@ -75,7 +85,7 @@ Review options:
   --fresh             Ignore cached unchanged files and re-review everything
   --backend <name>    Model backend: auto (default), pi, claude, codex, anthropic, or openai
                       (also via SECONDLOOK_BACKEND; auto checks CLIs then API keys)
-  --model <id>        Model for the sessions (backend default if omitted)
+  --model <id>        Model for all sessions (also via SECONDLOOK_MODEL; required for Pi in the TUI)
   --thinking <level>  Thinking level for the sessions (default: medium)
   --no-tools          Review from the diff alone, without reading other files
   --types <list>      What to look for: logic, syntax, style, or all (default: logic).
@@ -99,7 +109,7 @@ Run \`secondlook <subcommand> --help\` for subcommand options.
 
 const STATUS_USAGE = `Usage: secondlook status [options] [<pr-ref>]
 
-Show the saved review state from .git/secondlook/ without calling a model: score, freshness
+Show saved review state without calling a model: score, freshness
 against your current working tree, open/dismissed/addressed counts, and last PR post.
 
   --pr [ref]          Inspect saved state for a pull request
@@ -111,7 +121,7 @@ against your current working tree, open/dismissed/addressed counts, and last PR 
 
 const POST_USAGE = `Usage: secondlook post [summary | inline] [options] [<pr-ref>]
 
-Post the last saved review from .git/secondlook/ (or a raw v1 Result JSON via --state) to
+Post the last saved review (or a raw v1 Result JSON via --state) to
 GitHub without re-running the model.
 
   --inline            Shorthand for \`secondlook post inline\`
@@ -126,7 +136,7 @@ GitHub without re-running the model.
 
 const FIX_USAGE = `Usage: secondlook fix [<index>] [options]
 
-Address open findings from the last saved review in .git/secondlook/ without re-running the model.
+Address open findings from the last saved review without re-running the model.
 Defaults to launching an interactive coding CLI (pi, claude, or codex) seeded with all open logic
 findings (or one specific finding when <index> is given, 1-based).
 
@@ -197,7 +207,11 @@ export interface Deps {
   /** stdout of `git <args>`, run in `cwd` (defaults to `deps.cwd`). Rejects with git's own message when git fails. */
   git(args: readonly string[], cwd?: string): Promise<string>;
   /** stdout of `gh <args>`, with optional stdin for safe JSON payloads (`--input -`). */
-  gh(args: readonly string[], stdin?: string): Promise<string>;
+  gh(args: readonly string[], stdin?: string, cwd?: string): Promise<string>;
+  configPath?: string;
+  resolveSettings?: typeof reviewSettings;
+  ghRepo?: string;
+  dashboard?: typeof ttyDashboard;
   /** One model session: the prompt in, the final text out. */
   session(session: Session): Promise<{ text: string; usage?: Usage }>;
   write(text: string): void;
@@ -211,10 +225,10 @@ export interface Deps {
   onResult?: (result: Result, posted?: PostResult) => void;
   /** Optional cancellation signal for non-interactive callers such as Pi tools. */
   signal?: AbortSignal;
-  /** Automatic local review store (in `realDeps`, backed by `<git-common-dir>/secondlook`). */
-  stateStore?: () => Promise<StateStore | undefined>;
+  /** Branch state belongs to a checkout, PR state to a qualified GitHub target. */
+  stateStore?: (pr?: PrTarget, cwd?: string) => Promise<StateStore | undefined>;
   /** Resolve the active local branch name (or `'detached'`). */
-  currentBranch?: () => Promise<string>;
+  currentBranch?: (cwd?: string) => Promise<string>;
   /** Host actions for addressing findings (fix with interactive CLI, open in $EDITOR, copy fix prompt). */
   actions?: {
     fixWithPi: (
@@ -230,10 +244,12 @@ export interface Deps {
 const run = promisify(execFile);
 
 /** Run `gh` with optional stdin, keeping stdout cleanly buffered. */
-function runGh(args: readonly string[], cwd: string, stdin?: string): Promise<string> {
-  if (stdin === undefined) return run('gh', [...args], { cwd, maxBuffer: 1 << 26 }).then((out) => out.stdout);
+function runGh(args: readonly string[], cwd: string, stdin?: string, scoped = false): Promise<string> {
+  const env = { ...process.env };
+  if (scoped) delete env['GH_REPO'];
+  if (stdin === undefined) return run('gh', [...args], { cwd, env, maxBuffer: 1 << 26 }).then((out) => out.stdout);
   return new Promise((resolve, reject) => {
-    const child = spawn('gh', [...args], { cwd });
+    const child = spawn('gh', [...args], { cwd, env });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
@@ -255,31 +271,49 @@ export function realDeps(cwd: string = process.cwd()): Deps {
   const progress = stderrSpinner();
   const runGit = async (args: readonly string[], dir: string = cwd): Promise<string> =>
     (await run('git', [...args], { cwd: dir, maxBuffer: 1 << 28, env: { ...process.env, LC_ALL: 'C' } })).stdout;
+  const localStore = async (dir: string): Promise<StateStore | undefined> => {
+    try {
+      const commonDir = (await runGit(['rev-parse', '--git-common-dir'], dir)).trim();
+      return commonDir ? fileStateStore(join(resolvePath(dir, commonDir), 'secondlook')) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   return {
     cwd,
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
     git: runGit,
-    gh: (args, stdin) => runGh(args, cwd, stdin),
+    gh: (args, stdin, dir) => runGh(args, dir ?? cwd, stdin, dir !== undefined),
+    ...(process.env['GH_REPO'] ? { ghRepo: process.env['GH_REPO'] } : {}),
+    configPath: join(process.env['XDG_CONFIG_HOME'] || join(homedir(), '.config'), 'secondlook', 'config.json'),
+    resolveSettings: reviewSettings,
     session: (session) => runBackendSession(session),
     write: (text) => process.stdout.write(`${text}\n`),
     ...(progress ? { progress } : {}),
-    ...(interactive ? { tui: ttyTui } : {}),
+    ...(interactive ? { tui: ttyTui, dashboard: ttyDashboard } : {}),
     tty: {
       color: Boolean(process.stdout.isTTY) && !noColor,
       width: process.stdout.columns ? Math.min(process.stdout.columns, 100) : 100,
     },
-    stateStore: async () => {
-      try {
-        const commonDir = (await runGit(['rev-parse', '--git-common-dir'])).trim();
-        if (!commonDir) return undefined;
-        return fileStateStore(join(resolvePath(cwd, commonDir), 'secondlook'));
-      } catch {
-        return undefined;
-      }
+    stateStore: async (pr, dir = cwd) => {
+      if (!pr) return localStore(dir);
+      const root = process.env['XDG_STATE_HOME'] || join(homedir(), '.local', 'state');
+      const shared = fileStateStore(join(root, 'secondlook'));
+      return {
+        ...shared,
+        async load(key) {
+          const saved = await shared.load(key);
+          if (saved) return saved;
+          // Older versions saved PR triage in the matching checkout.
+          const remotes = await runGit(['remote', '-v'], dir).catch(() => '');
+          if (!githubRemotes(remotes).has(pr.repo.toLowerCase())) return undefined;
+          return (await localStore(dir))?.load(key);
+        },
+      };
     },
-    currentBranch: async () => {
+    currentBranch: async (dir = cwd) => {
       try {
-        const name = (await runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'])).trim();
+        const name = (await runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], dir)).trim();
         return name || 'detached';
       } catch {
         return 'detached';
@@ -313,7 +347,10 @@ function limited(max: number): <T>(task: () => Promise<T>) => Promise<T> {
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-type PriorLoad = { status: 'ok'; result: Result } | { status: 'absent' } | { status: 'corrupt'; reason: string };
+type PriorLoad =
+  | { status: 'ok'; result: Result & { secondlookCacheKey?: string } }
+  | { status: 'absent' }
+  | { status: 'corrupt'; reason: string };
 
 /** Load a raw v1 Result from `--state`, distinguishing missing files from corrupt JSON. */
 async function priorFrom(path: string): Promise<PriorLoad> {
@@ -335,14 +372,21 @@ async function priorFrom(path: string): Promise<PriorLoad> {
     : { status: 'corrupt', reason: 'unrecognized v1 Result format' };
 }
 
+async function stateFor(id: StateIdentity): Promise<ReviewState | undefined> {
+  const state = await id.store?.load(id.key);
+  if (!state || state.target.kind !== id.kind) return undefined;
+  if (
+    id.pr &&
+    (state.target.pr?.repo?.toLowerCase() !== id.pr.repo.toLowerCase() || state.target.pr.number !== id.pr.number)
+  )
+    return undefined;
+  return state;
+}
+
 /** Load saved workspace state, returning a typed corruption error instead of pretending it is absent. */
-async function loadSavedState(
-  store: StateStore | undefined,
-  key: string,
-): Promise<{ state?: ReviewState; corrupt?: string }> {
-  if (!store) return {};
+async function loadSavedState(id: StateIdentity): Promise<{ state?: ReviewState; corrupt?: string }> {
   try {
-    const state = await store.load(key);
+    const state = await stateFor(id);
     return state ? { state } : {};
   } catch (error) {
     if (error instanceof CorruptStateError) return { corrupt: error.message };
@@ -430,24 +474,92 @@ function normalizeArgv(argv: readonly string[]): string[] {
   return out;
 }
 
-const REMOTE_REPO = /github\.com[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?$/i;
+const REMOTE_REPO =
+  /^(?:(?:https?|ssh|git):\/\/)?(?:[^/@\s]+@)?github\.com[:/]([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?\/?$/i;
 const COMMIT_SHA = /^[0-9a-f]{40}$/i;
 
-/** The fetch remote in `git remote -v` output pointing at `repo` (`owner/name`), preferring `origin`. */
-function matchingRemote(remotes: string, repo: string): string | undefined {
-  const want = repo.toLowerCase();
-  let found: string | undefined;
+function githubRemotes(remotes: string): Map<string, string> {
+  const result = new Map<string, string>();
   for (const line of remotes.split('\n')) {
-    const match = /^(\S+)\t(\S+)\s+\(fetch\)$/.exec(line);
-    if (!match) continue;
-    const [, name, url] = match;
-    if (!name || !url || name.startsWith('-')) continue;
-    const slug = REMOTE_REPO.exec(url)?.[1];
-    if (slug?.toLowerCase() !== want) continue;
-    if (name === 'origin') return name;
-    found ??= name;
+    const match = /^(\S+)\s+(\S+)\s+\(fetch\)$/.exec(line);
+    const name = match?.[1];
+    const repo = REMOTE_REPO.exec(match?.[2] ?? '')?.[1]?.toLowerCase();
+    if (!name || name.startsWith('-') || !repo || !validRepo(repo)) continue;
+    if (name === 'origin' || !result.has(repo)) result.set(repo, name);
   }
-  return found;
+  return result;
+}
+
+async function checkoutRepo(deps: Deps): Promise<string> {
+  if (deps.ghRepo) {
+    const repo = deps.ghRepo.replace(/^github\.com\//i, '');
+    if (!validRepo(repo)) throw new Error('invalid GH_REPO; specify --repo owner/repo');
+    return repo;
+  }
+  const hint = 'use --repo owner/repo or owner/repo#42';
+  let remotes: Map<string, string>;
+  try {
+    remotes = githubRemotes(await deps.git(['remote', '-v']));
+  } catch (error) {
+    const reason = message(error).trim();
+    if (reason.includes('not a git repository')) throw new Error(`not a Git checkout: ${deps.cwd}; ${hint}`);
+    throw new Error(`cannot resolve repository in ${deps.cwd}: ${reason}; ${hint}`);
+  }
+  const [repo] = remotes.keys();
+  if (repo && remotes.size === 1) return repo;
+  const reason = remotes.size ? 'multiple GitHub repositories' : 'no GitHub repository';
+  throw new Error(`${reason} in ${deps.cwd}; ${hint}`);
+}
+
+function inDirectory(deps: Deps, path: string): Deps {
+  if (!path.trim()) throw new Error('--cwd requires a checkout directory');
+  const cwd = resolvePath(deps.cwd, path);
+  const { ghRepo: _ambientRepo, ...local } = deps;
+  return {
+    ...local,
+    cwd,
+    git: (args, dir = cwd) => deps.git(args, dir),
+    gh: (args, stdin) => deps.gh(args, stdin, cwd),
+    ...(deps.stateStore ? { stateStore: (pr) => deps.stateStore!(pr, cwd) } : {}),
+    ...(deps.currentBranch ? { currentBranch: () => deps.currentBranch!(cwd) } : {}),
+  };
+}
+
+async function openPrs(repo: string, gh: Deps['gh']): Promise<DashboardPr[]> {
+  try {
+    const list = JSON.parse(
+      await gh([
+        'pr',
+        'list',
+        '-R',
+        repo,
+        '--state',
+        'open',
+        '--limit',
+        '1000',
+        '--json',
+        'number,title,author,isDraft,updatedAt',
+      ]),
+    );
+    if (
+      !Array.isArray(list) ||
+      !list.every(
+        (pr) =>
+          Number.isSafeInteger(pr?.number) &&
+          pr.number > 0 &&
+          typeof pr.title === 'string' &&
+          (pr.author === null || typeof pr.author?.login === 'string') &&
+          typeof pr.isDraft === 'boolean' &&
+          typeof pr.updatedAt === 'string',
+      )
+    )
+      throw new Error('invalid pull request list');
+    return list;
+  } catch (error) {
+    throw new Error(
+      `cannot list PRs for ${repo}: ${message(error)}. Check gh auth status or run sl review for the local branch.`,
+    );
+  }
 }
 
 interface PrMeta {
@@ -499,23 +611,24 @@ function postNotice(posted: PostResult): string {
 }
 
 /** Resolve and check out a GitHub pull request into a temporary directory, leaving the caller's working tree untouched. */
-async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Promise<Target> {
+async function preparePr(pr: PrTarget, deps: Deps, progress?: ProgressReporter): Promise<Target> {
   progress?.emit({
     stage: 'pr',
-    label: `fetching pull request #${pr.number}${pr.repo ? ` (${pr.repo})` : ''}`,
+    label: `fetching pull request #${pr.number} (${pr.repo})`,
     state: 'start',
   });
   let meta: PrMeta;
   let head = '';
   let baseOid = '';
   let baseRefName = '';
-  let repo = '';
+  const { repo } = pr;
   try {
     const viewArgs = [
       'pr',
       'view',
       pr.number,
-      ...(pr.repo ? ['-R', pr.repo] : []),
+      '-R',
+      pr.repo,
       '--json',
       'number,title,body,baseRefName,baseRefOid,headRefOid,url',
     ];
@@ -529,9 +642,14 @@ async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Pr
     if (!baseRefName || baseRefName.startsWith('-')) {
       throw new Error(`pull request #${pr.number} has an invalid base branch "${baseRefName}"`);
     }
-    const resolvedRepo = pr.repo ?? (meta.url ? parsePr(meta.url, false)?.repo : undefined);
-    if (!resolvedRepo) throw new Error(`could not determine repository for pull request #${pr.number}`);
-    repo = resolvedRepo;
+    const resolved = meta.url ? parsePr(meta.url, false) : undefined;
+    if (
+      resolved?.repo?.toLowerCase() !== pr.repo.toLowerCase() ||
+      resolved.number !== pr.number ||
+      String(meta.number) !== pr.number
+    ) {
+      throw new Error(`gh returned a different pull request than ${pr.repo}#${pr.number}`);
+    }
   } catch (error) {
     progress?.emit({ stage: 'pr', label: `failed to fetch pull request #${pr.number}`, state: 'fail' });
     throw error;
@@ -546,16 +664,13 @@ async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Pr
   const tmp = await mkdtemp(join(tmpdir(), 'secondlook-pr-'));
   const checkout = join(tmp, 'repo');
 
-  const fetchPr = async (dir: string, remote: string): Promise<string> => {
+  const fetchPr = async (dir: string, remote: string): Promise<void> => {
     try {
       await deps.git(['fetch', '--no-tags', remote, baseOid, `refs/pull/${pr.number}/head`], dir);
-      return baseOid;
     } catch {
-      // Fallback for servers that refuse bare SHA fetches: fetch base branch tip and PR head without updating local refs.
+      // Some servers refuse SHA fetches. Fetch by name but still compare the advertised commits.
       await deps.git(['fetch', '--no-tags', remote, `refs/heads/${baseRefName}`], dir);
-      const baseTip = (await deps.git(['rev-parse', 'FETCH_HEAD^{commit}'], dir)).trim();
       await deps.git(['fetch', '--no-tags', remote, `refs/pull/${pr.number}/head`], dir);
-      return baseTip;
     }
   };
 
@@ -565,7 +680,7 @@ async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Pr
     let remote: string | undefined;
     try {
       localTop = (await deps.git(['rev-parse', '--show-toplevel'])).trim();
-      remote = matchingRemote(await deps.git(['remote', '-v'], localTop), repo);
+      remote = githubRemotes(await deps.git(['remote', '-v'], localTop)).get(repo.toLowerCase());
     } catch {
       localTop = undefined;
     }
@@ -575,8 +690,8 @@ async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Pr
       try {
         base = (await deps.git(['merge-base', baseOid, head], localTop)).trim();
       } catch {
-        const fetchedBase = await fetchPr(localTop, remote);
-        base = (await deps.git(['merge-base', fetchedBase, head], localTop)).trim();
+        await fetchPr(localTop, remote);
+        base = (await deps.git(['merge-base', baseOid, head], localTop)).trim();
       }
       await deps.git(['worktree', 'add', '--detach', checkout, head], localTop);
       const worktreeHost = localTop;
@@ -586,8 +701,8 @@ async function preparePr(pr: PrRef, deps: Deps, progress?: ProgressReporter): Pr
       };
     } else {
       await deps.gh(['repo', 'clone', repo, checkout, '--', '--filter=blob:none', '--no-checkout']);
-      const fetchedBase = await fetchPr(checkout, 'origin');
-      base = (await deps.git(['merge-base', fetchedBase, head], checkout)).trim();
+      await fetchPr(checkout, 'origin');
+      base = (await deps.git(['merge-base', baseOid, head], checkout)).trim();
       await deps.git(['checkout', '--detach', head], checkout);
     }
 
@@ -690,27 +805,6 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
   }
 }
 
-/** Extract the GitHub `owner/name` slug from `git remote -v`, preferring `origin`. */
-async function originRepoSlug(git: Deps['git'], cwd?: string): Promise<string | undefined> {
-  try {
-    const remotes = await git(['remote', '-v'], cwd);
-    let fallback: string | undefined;
-    for (const line of remotes.split('\n')) {
-      const match = /^(\S+)\t(\S+)\s+\(fetch\)$/.exec(line);
-      if (!match) continue;
-      const [, name, url] = match;
-      if (!name || !url || name.startsWith('-')) continue;
-      const slug = REMOTE_REPO.exec(url)?.[1];
-      if (!slug) continue;
-      if (name === 'origin') return slug;
-      fallback ??= slug;
-    }
-    return fallback;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Snapshot the local repository working tree against `baseRef`. */
 async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
   const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
@@ -749,44 +843,34 @@ async function detectMatchingPr(head: string, gh: Deps['gh']): Promise<{ pr?: Pr
 }
 
 interface StateIdentity {
+  store: StateStore | undefined;
   key: string;
   kind: 'branch' | 'pr';
   label: string;
   baseRef?: string;
-  pr?: PrRef;
+  pr?: PrTarget;
 }
 
-/** Resolve the state key and display label for a branch or PR reference without running a model. */
+/** Qualify once, before consulting state. A number alone must never reach gh pr view. */
 async function resolveStateIdentity(
-  options: { pr?: PrRef; prCurrent?: boolean; baseRef: string; allowGhLookup?: boolean },
+  options: { pr?: PrRef; prCurrent?: boolean; baseRef: string },
   deps: Deps,
 ): Promise<StateIdentity> {
-  let pr = options.pr;
-  if (options.prCurrent) {
-    const current = await currentBranchPr(deps.gh);
-    pr = { repo: current.target.repo, number: current.target.number };
-  }
+  const pr = options.prCurrent ? (await currentBranchPr(deps.gh)).target : options.pr;
   if (pr) {
-    let repoForKey = pr.repo;
-    if (!repoForKey) repoForKey = await originRepoSlug(deps.git);
-    if (!repoForKey && options.allowGhLookup && !options.prCurrent) {
-      try {
-        const meta = JSON.parse(await deps.gh(['pr', 'view', pr.number, '--json', 'url'])) as PrMeta;
-        repoForKey = meta.url ? parsePr(meta.url, false)?.repo : undefined;
-      } catch {
-        repoForKey = undefined;
-      }
-    }
-    const label = repoForKey ? `${repoForKey}#${pr.number}` : `#${pr.number}`;
+    const repo = pr.repo ?? (await checkoutRepo(deps));
+    const target = { repo, number: pr.number };
     return {
-      key: prStateKey(repoForKey ?? 'local', pr.number),
+      store: await deps.stateStore?.(target),
+      key: prStateKey(repo, pr.number),
       kind: 'pr',
-      label,
-      pr,
+      label: `${repo}#${pr.number}`,
+      pr: target,
     };
   }
   const branch = deps.currentBranch ? await deps.currentBranch() : 'HEAD';
   return {
+    store: await deps.stateStore?.(),
     key: branchStateKey(branch, options.baseRef),
     kind: 'branch',
     label: branch,
@@ -836,9 +920,8 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
   if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
   const parsed = parseTargetRef(values.pr, positionals[0], values.base);
-  const store = deps.stateStore ? await deps.stateStore() : undefined;
-  const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  const loaded = await loadSavedState(store, id.key);
+  const id = await resolveStateIdentity(parsed, deps);
+  const loaded = await loadSavedState(id);
   if (loaded.corrupt) {
     if (values.json) {
       deps.write(
@@ -866,7 +949,7 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
         JSON.stringify({ exists: false, target: { kind: id.kind, label: id.label, baseRef: id.baseRef } }, null, 2),
       );
     } else {
-      deps.write(`no saved review for ${id.label} (run \`secondlook\` to review)`);
+      deps.write(`no saved review for ${id.label} (run \`sl review${id.pr ? ` ${id.label}` : ''}\` to review)`);
     }
     return 0;
   }
@@ -947,7 +1030,10 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
     );
   }
   lines.push(
-    paint('2', 'Next: `sl` to inspect in TUI, `sl review` to re-run, `sl fix` to address, or `sl post` to comment.'),
+    paint(
+      '2',
+      'Next: `sl --branch` to inspect the branch, `sl review` to re-run, `sl fix` to address, or `sl post` to comment.',
+    ),
   );
   deps.write(lines.join('\n'));
   return 0;
@@ -1003,12 +1089,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
     if (rawPr !== undefined) {
       const pr = parsePr(rawPr, true);
       if (!pr) throw new Error(`"${rawPr}" is not a pull request number or URL`);
-      let repo = pr.repo ?? (await originRepoSlug(deps.git));
-      if (!repo) {
-        const meta = JSON.parse(await deps.gh(['pr', 'view', pr.number, '--json', 'url'])) as PrMeta;
-        repo = meta.url ? parsePr(meta.url, false)?.repo : undefined;
-      }
-      if (!repo) throw new Error(`could not determine repository for pull request #${pr.number}`);
+      const repo = pr.repo ?? (await checkoutRepo(deps));
       prTarget = { repo, number: pr.number };
     } else {
       prTarget = (await currentBranchPr(deps.gh)).target;
@@ -1041,9 +1122,8 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
 
   const parsed = parseTargetRef(values.pr, rest[0], values.base);
-  const store = deps.stateStore ? await deps.stateStore() : undefined;
-  const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  const saved = store ? await store.load(id.key) : undefined;
+  const id = await resolveStateIdentity(parsed, deps);
+  const saved = await stateFor(id);
   if (!saved) {
     throw new Error(`no saved review for ${id.label} (run \`secondlook review\` first)`);
   }
@@ -1082,7 +1162,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
       : await postSummary(prTarget, saved.result, deps.gh, { verbose: values.verbose });
 
   const updated = withPostResult(saved, posted, mode === 'inline' ? selected : []);
-  await store?.save(id.key, updated);
+  await id.store?.save(id.key, updated);
   deps.onResult?.(updated.result, posted);
   deps.write(values.json ? JSON.stringify(posted, null, 2) : postNotice(posted));
   return 0;
@@ -1110,8 +1190,6 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     deps.write(FIX_USAGE);
     return 0;
   }
-  const explicitBackend = parseBackend(values.backend);
-  const envBackend = parseBackend(process.env['SECONDLOOK_BACKEND']);
   const modeCount = Number(values.copy) + Number(values.print) + Number(values.editor);
   if (modeCount > 1) throw new Error('--copy, --print, and --editor cannot be used together');
   if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
@@ -1126,9 +1204,8 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
 
   const parsed = parseTargetRef(values.pr, undefined, values.base);
-  const store = deps.stateStore ? await deps.stateStore() : undefined;
-  const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  const saved = store ? await store.load(id.key) : undefined;
+  const id = await resolveStateIdentity(parsed, deps);
+  const saved = await stateFor(id);
   if (!saved) {
     throw new Error(`no saved review for ${id.label} (run \`secondlook review\` first)`);
   }
@@ -1176,23 +1253,21 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     await deps.actions.openInEditor(root, first.path, first.line);
     return 0;
   }
-  if (explicitBackend === 'anthropic' || explicitBackend === 'openai') {
-    throw new Error(
-      `--backend "${explicitBackend}" is a direct API backend and has no interactive fix CLI (use pi, claude, codex, or --copy / --print / --editor)`,
-    );
-  }
-  const fixBackend =
-    explicitBackend ??
-    (envBackend === 'pi' || envBackend === 'claude' || envBackend === 'codex' ? envBackend : undefined);
-  await deps.actions.fixWithPi(root, prompt, {
-    ...(values.model ? { model: values.model } : {}),
-    ...(values.thinking ? { thinking: values.thinking } : {}),
-    ...(fixBackend ? { backend: fixBackend } : {}),
-  });
+  const settings = modelSettings(await readDefaults(deps.configPath), values);
+  await deps.actions.fixWithPi(root, prompt, fixOptions(settings, values.thinking));
   return 0;
 }
 
-/** `secondlook` / `secondlook review`: stateful TUI on a TTY (resume or run), or direct CLI output. */
+function fixOptions(settings: { backend: BackendChoice; model?: string }, thinking?: string) {
+  if (settings.backend === 'anthropic' || settings.backend === 'openai') {
+    throw new Error(
+      `--backend "${settings.backend}" is a direct API backend and has no interactive fix CLI (use --backend pi, claude, codex, or --copy / --print / --editor)`,
+    );
+  }
+  return { ...settings, ...(thinking ? { thinking } : {}) };
+}
+
+/** `secondlook` / `secondlook review`: dashboard, stateful TUI, or direct CLI output. */
 async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: boolean }): Promise<number> {
   const { values, positionals } = parseArgs({
     args: normalizeArgv(argv),
@@ -1201,6 +1276,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       pr: { type: 'string' },
       base: { type: 'string' },
       post: { type: 'string' },
+      cwd: { type: 'string', short: 'C' },
+      repo: { type: 'string', short: 'R' },
+      branch: { type: 'boolean' },
       fresh: { type: 'boolean', default: false },
       backend: { type: 'string' },
       model: { type: 'string' },
@@ -1253,19 +1331,58 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
-  const backend = parseBackend(values.backend ?? process.env['SECONDLOOK_BACKEND']);
-
+  const requested = modelSettings(await readDefaults(deps.configPath), values);
+  const settings = deps.resolveSettings?.(requested) ?? requested;
+  const { backend, model } = settings;
+  if (values.cwd !== undefined) deps = inDirectory(deps, values.cwd);
   const baseRef = parsed.baseRef;
   const tty = values['no-color'] ? { ...deps.tty, color: false } : deps.tty;
   const explicitState = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
-  const store = deps.stateStore ? await deps.stateStore() : undefined;
   const useTui = deps.tui !== undefined && !values.plain && !values.json && !values.comment && postMode === undefined;
+  const repo = values.repo;
+  if (repo !== undefined && !validRepo(repo)) throw new Error('--repo requires owner/repo');
+  if (values.branch && (parsed.pr || parsed.prCurrent || repo)) throw new Error('--branch cannot target a PR');
+  if (repo && values.base !== undefined) throw new Error('--repo cannot be combined with --base');
+  if (repo && parsed.prCurrent) {
+    parsed.pr = (await currentBranchPr(deps.gh)).target;
+    parsed.prCurrent = false;
+  }
+  if (repo && parsed.pr) {
+    if (parsed.pr.repo && parsed.pr.repo.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error('--repo conflicts with the named pull request');
+    }
+    parsed.pr.repo = repo;
+  }
+  if (!parsed.pr && !parsed.prCurrent && !values.branch && values.base === undefined) {
+    if (useTui && !mode.forceRun) {
+      const selectedRepo = repo ?? (await checkoutRepo(deps));
+      if (!deps.dashboard) throw new Error('PR dashboard unavailable in this host');
+      if (deps.signal?.aborted) return 0;
+      const prs = await openPrs(selectedRepo, deps.gh);
+      if (deps.signal?.aborted) return 0;
+      const number = await deps.dashboard({
+        repo: selectedRepo,
+        prs,
+        settings: describeSettings(settings),
+        color: Boolean(tty?.color),
+        ...(deps.signal ? { signal: deps.signal } : {}),
+      });
+      if (number === undefined || deps.signal?.aborted) return 0;
+      if (!prs.some((pr) => pr.number === number)) throw new Error('select a listed pull request');
+      parsed.pr = { repo: selectedRepo, number: String(number) };
+    } else if (repo) {
+      throw new Error(`pass a pull request number, e.g. ${repo}#42`);
+    }
+  }
 
-  const id = await resolveStateIdentity({ ...parsed, allowGhLookup: Boolean(store) }, deps);
-  const loadedSaved = await loadSavedState(store, id.key);
+  const id = await resolveStateIdentity(parsed, deps);
+  const loadedSaved = await loadSavedState(id);
   let saved = loadedSaved.state;
   const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
-  let activeStateKey = id.key;
+  const matchesSettings = (state: ReviewState): boolean =>
+    state.options?.backend === backend &&
+    state.options?.model === model &&
+    (state.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING);
   const staleWarning = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
   const executeReviewPass = async (opts: {
@@ -1282,7 +1399,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     canPost: boolean;
     prLabel?: string;
   }> => {
-    const signal = opts.signal ?? deps.signal;
+    const signal =
+      opts.signal && deps.signal ? AbortSignal.any([opts.signal, deps.signal]) : (opts.signal ?? deps.signal);
     const progress: ProgressReporter | undefined = opts.onProgress
       ? { emit: opts.onProgress, stop: () => {} }
       : values.quiet
@@ -1327,13 +1445,18 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         run: (request) =>
           slot(async () => {
             if (signal?.aborted) throw new Error('review cancelled');
+            if (useTui && backend === 'pi' && !model) {
+              throw new Error(
+                'choose a Pi model with sl config --backend pi --model provider/id or --model provider/id',
+              );
+            }
             return deps.session({
               prompt: request.prompt,
               tools: request.tools,
               cwd: target.cwd,
-              model: values.model,
+              model,
               thinking: values.thinking ?? DEFAULT_THINKING,
-              ...(backend ? { backend } : {}),
+              backend,
               ...(signal ? { signal } : {}),
             });
           }),
@@ -1349,17 +1472,30 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         },
       };
 
+      const context = values.context ?? target.context;
       const savedMatchesSession =
-        saved !== undefined &&
-        saved.options?.backend === backend &&
-        saved.options?.model === values.model &&
-        (saved.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING) &&
-        (values.context === undefined || saved.options?.context === values.context);
+        saved &&
+        matchesSettings(saved) &&
+        saved.options?.context === context &&
+        (!id.pr || (saved.target.base === target.base && saved.result.head === target.head));
+      // Raw --state files have no surrounding ReviewState to identify the repo or runner.
+      const secondlookCacheKey =
+        explicitState === undefined
+          ? undefined
+          : diffHashOf(
+              JSON.stringify([
+                id.pr ? [id.key, target.base, target.head] : target.cwd,
+                settings,
+                values.thinking ?? DEFAULT_THINKING,
+                context,
+              ]),
+            );
       let prior: Result | undefined;
       if (!opts.fresh) {
         if (explicitState !== undefined) {
           const loadedPrior = await priorFrom(explicitState);
-          if (loadedPrior.status === 'ok') prior = loadedPrior.result;
+          if (loadedPrior.status === 'ok' && loadedPrior.result.secondlookCacheKey === secondlookCacheKey)
+            prior = loadedPrior.result;
           else if (loadedPrior.status === 'corrupt') {
             warnings.push(`ignored corrupt --state file (${loadedPrior.reason})`);
           }
@@ -1367,7 +1503,6 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           prior = saved?.result;
         }
       }
-      const context = values.context ?? target.context;
       const result = await review(
         {
           diff: target.diff,
@@ -1387,7 +1522,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       const moved = target.checkMoved ? await target.checkMoved() : false;
       if (signal?.aborted) throw new Error('review cancelled');
       if (explicitState !== undefined && !moved) {
-        await writeFile(explicitState, `${JSON.stringify(result, null, 2)}\n`);
+        await writeFile(explicitState, `${JSON.stringify({ ...result, secondlookCacheKey }, null, 2)}\n`);
       }
 
       let detectedPr = postTarget;
@@ -1419,16 +1554,13 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           types: [...types],
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
-          ...(backend ? { backend } : {}),
-          ...(values.model ? { model: values.model } : {}),
+          ...settings,
           ...(values.thinking ? { thinking: values.thinking } : {}),
           ...(values['no-tools'] ? { noTools: true } : {}),
         },
       };
-      const stateKey = target.pr ? prStateKey(target.pr.repo, target.pr.number) : id.key;
-      activeStateKey = stateKey;
-      if (store && !moved) {
-        await store.save(stateKey, nextState);
+      if (id.store && !moved) {
+        await id.store.save(id.key, nextState);
         saved = nextState;
       }
 
@@ -1462,7 +1594,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       values['no-tools'] ||
       explicitState !== undefined,
     );
-    const initialState = !mode.forceRun && !hasReviewOptions ? saved : undefined;
+    // A saved PR may have moved. Re-check GitHub, the merge base and the rules first.
+    const initialState =
+      !id.pr && !mode.forceRun && !hasReviewOptions && saved && matchesSettings(saved) ? saved : undefined;
     let initialStaleness: Staleness | undefined;
     let initialPr: PrTarget | undefined = initialState?.target.pr;
     let initialCanPost = Boolean(initialState?.target.kind === 'pr' && initialPr);
@@ -1541,11 +1675,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       onReview,
       onSaveState: async (next) => {
         saved = next;
-        const saveKey =
-          next.target.kind === 'pr' && next.target.pr
-            ? prStateKey(next.target.pr.repo, next.target.pr.number)
-            : activeStateKey;
-        await store?.save(saveKey, next);
+        await id.store?.save(id.key, next);
       },
       onRefresh: async (currentState) => {
         if (id.kind !== 'branch') {
@@ -1600,13 +1730,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
             ...(id.kind === 'branch' && repoRoot
               ? {
                   onFix: async (_selected, prompt) => {
-                    const interactiveBackend =
-                      backend === 'pi' || backend === 'claude' || backend === 'codex' ? backend : undefined;
-                    await deps.actions!.fixWithPi(repoRoot!, prompt, {
-                      ...(values.model ? { model: values.model } : {}),
-                      ...(values.thinking ? { thinking: values.thinking } : {}),
-                      ...(interactiveBackend ? { backend: interactiveBackend } : {}),
-                    });
+                    await deps.actions!.fixWithPi(repoRoot!, prompt, fixOptions(settings, values.thinking));
                   },
                   onEdit: async (finding) => {
                     await deps.actions!.openInEditor(repoRoot!, finding.path, finding.line);
@@ -1646,7 +1770,6 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   const pass = await executeReviewPass({
     fresh: values.fresh,
     validatePost: Boolean(postMode),
-    ...(deps.signal ? { signal: deps.signal } : {}),
   });
   try {
     const { target, result, moved, postTarget } = pass;
@@ -1675,11 +1798,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
             ? await postInline(postTarget, result, target.diff, deps.gh, { verbose: values.verbose })
             : await postSummary(postTarget, result, deps.gh, { verbose: values.verbose });
         progress?.emit({ stage: 'post', label: postNotice(posted), state: 'done' });
-        if (store && pass.state && !moved) {
-          await store.save(
-            activeStateKey,
-            withPostResult(pass.state, posted, postMode === 'inline' ? result.findings : []),
-          );
+        if (id.store && pass.state && !moved) {
+          await id.store.save(id.key, withPostResult(pass.state, posted, postMode === 'inline' ? result.findings : []));
         }
       } catch (error) {
         progress?.emit({ stage: 'post', label: `failed to post to ${label}`, state: 'fail' });
@@ -1712,6 +1832,10 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
 export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
   const cmd = argv[0];
+  if (cmd === 'config') {
+    deps.write(await configCmd(argv.slice(1), deps.configPath));
+    return 0;
+  }
   if (cmd === 'threads') return threads(argv.slice(1), deps);
   if (cmd === 'status') return statusCmd(argv.slice(1), deps);
   if (cmd === 'post') return postCmd(argv.slice(1), deps);

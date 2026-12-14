@@ -3,7 +3,7 @@ import { findingFingerprint } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { diffHashOf, type ReviewState } from './state.js';
 import { IGNORE, TUI_STATES, transitionTui, type TuiEvent, type TuiMode } from './tui-machine.js';
-import { runTui, ttyTui } from './tui.js';
+import { runDashboard, runTui, ttyTui } from './tui.js';
 import type { Finding, Result } from './types.js';
 
 const stripAnsi = (text: string): string =>
@@ -73,6 +73,106 @@ const sampleState = (overrides: Partial<ReviewState> = {}): ReviewState => ({
 });
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+
+describe('PR dashboard', () => {
+  const prs = [
+    {
+      number: 7,
+      title: 'Launch\n\u001b[2Jnow',
+      author: { login: 'ada' },
+      isDraft: false,
+      updatedAt: '2026-01-01T00:00:00Z',
+    },
+    { number: 42, title: 'Jobs', author: { login: 'lee' }, isDraft: true, updatedAt: '2026-01-01T01:59:00Z' },
+  ];
+  function open(list = prs, color = false) {
+    let key: ((chunk: string) => void) | undefined;
+    let resize: (() => void) | undefined;
+    let size = { cols: 88, rows: 18 };
+    const frames: string[] = [];
+    const controller = new AbortController();
+    const done = runDashboard(
+      { repo: 'one/jobs', settings: 'codex / test-v1', prs: list, signal: controller.signal },
+      {
+        color,
+        truecolor: false,
+        size: () => size,
+        now: () => Date.parse('2026-01-01T02:00:00Z'),
+        write: (chunk) => frames.push(chunk),
+        onKey: (handler) => {
+          key = handler;
+          return () => {
+            key = undefined;
+          };
+        },
+        onResize: (handler) => {
+          resize = handler;
+          return () => {
+            resize = undefined;
+          };
+        },
+      },
+    );
+    return {
+      done,
+      frames,
+      controller,
+      frame: () => stripAnsi(frames.at(-1)!),
+      press: (chunk: string) => key?.(chunk),
+      resize: (cols: number, rows: number) => {
+        size = { cols, rows };
+        resize?.();
+      },
+    };
+  }
+
+  it('shows the repo, runner, metadata, and bounded selection; cleans up the terminal on Enter', async () => {
+    const ui = open();
+    expect(ui.frame()).toContain('one/jobs');
+    expect(ui.frame()).toContain('codex / test-v1');
+    expect(ui.frame()).toContain('› #7  Launch now');
+    expect(ui.frame()).toContain('Ready  ·  @ada  ·  updated 2h ago');
+    expect(ui.frame()).toContain('Draft  ·  @lee  ·  updated 1m ago');
+    expect(ui.frames.at(-1)?.match(/\u001b\[2J/g)).toHaveLength(1);
+    expect(ui.frames.at(-1)).not.toContain('\u001b[1;36m');
+    ui.press('j');
+    ui.press('\u001b[B');
+    expect(ui.frame()).toContain('› #42');
+    ui.press('k');
+    expect(ui.frame()).toContain('› #7');
+    ui.resize(38, 7);
+    ui.press('G');
+    expect(ui.frame()).toContain('› #42');
+    expect(ui.frame()).not.toContain('#7');
+    expect(ui.frame().split('\n').length).toBeLessThanOrEqual(7);
+    for (const line of ui.frame().split('\n')) expect([...line].length).toBeLessThanOrEqual(38);
+    ui.press('\r');
+    expect(await ui.done).toBe(42);
+    expect(ui.frames.at(-1)).toContain('\u001b[?25h\u001b[?1049l');
+    const count = ui.frames.length;
+    ui.resize(120, 32);
+    ui.press('j');
+    expect(ui.frames).toHaveLength(count);
+  });
+
+  it.each(['q', '\u001b', '\u0003', 'abort'])('cancels without a selection on %j', async (key) => {
+    const ui = open(prs, true);
+    ui.press('\u001b[B');
+    if (key === 'abort') ui.controller.abort();
+    else ui.press(key);
+    expect(await ui.done).toBeUndefined();
+    expect(ui.frames.at(-1)).toContain('\u001b[?1049l');
+  });
+
+  it('does not turn Enter or a navigation key into a review on an empty list', async () => {
+    const ui = open([]);
+    ui.press('j');
+    ui.press('\r');
+    expect(ui.frame()).toContain('No open pull requests');
+    ui.press('q');
+    expect(await ui.done).toBeUndefined();
+  });
+});
 
 describe('runTui', () => {
   it('renders wide split-pane findings, filters, help/confirm modals, inline PR posting, and saves state', async () => {

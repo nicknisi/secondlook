@@ -52,27 +52,32 @@ Installing globally registers both `secondlook` and the shorthand alias `sl`.
 | `anthropic` | `export ANTHROPIC_API_KEY=sk-ant-...` (optional `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`) | Zero-install local reviews, Windows, and `ubuntu-latest` GitHub Actions |
 | `openai` | `export OPENAI_API_KEY=sk-...` (optional `OPENAI_MODEL`, `OPENAI_BASE_URL`) | OpenAI, OpenRouter, Ollama, and other OpenAI-compatible endpoints |
 
-- **[`gh`](https://cli.github.com/)** authenticated with GitHub (needed only for `--pr`, `--post`, `--inline`, and `secondlook threads`).
+- **[`gh`](https://cli.github.com/)** authenticated with GitHub (needed for the dashboard, `--pr`, `--post`, `--inline`, and `secondlook threads`).
 - **OS support:** Direct API backends (`anthropic`, `openai`) and the TypeScript library work on macOS, Linux, and Windows. CLI subprocess backends (`pi`, `claude`, `codex`) target macOS and Linux.
 
 With `--backend auto` (the default), secondlook checks `pi`, `claude`, `codex`, `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` / `OPENAI_BASE_URL` in order.
 
 ## Choose your first run
 
-### 1. Review your current branch
-
-Run `sl` inside any git repository to open the stateful TUI for your branch (including tracked uncommitted edits) compared against `origin/HEAD`:
+### 1. Browse PRs or review your branch
 
 ```bash
-sl
+sl config --backend codex --model gpt-5.4  # optional, saved across runs
+sl config                                  # show saved and effective settings
+sl                                         # browse PRs in an interactive terminal
+sl -C ../another-checkout
+sl -R owner/repo                           # works outside Git
+sl --branch                                # resume or start a branch review
 ```
 
-If a saved review already exists under `.git/secondlook/`, `sl` opens it immediately with zero model calls and tells you if files changed since. Otherwise it runs a live review right inside the TUI.
+Move with the arrow keys or `j`/`k`. Press Enter to review, or quit with `q` or Esc. Browsing uses `gh` but no model. When using Pi in the TUI, specify a model with `sl config` or `--model`.
+
+Use `sl --branch` to inspect the last compatible branch review or start one against `origin/HEAD`, including tracked uncommitted changes.
 
 To pick a specific backend, compare against another base, or run without the TUI:
 
 ```bash
-sl --backend anthropic    # force direct Anthropic API (or claude, codex, openai, pi)
+sl review --backend anthropic # force direct Anthropic API (or claude, codex, openai, pi)
 sl review --base main     # run an incremental review against main
 sl review --fresh         # ignore file cache and re-review everything
 sl --plain                # print plain terminal output instead of the TUI
@@ -92,7 +97,7 @@ sl threads --pr 42
 
 ## Follow-up commands (0 model calls)
 
-Every local or PR review saves state under `.git/secondlook/`, so follow-up commands work without spending more tokens:
+Branch reviews stay in `.git/secondlook/`. PR reviews are saved by repository and number, so `sl status owner/repo#42` works from any folder:
 
 ```bash
 sl status                 # saved score, staleness, triage counts, and last post

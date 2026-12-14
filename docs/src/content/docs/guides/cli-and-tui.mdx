@@ -7,15 +7,30 @@ import TuiMock from '../../../components/TuiMock.astro';
 
 Installing `@nicknisi/secondlook` registers both `secondlook` and its shorthand alias `sl`. Both commands are identical.
 
-On an interactive terminal, running `sl` opens the stateful TUI immediately (unless `--plain`, `--json`, `--comment`, or `--post` is set) - including on clean 5/5 results and empty diffs.
+## Browse open pull requests
+
+On a TTY, `sl` uses the authenticated GitHub CLI to list up to 1,000 open PRs with their number, title, author, draft status, and last update. Move with `j`/`k` or the arrows, jump with `g`/`G`, then press Enter to review. Browsing and quitting (`q`, Esc, Ctrl-C) make no model calls. No open PRs or missing GitHub access never starts a branch review.
+
+```bash
+sl config                                # saved and effective backend / model
+sl config --backend codex --model gpt-5.4
+sl -C ../another-checkout                # use another checkout
+sl -R owner/repo                         # browse from anywhere
+sl -R owner/repo 42                      # skip the list
+sl owner/repo#42 --backend claude --model sonnet
+```
+
+A number or dashboard needs a repo. Use `-R`, set `GH_REPO`, or run in a checkout with one distinct GitHub fetch repository. `-C` uses the named checkout instead of `GH_REPO`. A qualified reference or GitHub PR URL needs no local checkout. Enter and direct references both check the current PR head and merge base before reusing results.
+
+Review flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, which override `sl config`. Switching backends does not carry over the previous backend's model. Interactive Pi reviews require a model. No other backend is tried if a named backend fails.
 
 <TuiMock />
 
-## Resume-or-run workflow
+## Resume a branch review
 
-Every review automatically saves its state under `<git-common-dir>/secondlook/` (resolved via `git rev-parse --git-common-dir`), keyed by branch + base ref or PR target. It works across git worktrees and never shows up in `git status`.
+Branch reviews are saved under `<git-common-dir>/secondlook/` by branch and base ref. PR reviews use [per-user state](/concepts/incremental-rereview/) keyed by repository and PR number.
 
-- **Saved review exists:** Running `sl` opens the TUI immediately with **zero model calls**, restoring your last score, diff snippets, local triage (`open`, `dismissed`, `addressed`), and PR post history.
+- **Compatible saved review exists:** Running `sl --branch` opens the TUI immediately with **zero model calls**, restoring your last score, diff snippets, local triage (`open`, `dismissed`, `addressed`), and PR post history.
 - **Live staleness detection:** If tracked files changed since the last review, the header switches from `✓ synced` to an amber banner (`⚠ N files changed since last review · press r to re-review incrementally, R for full`).
 - **No saved review yet:** The TUI starts a live review right inside the workspace with an animated tracking-eyes progress rail, per-stage checklist, and OSC 9;4 terminal tab progress.
 
@@ -38,7 +53,7 @@ Every review automatically saves its state under `<git-common-dir>/secondlook/` 
 | `PgUp` / `PgDn`, `Ctrl-u` / `Ctrl-d`, `J` / `K` | Scroll the inspector pane |
 | `Tab` or `1` / `2` / `3` | Filter findings: `All`, `Open`, or `Handled` (`dismissed` + `addressed`) |
 | `Space` / `a` | Toggle `[x]` selection on the current finding, or all findings in the active filter (defaults to open `logic` findings) |
-| `d` | Toggle `dismissed` on the highlighted finding (saved immediately to `.git/secondlook/`) |
+| `d` | Toggle `dismissed` on the highlighted finding (saved immediately) |
 | `m` | Toggle `addressed` (done) on the highlighted finding (saved immediately) |
 | `f` | Suspend the TUI and launch an interactive coding CLI (`pi`, `claude`, or `codex`) seeded with checked (or highlighted) findings; resumes and refreshes staleness on exit (local branches only) |
 | `e` | Suspend the TUI and open the highlighted finding at `file:line` in `$VISUAL` / `$EDITOR` (with native jump flags for VS Code, Cursor, Zed, Vim/Neovim, Helix, etc.); resumes and refreshes staleness on exit (local branches only) |
@@ -57,8 +72,8 @@ Local triage survives re-runs intelligently: `dismissed` stays dismissed if a re
 You can also drive the exact same saved workspace from non-interactive commands without spending extra model tokens:
 
 ```bash
-# Open stateful TUI (resumes saved review, or runs live if none exists)
-sl
+# Open the branch workspace or review a PR directly
+sl --branch
 sl 42
 
 # Force a review run right now (incremental by default; --fresh ignores file cache)
@@ -85,7 +100,7 @@ sl post --inline --all  # include syntax/style notes as well
 
 ## Non-interactive output and pipes
 
-Pass `--plain`, `--comment`, `--json`, or `--post` to skip the TUI and run headlessly (while still auto-saving state to `.git/secondlook/`):
+Pass `--plain`, `--comment`, `--json`, or `--post` to skip the TUI and run headlessly (bare `sl` also reviews the branch when piped):
 
 ```bash
 # Print plain terminal report directly

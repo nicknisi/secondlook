@@ -55,6 +55,29 @@ export function parseBackend(value: string | undefined): BackendChoice | undefin
   throw new Error(`--backend takes auto or one of ${BACKENDS.join(', ')}, not "${value}"`);
 }
 
+export interface ModelSettings {
+  backend: BackendChoice;
+  model?: string;
+}
+
+/** A model belongs to its backend. Switching providers must not carry a different provider's model along. */
+export function modelSettings(
+  defaults: ModelSettings,
+  flags: { backend?: string; model?: string },
+  env: NodeJS.ProcessEnv = process.env,
+): ModelSettings {
+  const envBackend = env['SECONDLOOK_BACKEND']?.trim().toLowerCase() || defaults.backend;
+  const backend = parseBackend(flags.backend ?? envBackend) ?? defaults.backend;
+  if (flags.backend !== undefined && !flags.backend.trim()) throw new Error('--backend cannot be empty');
+  const model =
+    flags.model ??
+    (backend === envBackend ? env['SECONDLOOK_MODEL']?.trim() || undefined : undefined) ??
+    (backend === defaults.backend ? defaults.model : undefined);
+  if (model === undefined) return { backend };
+  if (!model.trim() || model.trim().startsWith('-') || /\p{Cc}/u.test(model)) throw new Error('invalid --model');
+  return { backend, model: model.trim() };
+}
+
 /** Check whether an executable is available on `PATH` without spawning a subprocess. */
 export function commandExists(command: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const pathValue = env['PATH'] ?? env['Path'] ?? '';
@@ -124,6 +147,23 @@ export function resolveBackend(choice: BackendChoice = 'auto', runtime: BackendR
       '  - Pi CLI:                    npm install -g @earendil-works/pi-coding-agent && pi /login',
     ].join('\n'),
   );
+}
+
+/** Pin auto detection for the whole review, including the cache key and follow-up sessions. */
+export function reviewSettings(settings: ModelSettings, runtime: BackendRuntime = {}): ModelSettings {
+  let { backend, model } = settings;
+  if (backend === 'auto') {
+    try {
+      backend = resolveBackend('auto', runtime);
+    } catch {
+      // Browsing, empty diffs and cache hits don't require a working backend.
+      return settings;
+    }
+  }
+  const env = runtime.env ?? process.env;
+  if (backend === 'openai') model ??= env['OPENAI_MODEL']?.trim() || DEFAULT_OPENAI_MODEL;
+  if (backend === 'anthropic') model ??= env['ANTHROPIC_MODEL']?.trim() || DEFAULT_ANTHROPIC_MODEL;
+  return { backend, ...(model ? { model } : {}) };
 }
 
 /** Pick the first installed interactive coding CLI (`pi`, `claude`, or `codex`) for `secondlook fix`. */

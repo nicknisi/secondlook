@@ -303,10 +303,10 @@ export function fileStateStore(dir: string): StateStore {
     },
     async save(key, state) {
       const target = pathFor(key);
-      await mkdir(dir, { recursive: true });
+      await mkdir(dir, { recursive: true, mode: 0o700 });
       const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       try {
-        await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+        await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
         await rename(tmp, target);
       } catch (error) {
         await rm(tmp, { force: true }).catch(() => {});

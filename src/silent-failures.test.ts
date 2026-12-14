@@ -16,9 +16,8 @@ const PATTERNS = [
  */
 const ALLOWED: Readonly<Record<string, { count: number; reason: string }>> = {
   'cli.ts': {
-    count: 2,
-    reason:
-      'stateStore() returns undefined outside a git repo; originRepoSlug() returns undefined when no git remote exists',
+    count: 1,
+    reason: 'localStore() returns undefined outside a git repo',
   },
   'review.ts': {
     count: 1,
