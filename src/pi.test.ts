@@ -261,13 +261,20 @@ describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
     expect(
       toolArgv({ pr: '42', post: 'inline', impact: 'model', context: 'fix bug', fresh: true, verbose: true }),
     ).toEqual(['--pr', '42', '--post=inline', '--impact', 'model', '--context=fix bug', '--fresh', '--verbose']);
-    expect(toolArgv({ threads: true, pr: '42', post: 'summary' })).toEqual(['threads', '--pr', '42', '--post=summary']);
+    expect(toolArgv({ quick: true })).toEqual(['--quick']);
+    expect(toolArgv({ threads: true, pr: '42', post: 'summary', quick: true })).toEqual([
+      'threads',
+      '--pr',
+      '42',
+      '--post=summary',
+    ]);
   });
 
   it('provides context-aware completions that preserve earlier arguments', () => {
     const root = completeReviewArgs('');
     expect(root?.map((i) => i.label)).toContain('status');
     expect(root?.map((i) => i.label)).toContain('--post');
+    expect(root?.map((i) => i.label)).toContain('--quick');
 
     const flag = completeReviewArgs('42 --po');
     expect(flag).toEqual([{ value: '42 --post ', label: '--post', description: 'Post to PR: summary or inline' }]);
@@ -349,7 +356,7 @@ describe('/review', () => {
     const frameA = mountedWidgets[0]!.render(80).join('\n');
     expect(frameA).toContain('secondlook');
     expect(frameA).toContain('Side-eyeing the diff');
-    expect(frameA).toContain('reviewing 1 file (general)');
+    expect(frameA).toContain('reviewing 1 file (general, edge-cases, integration)');
 
     // Advance into a blink/movement frame and ensure lines stay bounded.
     await vi.advanceTimersByTimeAsync(65 * 46);
@@ -444,9 +451,12 @@ describe('secondlook Pi tool and lifecycle', () => {
     expect(workingIndicatorCalls()).toBe(0);
     expect(widgets[0]).toMatchObject({ key: 'secondlook', options: { placement: 'aboveEditor' } });
     expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
-    expect(updates.map((u) => u.text)).toEqual(['reviewing 1 file (general)…', 'reviewed 1 file (general)']);
+    expect(updates.map((u) => u.text)).toEqual([
+      'reviewing 1 file (general, edge-cases, integration)…',
+      'reviewed 1 file (general, edge-cases, integration)',
+    ]);
     expect(updates[0]?.details).toMatchObject({
-      progress: { active: [{ stage: 'review', label: 'reviewing 1 file (general)' }] },
+      progress: { active: [{ stage: 'review', label: 'reviewing 1 file (general, edge-cases, integration)' }] },
     });
     expect(reply.content[0]?.text).toContain('Confidence  5/5  nothing blocking');
     expect(reply.content[0]?.text).not.toContain('\u001b');
@@ -478,8 +488,8 @@ describe('secondlook Pi tool and lifecycle', () => {
         }),
     });
 
-    const first = runTool({ base: 'main' });
-    const second = runTool({ base: 'main' });
+    const first = runTool({ base: 'main', quick: true });
+    const second = runTool({ base: 'main', quick: true });
     await vi.waitFor(() => expect(resolvers).toHaveLength(2));
 
     // Finish the second (top) run while the first is still running: widget should re-mount for run 1, not clear.
@@ -510,7 +520,7 @@ describe('secondlook Pi tool and lifecycle', () => {
     expect(widgets).toHaveLength(0);
     expect(status).toHaveLength(0);
 
-    const pending = runTool({ base: 'main' });
+    const pending = runTool({ base: 'main', quick: true });
     await vi.advanceTimersByTimeAsync(150);
     const beforeShutdown = renderRequests();
     expect(beforeShutdown).toBeGreaterThan(0);

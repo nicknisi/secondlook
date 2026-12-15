@@ -79,6 +79,7 @@ To pick a specific backend, compare against another base, or run without the TUI
 ```bash
 sl review --backend anthropic # force direct Anthropic API (or claude, codex, openai, pi)
 sl review --base main     # run an incremental review against main
+sl review --quick         # use one logic reviewer instead of three, still verifying blockers
 sl review --fresh         # ignore file cache and re-review everything
 sl --plain                # print plain terminal output instead of the TUI
 ```

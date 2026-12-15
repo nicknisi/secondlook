@@ -33,6 +33,7 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 | `--base <ref>` | `origin/HEAD` | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
 | `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
 | `--inline` | off | Shorthand for `--post inline`. |
+| `--quick` | off | Run one general logic reviewer per batch instead of three. Blocker verification and requested notes are unchanged. |
 | `--fresh` | off | Ignore cached unchanged files from saved state and re-review every file from scratch. |
 | `--backend <name>` | `SECONDLOOK_BACKEND`, saved default, or `auto` | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. `auto` checks installed CLIs (`pi`, `claude`, `codex`) then `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` / `OPENAI_BASE_URL`. |
 | `--model <id>` | `SECONDLOOK_MODEL`, saved model for the backend, or backend default | Applies to every review session. Interactive Pi reviews need a model. Changing the backend does not transfer a saved model to the new backend. |

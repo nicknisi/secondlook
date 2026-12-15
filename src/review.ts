@@ -12,24 +12,35 @@ const GENERAL: Lens = {
     'Find defects this change introduces: wrong behavior, callers it breaks, races, lost error handling, data loss, security holes, and tests that would still pass with the change broken. Leave out style, naming, and anything a linter or type checker reports.',
 };
 
+const SPECIALISTS: Lens[] = [
+  {
+    name: 'edge-cases',
+    instructions:
+      'Trace boundary inputs and failure paths through the changed code. Look for defects introduced by empty or unexpected values, partial failure, retries, cancellation, and concurrent operations. Report only reachable cases and name the input or sequence that triggers each one.',
+  },
+  {
+    name: 'integration',
+    instructions:
+      'Trace changed contracts across callers, consumers, and tests. Find regressions this change introduces when existing code depends on the old behavior. Name the affected caller or workflow and what breaks. Flag a test gap only when you can explain the regression it would miss.',
+  },
+];
+
 const NOTE = {
   syntax:
     'syntax: the language or one of its libraries used against its contract or documented best practice, such as a deprecated call, an unsafe construct where a safe one exists, or an API that works here only by accident.',
   style: 'style: naming, structure or layout that does not match the code around it.',
 } as const;
 
-/**
- * The built-in review: one lens for bugs, and one for the smaller types asked for.
- * They are separate sessions so that looking for nits takes nothing from looking for bugs, and so the notes can be turned off.
- */
-function builtIn(types: readonly FindingType[]): Lens[] {
+/** Notes run separately so looking for nits takes nothing from looking for bugs. */
+function builtIn(types: readonly FindingType[], quick = false): Lens[] {
+  const logic = quick ? [GENERAL] : [GENERAL, ...SPECIALISTS];
   const small = (['syntax', 'style'] as const).filter((type) => types.includes(type));
   const notes: Lens = {
     name: 'notes',
     types: small,
     instructions: `Find smaller problems this change introduces.\n${small.map((type) => NOTE[type]).join('\n')}\nAdd "type" to each finding: ${small.map((type) => `"${type}"`).join(' or ')}. Every finding is P2. Leave out bugs and anything that breaks a rule the repository lists: another reviewer reports those. Leave out anything a formatter, linter or type checker reports.`,
   };
-  return [...(types.includes('logic') ? [GENERAL] : []), ...(small.length > 0 ? [notes] : [])];
+  return [...(types.includes('logic') ? logic : []), ...(small.length > 0 ? [notes] : [])];
 }
 
 // shortcut: an untuned default, set it from the recall eval once large diffs are measured.
@@ -314,10 +325,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   );
   const files = changed.filter((file) => !rules.get(file.path)?.ignored);
   const byPath = new Map(files.map((file) => [file.path, file]));
-  const lenses =
-    input.lenses && input.lenses.length > 0
-      ? input.lenses
-      : builtIn(input.types && input.types.length > 0 ? input.types : ['logic']);
+  const custom = input.lenses?.length ? input.lenses : undefined;
+  const lenses = custom ?? builtIn(input.types?.length ? input.types : ['logic'], input.quick);
   const asked = new Set(lenses.map((lens) => lens.name));
 
   // A file's earlier review still stands only if its hunks, its rules, the lenses and the tools are all the same.
@@ -430,12 +439,19 @@ export async function review(input: Input, host: Host): Promise<Result> {
       state: 'start',
     });
   }
+  // In quick mode the general reviewer must recheck prior specialist findings, not carry them forward unchecked.
+  let priorFindings = prior?.findings ?? [];
+  if (input.quick && !custom && asked.has(GENERAL.name)) {
+    priorFindings = priorFindings.map((finding) =>
+      SPECIALISTS.some((lens) => lens.name === finding.lens) ? { ...finding, lens: GENERAL.name } : finding,
+    );
+  }
   let reviewedUnits = 0;
   let allLensesComplete = true;
   const perUnit = await Promise.all(
     units.map(async (unit, unitIndex) => {
       const paths = new Set(unit.files.map((file) => file.path));
-      const earlier = (prior?.findings ?? []).filter((finding) => paths.has(finding.path));
+      const earlier = priorFindings.filter((finding) => paths.has(finding.path));
       const replies = await Promise.all(
         lenses.map(async (lens) => {
           // Each lens checks its own earlier findings again: a bug shown to the notes lens would come back as a note.
@@ -477,7 +493,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
           dropped.push({ finding, reason: `line ${finding.line} is not at a changed line` });
         } else {
           const kind = counts(finding) ? 'logic' : (finding.type ?? 'note');
-          const computedId = findingId(file.path, lineAnchor(file, finding.line), finding.lens, kind);
+          // Keep triage and inline markers stable if a different built-in reviewer reports the same bug.
+          const idLens = !custom && kind === 'logic' ? GENERAL.name : finding.lens;
+          const computedId = findingId(file.path, lineAnchor(file, finding.line), idLens, kind);
           // Match against unclaimed earlier findings from the same lens in strict priority order:
           // explicit `sameAs` -> code-anchored `id` -> exact line fallback (for pre-id priors).
           const eligible = (prev: Finding, idx: number): boolean =>

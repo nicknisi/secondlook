@@ -29,6 +29,7 @@ case "${SOURCE:-review}" in
     [ -z "${BACKEND:-}" ] || args+=(--backend "$BACKEND")
     [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
     [ -z "${THINKING:-}" ] || args+=(--thinking "$THINKING")
+    [ "${QUICK:-false}" != true ] || args+=(--quick)
     [ -z "${TYPES:-}" ] || args+=(--types "$TYPES")
     [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
     [ -z "${IMPACT:-}" ] || args+=(--impact "$IMPACT")

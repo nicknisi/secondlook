@@ -17,6 +17,7 @@ Pi loads `./src/pi.ts` via the `pi.extensions` entry in `package.json`. Both the
 
 ```text
 /review                                          review this branch against origin/HEAD
+/review --quick                                  use one logic reviewer instead of three
 /review main                                     compare against another base ref
 /review 42                                       review PR #42 in this repo
 /review owner/repo#42                            review a PR in another repo
@@ -63,6 +64,7 @@ The extension also registers a typed `secondlook` tool that the pi agent can cal
 | `context` | `string` | PR title + body | Stated scope for reviewers and impact Alignment. |
 | `model` | `string` | pi's default | Model id passed to review sessions. |
 | `thinking` | `string` | `'medium'` | Thinking level for review sessions. |
+| `quick` | `boolean` | `false` | Run one general logic reviewer instead of three. Still verifies blockers. |
 | `fresh` | `boolean` | `false` | Ignore cached unchanged files and re-review everything. |
 | `noTools` | `boolean` | `false` | Review from the diff alone without `read`, `grep`, or `find`. |
 | `verbose` | `boolean` | `false` | Include full second-look confirmations and syntax/style note details. |

@@ -82,6 +82,7 @@ Review options:
   --post [mode]       Post the review to the PR: summary (default, updates one sticky comment)
                       or inline (posts hunk findings as inline review threads + summary)
   --inline            Shorthand for --post inline
+  --quick             Use one general logic reviewer instead of three, still verifying blockers
   --fresh             Ignore cached unchanged files and re-review everything
   --backend <name>    Model backend: auto (default), pi, claude, codex, anthropic, or openai
                       (also via SECONDLOOK_BACKEND; auto checks CLIs then API keys)
@@ -1279,6 +1280,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       cwd: { type: 'string', short: 'C' },
       repo: { type: 'string', short: 'R' },
       branch: { type: 'boolean' },
+      quick: { type: 'boolean', default: false },
       fresh: { type: 'boolean', default: false },
       backend: { type: 'string' },
       model: { type: 'string' },
@@ -1507,6 +1509,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         {
           diff: target.diff,
           head: target.head,
+          quick: values.quick,
           types,
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
@@ -1552,6 +1555,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         ...(saved?.lastPost ? { lastPost: saved.lastPost } : {}),
         options: {
           types: [...types],
+          quick: values.quick,
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
           ...settings,
@@ -1585,6 +1589,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (useTui && deps.tui) {
     const hasReviewOptions = Boolean(
       values.fresh ||
+      values.quick ||
       values.types !== undefined ||
       values.impact !== undefined ||
       values.context !== undefined ||
@@ -1595,8 +1600,11 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       explicitState !== undefined,
     );
     // A saved PR may have moved. Re-check GitHub, the merge base and the rules first.
+    // Older branch reviews, like --quick, had only one logic reviewer.
     const initialState =
-      !id.pr && !mode.forceRun && !hasReviewOptions && saved && matchesSettings(saved) ? saved : undefined;
+      !id.pr && !mode.forceRun && !hasReviewOptions && saved?.options?.quick === false && matchesSettings(saved)
+        ? saved
+        : undefined;
     let initialStaleness: Staleness | undefined;
     let initialPr: PrTarget | undefined = initialState?.target.pr;
     let initialCanPost = Boolean(initialState?.target.kind === 'pr' && initialPr);

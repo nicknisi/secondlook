@@ -52,6 +52,7 @@ const FLAG_COMPLETIONS: readonly CompletionOption[] = [
   { label: '--inline', insert: '--inline', description: 'Shorthand for --post inline' },
   { label: '--impact', insert: '--impact ', description: 'Score impact 1-5: signals or model' },
   { label: '--types', insert: '--types ', description: 'Finding types: logic, syntax, style, or all' },
+  { label: '--quick', insert: '--quick', description: 'Use one logic reviewer instead of three' },
   { label: '--fresh', insert: '--fresh', description: 'Skip cached files and re-review everything' },
   { label: '--verbose', insert: '--verbose', description: 'Include full second-look confirmations and notes' },
   { label: '--model', insert: '--model ', description: 'Model id for review sessions' },
@@ -140,6 +141,7 @@ interface ToolParams {
   context?: string;
   model?: string;
   thinking?: string;
+  quick?: boolean;
   fresh?: boolean;
   noTools?: boolean;
   verbose?: boolean;
@@ -179,6 +181,10 @@ const TOOL_PARAMETERS = {
     },
     model: { type: 'string', description: 'Model id passed to pi review sessions.' },
     thinking: { type: 'string', description: 'Thinking level for review sessions (default: medium).' },
+    quick: {
+      type: 'boolean',
+      description: 'Use one general logic reviewer instead of three. Still verifies blockers.',
+    },
     fresh: { type: 'boolean', description: 'Ignore cached unchanged files and re-review everything.' },
     noTools: { type: 'boolean', description: 'Review from the diff alone without read/grep/find tools.' },
     verbose: { type: 'boolean', description: 'Include full second-look confirmations and syntax/style note details.' },
@@ -650,6 +656,7 @@ function summarizeCallArgs(args: ToolParams): string {
   if (args.post && args.post !== 'none') parts.push(`--post=${oneLine(String(args.post))}`);
   if (args.impact) parts.push(`--impact=${oneLine(String(args.impact))}`);
   if (args.types) parts.push(`--types=${oneLine(String(args.types))}`);
+  if (args.quick && !args.threads) parts.push('--quick');
   if (args.fresh) parts.push('--fresh');
   if (args.noTools) parts.push('--no-tools');
   if (args.verbose) parts.push('--verbose');
@@ -782,6 +789,7 @@ export function toolArgv(params: ToolParams): string[] {
   if (params.context) argv.push(`--context=${params.context}`);
   if (params.model) argv.push('--model', params.model);
   if (params.thinking) argv.push('--thinking', params.thinking);
+  if (params.quick) argv.push('--quick');
   if (params.fresh) argv.push('--fresh');
   if (params.noTools) argv.push('--no-tools');
   if (params.verbose) argv.push('--verbose');

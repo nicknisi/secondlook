@@ -30,6 +30,7 @@ export interface ReviewTargetMeta {
 
 export interface ReviewSavedOptions {
   types?: FindingType[];
+  quick?: boolean;
   impact?: 'signals' | 'model';
   context?: string;
   backend?: string;
