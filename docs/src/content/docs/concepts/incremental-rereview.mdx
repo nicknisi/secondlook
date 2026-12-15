@@ -15,7 +15,7 @@ Each state file stores:
 - A diff snapshot and `diffHash` for instant staleness detection (`✓ synced` vs `⚠ N files changed`)
 - Per-finding local triage (`open`, `dismissed`, `addressed`) keyed by `findingFingerprint`
 - Inline `posted` fingerprints and the `lastPost` record
-- The review options used (`types`, `impact`, `context`, `backend`, `model`, `thinking`, `noTools`)
+- The review options used (`types`, `quick`, `impact`, `context`, `backend`, `model`, `thinking`, `noTools`)
 
 ### Triage behavior across re-runs
 
@@ -45,7 +45,7 @@ Inside `Result.files`, each reviewed file stores a SHA-256 hash covering:
 3. **The active lenses** (names, instructions, and types).
 4. **The host tools** granted to sessions (`read`, `grep`, `find`, `ast_search`).
 
-If any of those four inputs change for a file, that file is reviewed fresh.
+If any of those four inputs change for a file, that file is reviewed fresh. Switching between the default review and `--quick` changes the logic reviewers, so a quick pass cannot satisfy a default review. In quick mode, the general reviewer rechecks earlier findings from both specialist reviewers.
 
 ## How earlier findings are handled
 

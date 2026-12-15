@@ -58,7 +58,8 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | --- | --- | --- | --- |
 | `diff` | `string` | required | Unified diff to review. Throws if no files are present. |
 | `head` | `string` | required | Head commit SHA copied into `Result.head`. |
-| `lenses` | `readonly Lens[]` | built-in | Custom review lenses. Overrides `types` when non-empty. |
+| `lenses` | `readonly Lens[]` | built-in | Custom review lenses. Overrides `types` and `quick` when non-empty. |
+| `quick` | `boolean` | `false` | Run only `general` for logic instead of `general`, `edge-cases`, and `integration`. Notes and blocker verification are unchanged. |
 | `types` | `readonly FindingType[]` | `['logic']` | Built-in finding types (`'logic'`, `'syntax'`, `'style'`). Ignored when `lenses` is supplied. |
 | `prior` | `Result` | none | Previous `Result` for incremental re-review. |
 | `impact` | `'signals' \| 'model'` | none | Optional impact level calculation. |

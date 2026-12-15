@@ -133,8 +133,10 @@ export interface Input {
   /** `git -c core.quotePath=false diff <base>..<head>`, with the default a/ and b/ prefixes. */
   diff: string;
   head: string;
-  /** Defaults to the built-in review: one lens for bugs, and one for syntax and style notes. */
+  /** Non-empty custom lenses replace the built-in reviewers. */
   lenses?: readonly Lens[];
+  /** Use one general logic reviewer instead of three. Does not affect custom lenses or notes. */
+  quick?: boolean;
   /** What the built-in review looks for. Defaults to `['logic']`. Not used when `lenses` is given. */
   types?: readonly FindingType[];
   /** The last Result for this change, to review only what moved since. */

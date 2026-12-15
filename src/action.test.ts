@@ -83,6 +83,7 @@ exit "\${FAKE_STATUS:-0}"
     expect(calls.at(-1)).toContain('gh api -X POST repos/someone/repo/issues/7/comments');
     const body = await posted;
     expect(body.startsWith('<!-- secondlook -->\n## Confidence Score: 3/5')).toBe(true);
+    expect(body).not.toContain('--quick');
     expect(body).toContain(`args: --base abc123 --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
   });
 
@@ -113,13 +114,14 @@ exit "\${FAKE_STATUS:-0}"
     const { posted } = run({
       MODEL: 'some/model',
       THINKING: 'high',
+      QUICK: 'true',
       TYPES: 'all',
       IMPACT: 'signals',
       PR_TITLE: 'Dev preview prototype',
     });
     const body = await posted;
     expect(body).toContain(
-      '--model some/model --thinking high --types all --impact signals --context=Dev preview prototype',
+      '--model some/model --thinking high --quick --types all --impact signals --context=Dev preview prototype',
     );
   });
 

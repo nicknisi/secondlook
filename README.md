@@ -6,7 +6,7 @@
 
 Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
 
-secondlook reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass to verify every blocking finding against the actual code, and computes a deterministic 1 to 5 score. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+By default, three independent reviewers check each batch of changes in parallel for correctness, edge cases, and integration problems. secondlook combines their findings, verifies blockers against the code, and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
@@ -53,6 +53,7 @@ sl -R owner/repo                # works outside Git
 
 sl --branch                     # resume or start a branch review
 sl review                       # run an incremental branch review now
+sl review --quick               # use one logic reviewer instead of three
 sl 42                           # skip the dashboard
 sl owner/repo#42 --backend claude --model sonnet  # one run only
 sl https://github.com/owner/repo/pull/42

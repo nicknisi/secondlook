@@ -50,7 +50,7 @@ function fake(
 }
 
 /** The review with only the bug lens, as most of these tests are about what happens to a finding after a lens reports it. */
-const bugs: typeof review = (input, host) => review({ types: ['logic'], ...input }, host);
+const bugs: typeof review = (input, host) => review({ types: ['logic'], quick: true, ...input }, host);
 
 describe('review', () => {
   it('scores a clean change 5 and says what it covered', async () => {
@@ -269,7 +269,7 @@ describe('review', () => {
       general: { findings: [p1('src/a.ts', 11)] },
       verify: { verdicts: [{ n: 1, keep: true, why: 'lines 10-12 prove it' }] },
     };
-    const before = (): Promise<Result> => review({ diff: A + B, head: 'one' }, fake(blocker).host);
+    const before = (): Promise<Result> => bugs({ diff: A + B, head: 'one' }, fake(blocker).host);
     const moved = A + B.replace('y = 2', 'y = 3');
 
     it('is reviewed again, so a fix made in the other file clears its finding', async () => {
@@ -347,7 +347,7 @@ describe('review', () => {
 
     it('keeps a finding the reviewer let go when the second look at another one fails', async () => {
       const two = { ...blocker, general: { findings: [p1('src/a.ts', 11, 'First'), p1('src/a.ts', 12, 'Second')] } };
-      const first = await review(
+      const first = await bugs(
         { diff: A + B, head: 'one' },
         fake({ ...two, verify: { verdicts: [1, 2].map((n) => ({ n, keep: true, why: 'proven' })) } }).host,
       );
@@ -460,17 +460,54 @@ describe('review', () => {
     it('defaults to logic only so syntax and style notes are opt-in', async () => {
       const { host, calls } = fake({ notes: { findings: [note('style')] } });
       const result = await review({ diff: A, head: 'abc' }, host);
-      expect(calls.map((call) => call.lens)).toEqual(['general']);
+      expect(calls.map((call) => call.lens)).toEqual(['general', 'edge-cases', 'integration']);
       expect(result.findings).toEqual([]);
       expect(result.score).toBe(5);
     });
 
-    it('runs a lens for bugs and one for syntax and style when asked, and only the bugs lower the score', async () => {
+    it('combines independent logic reviews before verifying each blocker once', async () => {
+      const { host, calls } = fake({
+        general: { findings: [p1('src/a.ts', 11)] },
+        'edge-cases': { findings: [p1('src/a.ts', 11), p1('src/a.ts', 12, 'Race')] },
+        integration: { findings: [p1('src/b.ts', 2, 'Broken export')] },
+        verify: { verdicts: [1, 2, 3].map((n) => ({ n, keep: true, why: 'confirmed' })) },
+      });
+      const result = await review({ diff: A + B, head: 'one' }, host);
+      expect(calls.map((call) => call.lens)).toEqual(['general', 'edge-cases', 'integration', 'verify']);
+      expect(new Set(calls.slice(0, 3).map((call) => call.prompt)).size).toBe(3);
+      expect(calls[3]?.prompt.match(/\[P1\]/g)).toHaveLength(3);
+      expect(result.findings).toMatchObject([
+        { lens: 'general', check: 'confirmed' },
+        { lens: 'edge-cases', check: 'confirmed' },
+        { lens: 'integration', check: 'confirmed' },
+      ]);
+      expect(result.score).toBe(2);
+      expect(result.usage.runs).toBe(4);
+    });
+
+    it('rechecks specialist findings in quick mode and never reuses a quick pass as a deep review', async () => {
+      const input = { diff: A, head: 'one' };
+      const issue = { ...p1('src/a.ts', 11, 'Boundary error'), priority: 'P2' };
+      const deep = await review(input, fake({ 'edge-cases': { findings: [issue] } }).host);
+      const quickRun = fake({});
+      const quick = await review({ ...input, prior: deep, quick: true }, quickRun.host);
+      expect(quickRun.calls.map((call) => call.lens)).toEqual(['general']);
+      expect(quickRun.calls[0]?.prompt).toContain('Boundary error');
+      expect(quick.findings).toEqual([]);
+      const again = await review({ ...input, prior: quick }, fake({ general: { findings: [issue] } }).host);
+      expect(again.usage.runs).toBe(3);
+      expect(again.findings[0]?.id).toBe(deep.findings[0]?.id);
+      const cached = await review({ ...input, prior: again }, fake({}).host);
+      expect(cached.usage.runs).toBe(0);
+      expect(cached.findings).toEqual(again.findings);
+    });
+
+    it('adds one syntax and style reviewer when asked, and only the bugs lower the score', async () => {
       const { host, calls } = fake({ notes: { findings: [note('syntax', 10), note('style', 11), note('style', 12)] } });
       const result = await review({ diff: A, head: 'abc', types: ALL }, host);
-      expect(calls.map((call) => call.lens)).toEqual(['general', 'notes']);
-      expect(calls[1]?.prompt).toContain('syntax: the language or one of its libraries');
-      expect(calls[1]?.prompt).toContain('style: naming, structure or layout');
+      expect(calls.map((call) => call.lens)).toEqual(['general', 'edge-cases', 'integration', 'notes']);
+      expect(calls[3]?.prompt).toContain('syntax: the language or one of its libraries');
+      expect(calls[3]?.prompt).toContain('style: naming, structure or layout');
       expect(result.findings.map((finding) => finding.type)).toEqual(['syntax', 'style', 'style']);
       // Three P2 bugs would make this a 4.
       expect(result.score).toBe(5);
@@ -580,7 +617,7 @@ describe('review', () => {
       expect(call.prompt).toContain('From AGENTS.md:\nRun pnpm test before you commit.');
       expect(call.prompt).toContain('that is for the author of the change and not for you');
     }
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(4);
     expect(result.sources).toEqual(['AGENTS.md']);
   });
 

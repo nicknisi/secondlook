@@ -19,11 +19,13 @@ Every secondlook run goes through five deterministic stages. Model sessions do t
 
 ## Finding types and lenses
 
-By default, secondlook looks only for `logic` defects so looking for style nits never dilutes bug hunting. You can opt into `syntax` and `style` notes with `--types` (or `Input.types`).
+By default, three independent reviewers check each uncached unit of the diff in parallel. The general reviewer checks correctness, the edge-case reviewer traces failure paths and concurrency, and the integration reviewer checks callers and tests. They use the same model and repository rules. secondlook combines their findings before asking one verifier per unit to check the blockers, if any.
 
-| Type | What it covers | Built-in lens | Counts in score |
+For a lower-cost run, use `sl review --quick` (or `Input.quick: true`) to run only the general logic reviewer. Both modes verify blockers and produce one score. Syntax and style notes are opt-in with `--types` (or `Input.types`).
+
+| Type | What it covers | Built-in lenses | Counts in score |
 | --- | --- | --- | --- |
-| `logic` | Wrong behavior, broken callers, races, lost error handling, data loss, security holes, weak tests, and repository rule violations. | `general` | Yes |
+| `logic` | Wrong behavior, broken callers, races, lost error handling, data loss, security holes, weak tests, and repository rule violations. | `general`, `edge-cases`, `integration` | Yes |
 | `syntax` | Language or library misuse against documented contracts (deprecated calls, unsafe constructs where safe ones exist, APIs working by accident). | `notes` | No |
 | `style` | Naming, structure, or layout that does not match surrounding code. | `notes` | No |
 
@@ -31,7 +33,7 @@ When `syntax` or `style` is requested, secondlook runs one additional `notes` se
 
 ### Custom lenses (library)
 
-When using the TypeScript library, you can pass custom `lenses` in `Input` to override the built-in `general` / `notes` split. Each lens declares a `name`, `instructions`, and optional allowed `types` (defaulting to `['logic']`).
+When using the TypeScript library, you can pass custom `lenses` in `Input` to replace the built-in reviewers regardless of `quick` or `types`. Each lens declares a `name`, `instructions`, and optional allowed `types` (defaulting to `['logic']`).
 
 ## Priority levels
 
