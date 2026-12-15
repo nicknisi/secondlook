@@ -23,7 +23,7 @@ By default, three independent reviewers check each batch of changes in parallel 
 ```bash
 npm install -g @nicknisi/secondlook     # standalone CLI (secondlook / sl)
 mise use -g npm:@nicknisi/secondlook    # or via mise
-pi install npm:@nicknisi/secondlook     # /review command + secondlook tool in pi
+pi install npm:@nicknisi/secondlook     # /review, /high-five, and the secondlook tool in pi
 ```
 
 ## Backends (auto-detected)
@@ -121,7 +121,7 @@ secondlook reads existing repo guidance from the **base commit** only. See the f
 
 - **[CLI & Stateful TUI](https://secondlook.nisi.sh/guides/cli-and-tui/):** `secondlook` (or `sl`) with saved branch and PR reviews, two-pane keyboard TUI, incremental re-review, and zero-model `status` / `fix` / `post` subcommands.
 - **[GitHub Action](https://secondlook.nisi.sh/guides/github-action/):** Automated inline PR threads or sticky summary comments on `ubuntu-latest` (direct API keys) or self-hosted runners, plus zero-model CodeRabbit thread scoring.
-- **[Pi Integration](https://secondlook.nisi.sh/guides/pi-integration/):** `/review` and the typed `secondlook` tool inside [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent).
+- **[Pi Integration](https://secondlook.nisi.sh/guides/pi-integration/):** Use `/review` for a read-only review or `/high-five` to have [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) fix, test, and re-review local changes until 5/5 (up to five reviews).
 - **[TypeScript Library](https://secondlook.nisi.sh/reference/library/):** `import { review } from '@nicknisi/secondlook'` as a host-free engine with zero CLI, git, or disk imports.
 
 ## Documentation

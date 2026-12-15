@@ -1,11 +1,11 @@
 ---
 title: Pi Integration
-description: Run /review or let your pi coding agent invoke the secondlook tool directly.
+description: Use /review for a read-only review or /high-five to fix, test, and re-review local changes in pi.
 ---
 
 import PiSessionMock from '../../../components/PiSessionMock.astro';
 
-Install secondlook as a pi package to add both the `/review` slash command and the `secondlook` agent tool:
+Install secondlook as a pi package to add `/review`, `/high-five`, and the `secondlook` agent tool:
 
 ```bash
 pi install npm:@nicknisi/secondlook
@@ -47,6 +47,19 @@ The command tokenizer respects single quotes, double quotes, and backslash escap
 - **Branded cards + clean transcript handoff:** In pi's TUI, results render as compact, expandable score cards (reactive mascot, score badge, findings, and `ctrl+o` to expand). The underlying message content remains plain ANSI-free text (`triggerTurn: false`) so your next prompt can simply be `"fix the P1"`.
 
 <PiSessionMock />
+
+## Fix local findings with `/high-five`
+
+```text
+/high-five          review and fix the working tree against origin/HEAD
+/high-five main     use main as the base instead
+```
+
+Unlike `/review`, **`/high-five` asks your pi agent to edit files**. It's a prompt template that uses the `secondlook` tool. If the score is below 5/5, the agent checks the findings against the code, fixes confirmed logic issues, runs tests, and reviews the updated diff. It leaves fixes local without staging, committing, pushing, or posting to GitHub.
+
+Each review can cost money. The prompt asks the agent to stop at 5/5 or after five reviews total, and to stop sooner if the review is incomplete or it can't make safe progress. A [5/5 score](/concepts/scoring-and-impact/) can still include one P2 finding.
+
+Use a local checkout, not a PR number or URL. Only tracked changes are reviewed. Stage any new files you want included before running the command.
 
 ## The `secondlook` tool
 
