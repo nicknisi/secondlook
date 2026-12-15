@@ -21,6 +21,7 @@
   },
   "files": [
     "dist",
+    "prompts",
     "src",
     "!src/**/*.test.ts",
     "action.yml",
@@ -79,6 +80,9 @@
   "pi": {
     "extensions": [
       "./src/pi.ts"
+    ],
+    "prompts": [
+      "./prompts/high-five.md"
     ]
   }
 }
