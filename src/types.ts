@@ -63,6 +63,8 @@ export interface Finding {
   line: number;
   title: string;
   why: string;
+  /** Suggested repair, not evidence for verification. Older results may not include one. */
+  fix?: string;
   lens: string;
   /** What the second look said about a P0 or P1, whether it kept or downgraded it. */
   check?: string;

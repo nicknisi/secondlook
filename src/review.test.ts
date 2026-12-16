@@ -73,6 +73,47 @@ describe('review', () => {
     expect(calls[0]?.prompt).toContain('read-only tools: read');
   });
 
+  it('adapts built-in logic reviews without adding calls or overriding custom lenses', async () => {
+    const { host, calls } = fake({});
+    await review({ diff: A, head: 'abc', types: ['logic', 'style'] }, host);
+    expect(calls.map((call) => call.lens)).toEqual(['general', 'edge-cases', 'integration', 'notes']);
+    for (const { prompt } of calls.slice(0, 3)) {
+      for (const check of ['serialization', 'generator', 'transitive', 'root cause', 'observable behavior']) {
+        expect(prompt).toContain(check);
+      }
+    }
+    await review({ diff: A, head: 'abc', lenses: [{ name: 'custom', instructions: 'Check my rule.' }] }, host);
+    expect(calls[3]?.prompt).not.toContain('Generated output:');
+    expect(calls[4]?.prompt).not.toContain('Generated output:');
+    expect(calls[4]?.prompt).toContain('Check my rule.');
+  });
+
+  it('keeps a suggested fix with the evidence without using it as a verdict', async () => {
+    const { host, calls } = fake({
+      general: { findings: [{ ...p1('src/a.ts', 11), fix: '  Restore the previous default.  ' }] },
+      verify: { verdicts: [{ n: 1, keep: false, why: 'preview only' }] },
+    });
+    const result = await bugs({ diff: A, head: 'abc' }, host);
+    expect(calls[0]?.prompt).toContain('Generated output:');
+    expect(calls[0]?.prompt).toContain('"fix"');
+    expect(calls[0]?.schema).toMatchObject({
+      properties: { findings: { items: { required: expect.arrayContaining(['fix']) } } },
+    });
+    expect(result.findings[0]).toMatchObject({
+      why: 'read the caller',
+      fix: 'Restore the previous default.',
+      priority: 'P2',
+      check: 'preview only',
+    });
+    expect(calls[1]?.lens).toBe('verify');
+    expect(calls[1]?.prompt).toContain('read the caller');
+    expect(calls[1]?.prompt).not.toContain('Restore the previous default.');
+    const next = fake({});
+    await bugs({ diff: A.replace('b = 2', 'b = 3'), head: 'def', prior: result }, next.host);
+    expect(next.calls[0]?.prompt).toContain('read the caller');
+    expect(next.calls[0]?.prompt).not.toContain('Restore the previous default.');
+  });
+
   it('keeps a blocker the second look confirms', async () => {
     const { host, calls } = fake({
       general: { findings: [p1('src/a.ts', 11)] },

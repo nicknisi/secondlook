@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { findingFingerprint } from './format.js';
+import { findingDetail, findingFingerprint, toComment, toInlineBody, toText } from './format.js';
 import {
   branchStateKey,
   diffHashOf,
@@ -193,11 +193,17 @@ describe('triage, ordering, and post tracking', () => {
 
 describe('formatFixPrompt and formatRelativeAge', () => {
   it('formats a clean fix prompt and strips control characters from untrusted model text', () => {
-    const dirty: Finding = { ...F1, title: 'Bad\u001b[31m title\nline', why: 'Because\u0007 reasons' };
+    const dirty: Finding = {
+      ...F1,
+      title: 'Bad\u001b[31m title\nline',
+      why: 'Because\u0007 reasons',
+      fix: 'Drain\nfirst.\u0007',
+    };
     const prompt = formatFixPrompt([dirty], { targetLabel: 'feat/tui', prLabel: 'o/r#7' });
     expect(prompt).toContain('feat/tui / PR o/r#7');
     expect(prompt).toContain('1. [P1] src/a.ts:2 - Bad[31m title line');
     expect(prompt).toContain('Why: Because reasons');
+    expect(prompt).toContain('Suggested fix: Drain first.');
     expect(prompt).toContain('Second look: Verified on line 2.');
     expect(prompt).not.toContain('\u001b');
     expect(prompt).not.toContain('\u0007');
@@ -213,6 +219,28 @@ describe('formatFixPrompt and formatRelativeAge', () => {
 });
 
 describe('fileStateStore', () => {
+  it('keeps the findings but omits malformed saved suggestions from prompts and review output', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
+    const state = sampleState();
+    const findings = [
+      { ...F1, fix: true },
+      { ...F2, fix: {} },
+      { ...F3, fix: '  ' },
+    ];
+    await writeFile(join(tempDir, 'review.json'), JSON.stringify({ ...state, result: { ...state.result, findings } }));
+
+    const saved = await fileStateStore(tempDir).load('review');
+    expect(saved).toBeDefined();
+    const result = saved!.result;
+    expect(formatFixPrompt(result.findings)).toBe(formatFixPrompt(state.result.findings));
+    expect(result.findings.map(findingDetail)).toEqual(state.result.findings.map((finding) => finding.why));
+    expect(toText(result, { verbose: true })).toBe(toText(state.result, { verbose: true }));
+    expect(toComment(result)).toBe(toComment(state.result));
+    for (const [index, finding] of result.findings.entries()) {
+      expect(toInlineBody(finding)).toBe(toInlineBody(state.result.findings[index]!));
+    }
+  });
+
   it('persists, reloads, removes state atomically and throws on corrupt files instead of returning undefined', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
     const store = fileStateStore(tempDir);
