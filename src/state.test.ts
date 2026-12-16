@@ -193,11 +193,17 @@ describe('triage, ordering, and post tracking', () => {
 
 describe('formatFixPrompt and formatRelativeAge', () => {
   it('formats a clean fix prompt and strips control characters from untrusted model text', () => {
-    const dirty: Finding = { ...F1, title: 'Bad\u001b[31m title\nline', why: 'Because\u0007 reasons' };
+    const dirty: Finding = {
+      ...F1,
+      title: 'Bad\u001b[31m title\nline',
+      why: 'Because\u0007 reasons',
+      fix: 'Drain\nfirst.\u0007',
+    };
     const prompt = formatFixPrompt([dirty], { targetLabel: 'feat/tui', prLabel: 'o/r#7' });
     expect(prompt).toContain('feat/tui / PR o/r#7');
     expect(prompt).toContain('1. [P1] src/a.ts:2 - Bad[31m title line');
     expect(prompt).toContain('Why: Because reasons');
+    expect(prompt).toContain('Suggested fix: Drain first.');
     expect(prompt).toContain('Second look: Verified on line 2.');
     expect(prompt).not.toContain('\u001b');
     expect(prompt).not.toContain('\u0007');

@@ -6,6 +6,14 @@ import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
 import type { Finding, FindingType, Host, Impact, Input, Lens, Priority, Result, Tool } from './types.js';
 
+const CHANGE_GUIDE = `First identify what each part of the diff changes. Apply the relevant checks within your focus, including for mixed changes:
+- SDK or public API: check existing callers, defaults, serialization and error shapes for compatibility.
+- Generated output: check the generator, schema or template when available. Suggest fixes at the source, not hand edits.
+- Dependency updates: check version constraints, transitive changes and runtime compatibility.
+- Bug fixes: trace the root cause and neighboring paths. Would the regression test fail before the fix?
+- Refactors: check that observable behavior, including failure paths and side effects, stays the same.
+Use the code as evidence. A category is not a finding or a reason to skip a defect.`;
+
 const GENERAL: Lens = {
   name: 'general',
   instructions:
@@ -33,7 +41,10 @@ const NOTE = {
 
 /** Notes run separately so looking for nits takes nothing from looking for bugs. */
 function builtIn(types: readonly FindingType[], quick = false): Lens[] {
-  const logic = quick ? [GENERAL] : [GENERAL, ...SPECIALISTS];
+  const logic = (quick ? [GENERAL] : [GENERAL, ...SPECIALISTS]).map((lens) => ({
+    ...lens,
+    instructions: `${lens.instructions}\n\n${CHANGE_GUIDE}`,
+  }));
   const small = (['syntax', 'style'] as const).filter((type) => types.includes(type));
   const notes: Lens = {
     name: 'notes',
@@ -57,7 +68,7 @@ const FINDINGS_SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        required: ['priority', 'path', 'line', 'title', 'why'],
+        required: ['priority', 'path', 'line', 'title', 'why', 'fix'],
         properties: {
           priority: { enum: ['P0', 'P1', 'P2'] },
           type: { enum: ['logic', 'syntax', 'style'] },
@@ -65,6 +76,7 @@ const FINDINGS_SCHEMA = {
           line: { type: 'integer' },
           title: { type: 'string' },
           why: { type: 'string' },
+          fix: { type: 'string' },
           sameAs: { type: 'string' },
         },
       },
@@ -214,9 +226,9 @@ function lensPrompt(
       `An earlier review of this change reported the findings below. The change has moved since. Check each one against the code as it is now, and report it again, with its current line, unless it no longer holds. If a finding is the same issue as an earlier one, include "sameAs" set to its id and keep its title unless the issue itself changed.\n${listed(earlier, true)}`,
     'Report only problems you can point to. Each diff line is prefixed with [OLD:n], [NEW:n] or [OLD:n,NEW:m]. Each finding needs the file path and a NEW line number copied from those tags, at or next to a changed line (for a deleted file, use an OLD line number).',
     "Priority: P0 is data loss, a reachable security hole, or an outage. P1 is a concrete defect that breaks real behavior within the change's stated scope, or a violation of an explicit merge-blocking repository rule. P2 is worth fixing but should not block: minor edge cases, test-tightening suggestions, UI/component/style conventions from general guidelines, or caveats limited to dev-only/preview scaffolding.",
-    'Keep "why" concise: 1 to 3 short sentences naming the exact file/line and what breaks.',
+    'Keep "why" concise: 1 to 3 short sentences naming the exact file/line and what breaks. In "fix", suggest the smallest concrete correction supported by that evidence. Do not invent APIs or edit files.',
     fenceFor(goal),
-    'Reply with JSON only, in this shape. An empty list is a valid answer.\n{"findings":[{"priority":"P1","path":"src/file.ts","line":42,"title":"short name of the problem","why":"1 to 3 short sentences: what breaks and what you read to confirm it"}]}',
+    'Reply with JSON only, in this shape. An empty list is a valid answer.\n{"findings":[{"priority":"P1","path":"src/file.ts","line":42,"title":"short name of the problem","why":"what breaks and what you read to confirm it","fix":"one actionable correction"}]}',
     goal && `<description>\n${goal}\n</description>`,
     `<diff>\n${unit.text}\n</diff>`,
   ]
@@ -255,7 +267,7 @@ function findingsOf(text: string, lens: Lens): RawFinding[] | undefined {
   if (!Array.isArray(list)) return undefined;
   const allowed: readonly FindingType[] = lens.types && lens.types.length > 0 ? lens.types : ['logic'];
   const findings = list.filter(isRecord).map((item): RawFinding => {
-    const { priority, type, path, line, title, why, sameAs } = item;
+    const { priority, type, path, line, title, why, fix, sameAs } = item;
     // A lens reports only its own types, so a reply can't turn a bug into a note by naming another one.
     const kind = allowed.find((known) => known === type) ?? allowed[0] ?? 'logic';
     const refId = typeof sameAs === 'string' && sameAs.trim() ? sameAs.trim().toLowerCase() : undefined;
@@ -267,6 +279,7 @@ function findingsOf(text: string, lens: Lens): RawFinding[] | undefined {
       line: lineOf(line),
       title: typeof title === 'string' && title.trim() ? title.trim() : '(untitled)',
       why: typeof why === 'string' ? why : '',
+      ...(typeof fix === 'string' && fix.trim() ? { fix: fix.trim() } : {}),
       lens: lens.name,
       ...(refId ? { sameAs: refId } : {}),
     };
@@ -330,7 +343,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const asked = new Set(lenses.map((lens) => lens.name));
 
   // A file's earlier review still stands only if its hunks, its rules, the lenses and the tools are all the same.
-  const setup = JSON.stringify([lenses, host.tools]);
+  const setup = JSON.stringify([lenses, host.tools, FINDINGS_SCHEMA]);
   const keys = new Map(
     files.map((file) => [
       file.path,

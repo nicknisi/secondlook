@@ -11,6 +11,10 @@ const capital = (text: string): string => text.replace(/^./, (first) => first.to
 
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
 
+export function findingDetail(finding: Finding): string {
+  return finding.fix ? `${finding.why} Fix: ${finding.fix}`.trim() : finding.why;
+}
+
 const NOTES = 'on syntax and style, not counted in the score';
 
 export interface TextOptions {
@@ -172,7 +176,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
         : '';
     lines.push(`  ${badge}  ${where}${tag}`);
     lines.push(...wrap(oneLine(finding.title), width, '      ').map((line) => style(color, ANSI.bold, line)));
-    const why = oneLine(finding.why);
+    const why = oneLine(findingDetail(finding));
     if (why) lines.push(...wrap(why, width, '      '));
     // Show second-look reasoning when it downgraded a blocker, or when --verbose is asked for (keeps confirmed findings concise).
     if (finding.check && (finding.was || verbose)) {
@@ -192,7 +196,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
       const kind = oneLine(note.type ?? '').padEnd(6);
       lines.push(`  ${style(color, ANSI.cyan, kind)}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`);
       if (verbose) {
-        const why = oneLine(note.why);
+        const why = oneLine(findingDetail(note));
         if (why) lines.push(...wrap(why, width, '          ').map((line) => style(color, ANSI.dim, line)));
       }
     }
@@ -271,7 +275,7 @@ export function toInlineBody(finding: Finding, options: CommentOptions = {}): st
   const tag = finding.was ? ` (was ${finding.was})` : finding.check ? ' `[verified]`' : '';
   const typeTag = !counts(finding) && finding.type ? ` (${cell(finding.type)})` : '';
   const parts = [`${inlineMarker(finding)}\n${priority}${typeTag}${tag} **${cell(finding.title)}**`];
-  const why = cell(finding.why);
+  const why = cell(findingDetail(finding));
   if (why) parts.push(why);
   if (finding.check && (finding.was || verbose)) parts.push(`_Second look:_ ${cell(finding.check)}`);
   return parts.join('\n\n');
@@ -310,7 +314,7 @@ function findingsTable(findings: readonly Finding[], verbose: boolean): string {
     const priority = finding.priority === 'P2' ? 'P2' : `**${finding.priority}**`;
     const tag = finding.was ? ` (was ${finding.was})` : finding.check ? ' `[verified]`' : '';
     const check = finding.check && (finding.was || verbose) ? `<br>Second look: ${cell(finding.check)}` : '';
-    return `| ${priority} | ${cell(finding.path)}:${finding.line} | **${cell(finding.title)}**${tag}<br>${cell(finding.why)}${check} |`;
+    return `| ${priority} | ${cell(finding.path)}:${finding.line} | **${cell(finding.title)}**${tag}<br>${cell(findingDetail(finding))}${check} |`;
   });
   return ['| | Where | Finding |', '| --- | --- | --- |', ...rows].join('\n');
 }
@@ -320,7 +324,7 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
   if (notes.length > 0) {
     const items = ordered(notes).map(
       (note) =>
-        `- ${cell(note.type ?? '')}: ${cell(note.path)}:${note.line} **${cell(note.title)}**<br>${cell(note.why)}`,
+        `- ${cell(note.type ?? '')}: ${cell(note.path)}:${note.line} **${cell(note.title)}**<br>${cell(findingDetail(note))}`,
     );
     parts.push(
       `<details><summary>${plural(notes.length, 'note')} ${NOTES}</summary>\n\n${items.join('\n')}\n\n</details>`,

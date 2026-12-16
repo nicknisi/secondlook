@@ -1,5 +1,5 @@
 import { diffSnippet, parseDiff, type ChangedFile } from './diff.js';
-import { findingFingerprint } from './format.js';
+import { findingDetail, findingFingerprint } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { counts } from './score.js';
 import {
@@ -748,7 +748,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const where = `${oneLine(finding.path)}:${finding.line}`;
     out.push(`  ${fg(C.sky, clip(where, contentW), false, '36')}`);
 
-    const why = oneLine(finding.why);
+    const why = oneLine(findingDetail(finding));
     if (why) {
       out.push('');
       for (const line of wrapPlain(why, contentW)) {

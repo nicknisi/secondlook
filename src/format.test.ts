@@ -184,6 +184,17 @@ describe('toComment', () => {
     expect(inline).not.toContain('Second look:');
   });
 
+  it('shows suggested fixes with the same escaping as finding evidence', () => {
+    const item = finding({ fix: 'Drain <b>before</b> clearing @all.' });
+    const sample = result({ findings: [item] });
+    expect(toText(sample, { width: 0 })).toContain('Fix: Drain <b>before</b> clearing @all.');
+    for (const body of [toInlineBody(item), toComment(sample)]) {
+      expect(body).toContain('Fix: Drain');
+      expect(body).not.toContain('<b>');
+      expect(body).not.toContain('@all');
+    }
+  });
+
   it('lists failed sessions and what was set aside', () => {
     const body = toComment(
       result({

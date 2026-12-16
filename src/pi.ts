@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { main, parsePr, realDeps, type Deps } from './cli.js';
+import { findingDetail } from './format.js';
 import type { PostResult } from './post.js';
 import { counts } from './score.js';
 import { formatElapsed } from './spinner.js';
@@ -528,7 +529,7 @@ function renderReviewLines(
     lines.push(fitLine(`  ${badge}  ${loc}  ${title}${tag}`, width));
     if (expanded) {
       const bodyW = Math.max(20, width - 6);
-      for (const row of wrapPlain(finding.why, bodyW)) {
+      for (const row of wrapPlain(findingDetail(finding), bodyW)) {
         lines.push(fitLine(`      ${theme.fg('muted', row)}`, width));
       }
       if (finding.check) {
