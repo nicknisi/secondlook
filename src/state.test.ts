@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { findingFingerprint } from './format.js';
+import { findingDetail, findingFingerprint, toComment, toInlineBody, toText } from './format.js';
 import {
   branchStateKey,
   diffHashOf,
@@ -219,7 +219,7 @@ describe('formatFixPrompt and formatRelativeAge', () => {
 });
 
 describe('fileStateStore', () => {
-  it('keeps the findings but omits malformed saved suggestions from fix prompts', async () => {
+  it('keeps the findings but omits malformed saved suggestions from prompts and review output', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
     const state = sampleState();
     const findings = [
@@ -231,7 +231,14 @@ describe('fileStateStore', () => {
 
     const saved = await fileStateStore(tempDir).load('review');
     expect(saved).toBeDefined();
-    expect(formatFixPrompt(saved!.result.findings)).toBe(formatFixPrompt(state.result.findings));
+    const result = saved!.result;
+    expect(formatFixPrompt(result.findings)).toBe(formatFixPrompt(state.result.findings));
+    expect(result.findings.map(findingDetail)).toEqual(state.result.findings.map((finding) => finding.why));
+    expect(toText(result, { verbose: true })).toBe(toText(state.result, { verbose: true }));
+    expect(toComment(result)).toBe(toComment(state.result));
+    for (const [index, finding] of result.findings.entries()) {
+      expect(toInlineBody(finding)).toBe(toInlineBody(state.result.findings[index]!));
+    }
   });
 
   it('persists, reloads, removes state atomically and throws on corrupt files instead of returning undefined', async () => {

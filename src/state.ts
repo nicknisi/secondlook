@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDiff } from './diff.js';
-import { findingFingerprint, legacyFindingFingerprint } from './format.js';
+import { findingFingerprint, legacyFindingFingerprint, suggestedFix } from './format.js';
 import type { PostMode, PostResult, PrTarget } from './post.js';
 import { counts } from './score.js';
 import type { Finding, FindingType, Result } from './types.js';
@@ -215,7 +215,7 @@ export function formatFixPrompt(
       `${index + 1}. [${kind}] ${cleanLine(finding.path)}:${finding.line} - ${cleanLine(finding.title)}`,
       `   Why: ${cleanLine(finding.why)}`,
     ];
-    const fix = typeof finding.fix === 'string' ? cleanLine(finding.fix) : '';
+    const fix = suggestedFix(finding);
     if (fix) lines.push(`   Suggested fix: ${fix}`);
     if (finding.check) lines.push(`   Second look: ${cleanLine(finding.check)}`);
     return lines.join('\n');

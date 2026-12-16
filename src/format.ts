@@ -11,8 +11,13 @@ const capital = (text: string): string => text.replace(/^./, (first) => first.to
 
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
 
+export function suggestedFix(finding: Finding): string {
+  return typeof finding.fix === 'string' ? oneLine(finding.fix) : '';
+}
+
 export function findingDetail(finding: Finding): string {
-  return finding.fix ? `${finding.why} Fix: ${finding.fix}`.trim() : finding.why;
+  const fix = suggestedFix(finding);
+  return fix ? `${finding.why} Fix: ${fix}`.trim() : finding.why;
 }
 
 const NOTES = 'on syntax and style, not counted in the score';
