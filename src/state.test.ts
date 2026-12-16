@@ -219,6 +219,21 @@ describe('formatFixPrompt and formatRelativeAge', () => {
 });
 
 describe('fileStateStore', () => {
+  it('keeps the findings but omits malformed saved suggestions from fix prompts', async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
+    const state = sampleState();
+    const findings = [
+      { ...F1, fix: true },
+      { ...F2, fix: {} },
+      { ...F3, fix: '  ' },
+    ];
+    await writeFile(join(tempDir, 'review.json'), JSON.stringify({ ...state, result: { ...state.result, findings } }));
+
+    const saved = await fileStateStore(tempDir).load('review');
+    expect(saved).toBeDefined();
+    expect(formatFixPrompt(saved!.result.findings)).toBe(formatFixPrompt(state.result.findings));
+  });
+
   it('persists, reloads, removes state atomically and throws on corrupt files instead of returning undefined', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'secondlook-state-'));
     const store = fileStateStore(tempDir);

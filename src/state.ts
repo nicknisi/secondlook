@@ -215,7 +215,8 @@ export function formatFixPrompt(
       `${index + 1}. [${kind}] ${cleanLine(finding.path)}:${finding.line} - ${cleanLine(finding.title)}`,
       `   Why: ${cleanLine(finding.why)}`,
     ];
-    if (finding.fix) lines.push(`   Suggested fix: ${cleanLine(finding.fix)}`);
+    const fix = typeof finding.fix === 'string' ? cleanLine(finding.fix) : '';
+    if (fix) lines.push(`   Suggested fix: ${fix}`);
     if (finding.check) lines.push(`   Second look: ${cleanLine(finding.check)}`);
     return lines.join('\n');
   });

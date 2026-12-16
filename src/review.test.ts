@@ -105,6 +105,8 @@ describe('review', () => {
       priority: 'P2',
       check: 'preview only',
     });
+    expect(calls[1]?.lens).toBe('verify');
+    expect(calls[1]?.prompt).toContain('read the caller');
     expect(calls[1]?.prompt).not.toContain('Restore the previous default.');
     const next = fake({});
     await bugs({ diff: A.replace('b = 2', 'b = 3'), head: 'def', prior: result }, next.host);
