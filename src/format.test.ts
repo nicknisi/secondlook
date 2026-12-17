@@ -184,6 +184,17 @@ describe('toComment', () => {
     expect(inline).not.toContain('Second look:');
   });
 
+  it('preserves significant spaces inside examples in findings and suggested fixes', () => {
+    const example = 'Replace "  " with " "';
+    const item = finding({ why: 'Expected "  " here.', fix: example });
+    const sample = result({ findings: [item] });
+    expect(toText(sample)).toContain('Expected "  " here. Fix: ' + example);
+    for (const body of [toInlineBody(item), toComment(sample)]) {
+      expect(body).toContain('Replace " &nbsp;" with " "');
+      expect(body.replace(/ +/g, ' ').replaceAll('&nbsp;', ' ')).toContain(example);
+    }
+  });
+
   it('shows suggested fixes with the same escaping as finding evidence', () => {
     const item = finding({ fix: 'Drain <b>before</b> clearing @all.' });
     const sample = result({ findings: [item] });
@@ -193,6 +204,21 @@ describe('toComment', () => {
       expect(body).not.toContain('<b>');
       expect(body).not.toContain('@all');
     }
+  });
+
+  it('condenses sweep duplicates but never hides uncovered locations', () => {
+    const report = result({
+      sweep: true,
+      dropped: [
+        { finding: finding({ title: 'Same defect' }), reason: 'duplicate finding at the same line' },
+        { finding: finding({ title: 'Other wording' }), reason: 'verifier confirmed the same root cause as finding 1' },
+        { finding: finding({ title: 'Unanchored' }), reason: 'not in the diff' },
+      ],
+    });
+    expect(toText(report)).toContain('2 duplicate reports');
+    expect(toText(report)).toContain('Unanchored');
+    expect(toText(report)).not.toContain('Same defect');
+    expect(toText(report, { verbose: true })).toContain('Same defect');
   });
 
   it('lists failed sessions and what was set aside', () => {

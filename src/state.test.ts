@@ -15,6 +15,8 @@ import {
   openFindings,
   orderedFindings,
   prStateKey,
+  reviewDelta,
+  selectFindings,
   stalenessOf,
   withPostResult,
   type ReviewState,
@@ -191,6 +193,37 @@ describe('triage, ordering, and post tracking', () => {
   });
 });
 
+describe('review follow-ups', () => {
+  it('tracks identities across moves and does not label missing reports as fixes', () => {
+    const kept = { ...F1, id: 'abcdef123456' };
+    const added = { ...F3, id: '000000012345' };
+    const before = sampleResult([kept, F2]);
+    const after = sampleResult([{ ...kept, line: 32 }, added]);
+    expect(reviewDelta(before, after)).toEqual({
+      previousScore: 2,
+      added: [added.id],
+      remaining: 1,
+      notReported: ['src/a.ts:1 Missing guard'],
+    });
+    expect(reviewDelta(before, { ...after, sweep: true })).toBeUndefined();
+    expect(reviewDelta(before, { ...after, coverage: { ...after.coverage, reviewed: 0 } })).toBeUndefined();
+    expect(
+      reviewDelta({ ...before, coverage: { ...before.coverage, failed: [{ lens: 'general', error: 'down' }] } }, after),
+    ).toBeUndefined();
+  });
+
+  it('rejects ambiguous IDs and invalid selections without picking a different finding', () => {
+    const rows = [
+      { ...F1, id: 'abcd12340000' },
+      { ...F2, id: 'abcd12340001' },
+    ];
+    expect(() => selectFindings(rows, 'abcd1234')).toThrow('ambiguous');
+    expect(() => selectFindings(rows, '1,')).toThrow('invalid');
+    expect(selectFindings(rows, 'abcd12340001,2')).toEqual([rows[1]]);
+    expect(selectFindings(rows, '1,P0')).toEqual(rows);
+  });
+});
+
 describe('formatFixPrompt and formatRelativeAge', () => {
   it('formats a clean fix prompt and strips control characters from untrusted model text', () => {
     const dirty: Finding = {
@@ -207,6 +240,13 @@ describe('formatFixPrompt and formatRelativeAge', () => {
     expect(prompt).toContain('Second look: Verified on line 2.');
     expect(prompt).not.toContain('\u001b');
     expect(prompt).not.toContain('\u0007');
+  });
+
+  it('keeps whitespace-sensitive examples distinct in copied prompts', () => {
+    const example = 'Replace "  " with " "';
+    const prompt = formatFixPrompt([{ ...F1, why: example, fix: example }]);
+    expect(prompt).toContain('Why: ' + example);
+    expect(prompt).toContain('Suggested fix: ' + example);
   });
 
   it('formats compact relative ages', () => {

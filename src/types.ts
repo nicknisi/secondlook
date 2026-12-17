@@ -53,7 +53,7 @@ export interface Lens {
 }
 
 export interface Finding {
-  /** Stable 12-char identity anchored on the code hunk (not generated wording). Present on findings produced by review(). */
+  /** Stable 12-char code identity. Sweep also uses the normalized title for collisions on one anchor. */
   id?: string;
   priority: Priority;
   /** Only `logic` findings count toward the score. Absent means `logic`, as in results written before findings had a type. */
@@ -112,6 +112,10 @@ export interface Coverage {
 
 export interface Result {
   version: 1;
+  /** Fresh sweep results must not seed incremental reviews. */
+  sweep?: true;
+  /** Local comparison with the last complete review of the same target and scope. */
+  delta?: { previousScore: Score; added: string[]; remaining: number; notReported: string[] };
   head: string;
   score: Score;
   findings: Finding[];
@@ -139,6 +143,8 @@ export interface Input {
   lenses?: readonly Lens[];
   /** Use one general logic reviewer instead of three. Does not affect custom lenses or notes. */
   quick?: boolean;
+  /** Thorough single pass with all built-in logic reviewers. Ignores prior; incompatible with quick or custom lenses. */
+  sweep?: boolean;
   /** What the built-in review looks for. Defaults to `['logic']`. Not used when `lenses` is given. */
   types?: readonly FindingType[];
   /** The last Result for this change, to review only what moved since. */

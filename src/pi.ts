@@ -1,10 +1,11 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
-import { main, parsePr, realDeps, type Deps } from './cli.js';
-import { findingDetail } from './format.js';
+import { main, parsePr, realDeps, type Deps, type ReviewSelection } from './cli.js';
+import { deltaLine, findingDetail, findingFingerprint } from './format.js';
 import type { PostResult } from './post.js';
 import { counts } from './score.js';
 import { formatElapsed } from './spinner.js';
-import type { Finding, Impact, ProgressEvent, Result } from './types.js';
+import { orderedFindings } from './state.js';
+import type { Impact, ProgressEvent, Result } from './types.js';
 
 const STATUS = 'review';
 const WIDGET = 'secondlook';
@@ -13,9 +14,6 @@ const QUIP_HOLD_TICKS = 50;
 const RAIL_MAX = 22;
 const COMPACT_FINDINGS = 5;
 const PLAIN_PREVIEW_LINES = 12;
-
-const SUBCOMMANDS = new Set(['threads', 'status', 'post', 'review']);
-const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
 // Strip ANSI CSI/OSC sequences and control chars so untrusted model or diff text can never corrupt Pi's TUI.
 const ANSI_RE = /\u001b(?:\[[0-9;?]*[A-Za-z]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
@@ -40,6 +38,12 @@ const DEFAULT_QUIP = 'Taking a closer look';
 type CompletionOption = { label: string; insert: string; description: string };
 
 const SUBCOMMAND_COMPLETIONS: readonly CompletionOption[] = [
+  { label: 'show', insert: 'show', description: 'Show the saved review' },
+  { label: 'findings', insert: 'findings', description: 'List saved findings' },
+  { label: 'fix', insert: 'fix ', description: 'Ask this agent to fix selected findings: 1, 1,3, P1 or all' },
+  { label: 'dismiss', insert: 'dismiss ', description: 'Dismiss a finding by number or ID' },
+  { label: 'again', insert: 'again', description: 'Run the review again' },
+  { label: 'history', insert: 'history', description: 'List past reviews' },
   { label: 'status', insert: 'status', description: 'Show saved review state without running a model' },
   { label: 'post', insert: 'post ', description: 'Post the last saved review to GitHub' },
   { label: 'threads', insert: 'threads', description: 'Score open CodeRabbit review threads (no model)' },
@@ -54,6 +58,7 @@ const FLAG_COMPLETIONS: readonly CompletionOption[] = [
   { label: '--impact', insert: '--impact ', description: 'Score impact 1-5: signals or model' },
   { label: '--types', insert: '--types ', description: 'Finding types: logic, syntax, style, or all' },
   { label: '--quick', insert: '--quick', description: 'Use one logic reviewer instead of three' },
+  { label: '--sweep', insert: '--sweep', description: 'Run one thorough review without editing files' },
   { label: '--fresh', insert: '--fresh', description: 'Skip cached files and re-review everything' },
   { label: '--verbose', insert: '--verbose', description: 'Include full second-look confirmations and notes' },
   { label: '--model', insert: '--model ', description: 'Model id for review sessions' },
@@ -143,6 +148,7 @@ interface ToolParams {
   model?: string;
   thinking?: string;
   quick?: boolean;
+  sweep?: boolean;
   fresh?: boolean;
   noTools?: boolean;
   verbose?: boolean;
@@ -186,6 +192,7 @@ const TOOL_PARAMETERS = {
       type: 'boolean',
       description: 'Use one general logic reviewer instead of three. Still verifies blockers.',
     },
+    sweep: { type: 'boolean', description: 'Run one thorough review without edits. Incompatible with quick.' },
     fresh: { type: 'boolean', description: 'Ignore cached unchanged files and re-review everything.' },
     noTools: { type: 'boolean', description: 'Review from the diff alone without read/grep/find tools.' },
     verbose: { type: 'boolean', description: 'Include full second-look confirmations and syntax/style note details.' },
@@ -204,9 +211,7 @@ function sanitize(text: string): string {
 }
 
 function oneLine(text: string): string {
-  return sanitize(text.replace(ANSI_RE, '').replace(/[\r\n]+/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
+  return sanitize(text.replace(ANSI_RE, '').replace(/[\r\n]+/g, ' ')).trim();
 }
 
 function charWidth(cp: number): number {
@@ -285,36 +290,27 @@ function fitLine(styled: string, maxWidth: number): string {
 
 function wrapPlain(text: string, width: number): string[] {
   const limit = Math.max(12, width);
-  const words = oneLine(text).split(' ').filter(Boolean);
-  if (words.length === 0) return [];
+  const clean = oneLine(text);
   const lines: string[] = [];
   let line = '';
-  for (const word of words) {
-    const w = visWidth(word);
-    if (!line) {
-      if (w <= limit) {
-        line = word;
-      } else {
-        let chunk = '';
-        let chunkW = 0;
-        for (const ch of word) {
-          const cw = charWidth(ch.codePointAt(0) ?? 32);
-          if (chunkW + cw > limit && chunk) {
-            lines.push(chunk);
-            chunk = ch;
-            chunkW = cw;
-          } else {
-            chunk += ch;
-            chunkW += cw;
-          }
-        }
-        line = chunk;
-      }
-    } else if (visWidth(line) + 1 + w <= limit) {
-      line += ` ${word}`;
-    } else {
+  let used = 0;
+  for (const [token] of clean.matchAll(/\s*\S+/g)) {
+    let part = token;
+    if (line && used + visWidth(part) > limit) {
       lines.push(line);
-      line = word;
+      line = '';
+      used = 0;
+      part = part.trimStart();
+    }
+    for (const ch of part) {
+      const size = charWidth(ch.codePointAt(0) ?? 32);
+      if (used + size > limit) {
+        lines.push(line);
+        line = '';
+        used = 0;
+      }
+      line += ch;
+      used += size;
     }
   }
   if (line) lines.push(line);
@@ -422,14 +418,6 @@ function formatPostSummary(posted: PostResult): string {
   return `posted review (${parts.join(', ')}): ${url}`;
 }
 
-function sortedFindings(findings: readonly Finding[]): Finding[] {
-  return [...findings].sort((a, b) => {
-    const aCounts = counts(a) ? 0 : 1;
-    const bCounts = counts(b) ? 0 : 1;
-    return aCounts - bCounts || RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line;
-  });
-}
-
 function renderImpactDetail(impact: Impact, width: number, theme: Theme): string[] {
   const color = impact.band === 'low' ? 'success' : impact.band === 'medium' ? 'warning' : 'error';
   const lines = [
@@ -468,7 +456,7 @@ function renderReviewLines(
 ): string[] {
   const lines: string[] = [];
   const meta = scoreMeta(result.score);
-  const ordered = sortedFindings(result.findings);
+  const ordered = orderedFindings(result.findings);
   const blocking = ordered.filter((f) => counts(f) && f.priority !== 'P2').length;
   const noteCount = ordered.filter((f) => !counts(f)).length;
   const headlineParts: string[] = [];
@@ -501,6 +489,8 @@ function renderReviewLines(
     metaBits.push(theme.fg('dim', `${runs} · ${formatElapsed(result.usage.ms)}`));
   }
   lines.push(fitLine(metaBits.join(theme.fg('dim', ' · ')), width));
+  const delta = deltaLine(result);
+  if (delta) lines.push(fitLine(theme.fg('muted', oneLine(delta)), width));
 
   if (posted) {
     lines.push(fitLine(`${theme.fg('success', '✓')} ${theme.fg('muted', formatPostSummary(posted))}`, width));
@@ -526,10 +516,12 @@ function renderReviewLines(
         : finding.was
           ? ` ${theme.fg('dim', `(was ${finding.was})`)}`
           : '';
-    lines.push(fitLine(`  ${badge}  ${loc}  ${title}${tag}`, width));
+    const id = theme.fg('dim', findingFingerprint(finding).slice(0, 8));
+    lines.push(fitLine(`  ${id}  ${badge}  ${loc}  ${title}${tag}`, width));
     if (expanded) {
-      const bodyW = Math.max(20, width - 6);
-      for (const row of wrapPlain(findingDetail(finding), bodyW)) {
+      const bodyW = width - 6;
+      const detail = findingDetail(finding);
+      for (const row of wrapPlain(detail, bodyW)) {
         lines.push(fitLine(`      ${theme.fg('muted', row)}`, width));
       }
       if (finding.check) {
@@ -658,6 +650,7 @@ function summarizeCallArgs(args: ToolParams): string {
   if (args.impact) parts.push(`--impact=${oneLine(String(args.impact))}`);
   if (args.types) parts.push(`--types=${oneLine(String(args.types))}`);
   if (args.quick && !args.threads) parts.push('--quick');
+  if (args.sweep && !args.threads) parts.push('--sweep');
   if (args.fresh) parts.push('--fresh');
   if (args.noTools) parts.push('--no-tools');
   if (args.verbose) parts.push('--verbose');
@@ -713,11 +706,18 @@ export function tokenize(input: string): string[] {
   return out;
 }
 
-/** `/review main` means `--base main`; subcommands (`threads`, `status`, `post`, `review`) pass through; PR refs mean `--pr`. */
+/** Bare refs are review targets; follow-up actions default to the last review. */
 export function argvOf(args: string): string[] {
   const words = tokenize(args);
   const first = words[0];
-  if (!first || first.startsWith('-') || SUBCOMMANDS.has(first)) return words;
+  if (first === 'fix' || first === 'dismiss') {
+    if (first === 'fix' && words.some((arg) => /^--(?:editor|copy|print|backend|model|thinking)(?:=|$)/.test(arg))) {
+      throw new Error('/review fix uses this agent. Use the secondlook CLI for output or model overrides.');
+    }
+    if (!words.some((arg) => /^--(?:base|pr|last)(?:=|$)/.test(arg))) words.push('--last');
+    return words;
+  }
+  if (!first || first.startsWith('-') || SUBCOMMAND_COMPLETIONS.some((opt) => opt.label === first)) return words;
   return [parsePr(first, true) ? '--pr' : '--base', ...words];
 }
 
@@ -758,7 +758,10 @@ export function completeReviewArgs(
     candidates = [...SUBCOMMAND_COMPLETIONS, ...FLAG_COMPLETIONS];
   } else {
     const used = new Set(prior.map((tok) => tok.split('=')[0]));
-    candidates = FLAG_COMPLETIONS.filter((opt) => !used.has(opt.label));
+    const selection = prior[0] === 'fix' || prior[0] === 'dismiss';
+    candidates = FLAG_COMPLETIONS.filter(
+      (opt) => !used.has(opt.label) && (!selection || opt.label === '--base' || opt.label === '--pr'),
+    );
   }
 
   const lower = current.toLowerCase();
@@ -791,6 +794,7 @@ export function toolArgv(params: ToolParams): string[] {
   if (params.model) argv.push('--model', params.model);
   if (params.thinking) argv.push('--thinking', params.thinking);
   if (params.quick) argv.push('--quick');
+  if (params.sweep) argv.push('--sweep');
   if (params.fresh) argv.push('--fresh');
   if (params.noTools) argv.push('--no-tools');
   if (params.verbose) argv.push('--verbose');
@@ -807,7 +811,7 @@ function piSafeDeps(
     signal?: AbortSignal;
   } = {},
 ): Deps {
-  const { progress: _dropSpinner, tui: _dropTui, ...clean } = base;
+  const { progress: _dropSpinner, tui: _dropTui, actions: _dropActions, ...clean } = base;
   return {
     ...clean,
     write,
@@ -979,8 +983,10 @@ function createIndicatorManager() {
 /** The /review command and `secondlook` tool. Both run the same code as the CLI, in the session's directory. */
 export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = realDeps): void {
   const indicator = createIndicatorManager();
+  const selection: ReviewSelection = {};
 
   pi.on('session_shutdown', (_event, ctx) => {
+    delete selection.current;
     indicator.clearAll(ctx);
   });
 
@@ -1013,7 +1019,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
 
   pi.registerCommand('review', {
     description:
-      'Review this branch or a pull request and score it 1 to 5: /review [base | pr | status | post | threads] [--post [inline]] [--model id]',
+      'Review a branch or PR: /review [base | pr | show | findings | fix | dismiss | again | history | status | post | threads] [--sweep]',
     getArgumentCompletions: completeReviewArgs,
     handler: async (args, ctx) => {
       const out: string[] = [];
@@ -1032,11 +1038,26 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
             captured = { result, ...(posted ? { posted } : {}) };
           },
         });
-        await main(argvOf(args), deps);
+        const argv = argvOf(args);
+        deps.selection = selection;
+        let fix: { prompt: string; check: () => Promise<void> } | undefined;
+        if (argv[0] === 'fix') {
+          deps.onFixPrompt = (prompt, check) => {
+            fix = { prompt, check };
+          };
+        }
+        const code = await main(argv, deps);
+        if (argv[0] === 'fix' && code !== 0) throw new Error(out.join('\n') || `fix exited with code ${code}`);
+        if (fix) {
+          await ctx.waitForIdle();
+          await fix.check();
+          pi.sendUserMessage(fix.prompt);
+          return;
+        }
       } catch (error) {
         // Without a UI there is nowhere to show a notice, so let pi report the failure itself.
         if (!ctx.hasUI) throw error;
-        ctx.ui.notify(`Review failed: ${error instanceof Error ? error.message : String(error)}`, 'error');
+        ctx.ui.notify(`Review failed: ${oneLine(error instanceof Error ? error.message : String(error))}`, 'error');
         return;
       } finally {
         progress.finish();
@@ -1064,6 +1085,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
       'Review a local branch or GitHub PR (1 to 5 score) and optionally post sticky summary or inline PR review comments',
     promptGuidelines: [
       'Pass pr (number, owner/repo#number, URL, or "current") to review a GitHub PR without touching the working tree.',
+      'For a thorough single review without a fix loop use sweep: true. It always reads the full eligible diff afresh and can use several model sessions.',
       'Use post: "summary" to upsert a sticky PR comment or post: "inline" to post line-by-line review threads; only post when the user asked to post to the PR.',
     ],
     parameters: TOOL_PARAMETERS,
@@ -1086,6 +1108,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
           },
           ...(signal ? { signal } : {}),
         });
+        deps.selection = selection;
         await main(toolArgv(params), deps);
         return {
           content: [{ type: 'text', text: out.join('\n') }],

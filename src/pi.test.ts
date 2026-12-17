@@ -1,8 +1,11 @@
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as cli from './cli.js';
 import type { Deps } from './cli.js';
+import { findingFingerprint } from './format.js';
 import { argvOf, completeReviewArgs, register, tokenize, toolArgv, whimsicalStage } from './pi.js';
 import type { Result } from './types.js';
+import type { ReviewState } from './state.js';
 
 type CommandHandler = (args: string, ctx: unknown) => Promise<void>;
 type CommandDef = {
@@ -24,6 +27,7 @@ type MessageRenderer = (
 ) => WidgetComponent | undefined;
 type ToolDef = {
   name: string;
+  parameters: unknown;
   execute: (
     toolCallId: string,
     params: unknown,
@@ -104,6 +108,7 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
     registerMessageRenderer: (customType: string, renderer: MessageRenderer) => {
       messageRenderers.set(customType, renderer);
     },
+    sendUserMessage: vi.fn(),
     sendMessage: (message: (typeof sent)[number], how?: unknown) => {
       sent.push(message);
       options.push(how);
@@ -203,6 +208,7 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
     emit,
     makeCtx,
     sent,
+    sendUserMessage: pi.sendUserMessage,
     options,
     waited,
     notices,
@@ -229,6 +235,7 @@ const repo: Deps['git'] = async (args) => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
@@ -257,6 +264,17 @@ describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
     expect(argvOf('')).toEqual([]);
   });
 
+  it('defaults only untargeted fix and dismiss to the last review', () => {
+    for (const selector of ['1', '1,3', 'P1', 'all']) {
+      expect(argvOf(`fix ${selector}`)).toEqual(['fix', selector, '--last']);
+    }
+    expect(argvOf('dismiss 2')).toEqual(['dismiss', '2', '--last']);
+    expect(argvOf('dismiss abcd1234 --last')).toEqual(['dismiss', 'abcd1234', '--last']);
+    for (const args of ['fix 1 --base main', 'fix 1 --pr=42', 'dismiss 2 --pr 42', 'dismiss 2 --base=main']) {
+      expect(argvOf(args)).toEqual(args.split(' '));
+    }
+  });
+
   it('builds CLI argv from typed tool parameters including fresh', () => {
     expect(
       toolArgv({ pr: '42', post: 'inline', impact: 'model', context: 'fix bug', fresh: true, verbose: true }),
@@ -272,10 +290,13 @@ describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
 
   it('provides context-aware completions that preserve earlier arguments', () => {
     const root = completeReviewArgs('');
-    expect(root?.map((i) => i.label)).toContain('status');
+    expect(root?.map((i) => i.label)).toEqual(
+      expect.arrayContaining(['status', 'show', 'findings', 'history', 'again', 'fix', 'dismiss', '--sweep']),
+    );
     expect(root?.map((i) => i.label)).toContain('--post');
     expect(root?.map((i) => i.label)).toContain('--quick');
 
+    expect(completeReviewArgs('fix 1 --')?.map((i) => i.label)).toEqual(['--pr', '--base']);
     const flag = completeReviewArgs('42 --po');
     expect(flag).toEqual([{ value: '42 --post ', label: '--post', description: 'Post to PR: summary or inline' }]);
 
@@ -311,6 +332,124 @@ describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
 });
 
 describe('/review', () => {
+  it('hands off only selected findings from the displayed review, not a newer review in another terminal', async () => {
+    const states = new Map<string, ReviewState>();
+    const { run, sendUserMessage, sent, notices } = setup(repo, {
+      currentBranch: async () => 'topic',
+      stateStore: async () => ({
+        load: async (key) => states.get(key),
+        save: async (key, state) => {
+          states.set(key, state);
+        },
+      }),
+      session: async ({ prompt }) => ({
+        text: JSON.stringify({
+          findings: [1, 2].map((line) => ({
+            priority: 'P2',
+            path: 'a.ts',
+            line,
+            title: (prompt.includes('original') ? 'First' : 'Other') + ' issue ' + line,
+            why: 'evidence',
+          })),
+        }),
+      }),
+    });
+    await run('main --context original');
+    await run('develop');
+    await run('findings --base main');
+    expect(sent.at(-1)?.content).toContain('First issue 1');
+    await run('fix 1');
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage.mock.calls[0]?.[0]).toContain('First issue 1');
+    expect(sendUserMessage.mock.calls[0]?.[0]).not.toContain('First issue 2');
+    await run('fix --pr 1');
+    expect(notices.at(-1)).toContain('Choose findings');
+    await run('fix ""');
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    await run('dismiss 1');
+    await run('findings');
+    expect(sent.at(-1)?.content).not.toContain('First issue 1');
+    expect(sent.at(-1)?.content).toContain('First issue 2');
+    await run('again');
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the exact fix prompt to this agent only after CLI success and a second idle check', async () => {
+    const { run, waited, sendUserMessage, sent } = setup(repo);
+    const prompt = 'Fix selected issues:\n  preserve  spaces';
+    sendUserMessage.mockImplementation(() => expect(waited).toHaveLength(2));
+    const main = vi.spyOn(cli, 'main').mockImplementation(async (argv, deps) => {
+      expect(argv).toEqual(['fix', '1,3', '--last']);
+      expect(deps?.actions).toBeUndefined();
+      deps!.onFixPrompt!(prompt, async () => {
+        expect(waited).toHaveLength(2);
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(waited).toHaveLength(1);
+      return 0;
+    });
+    await run('fix 1,3', { idle: false });
+    expect(main).toHaveBeenCalledOnce();
+    expect(waited).toHaveLength(2);
+    expect(sendUserMessage.mock.calls).toEqual([[prompt]]);
+    expect(sent).toEqual([]);
+  });
+
+  it('does not start a turn for no matches, a nonzero exit, or an exception after selection', async () => {
+    const { run, sent, notices, sendUserMessage } = setup(repo);
+    vi.spyOn(cli, 'main')
+      .mockImplementationOnce(async (_, deps) => {
+        deps!.write('no open findings');
+        return 0;
+      })
+      .mockImplementationOnce(async (_, deps) => {
+        deps!.onFixPrompt!('not approved', async () => {});
+        return 1;
+      })
+      .mockImplementationOnce(async (_, deps) => {
+        deps!.onFixPrompt!('not approved', async () => {});
+        throw new Error('stale target');
+      });
+    await run('fix all');
+    await run('fix P1');
+    await run('fix 1');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.content).toBe('no open findings');
+    expect(notices).toContain('Review failed: stale target');
+    expect(sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it.each(['--editor', '--copy', '--print', '--backend=pi', '--model x', '--thinking high'])(
+    'rejects fix override %s before dispatch',
+    async (flag) => {
+      const main = vi.spyOn(cli, 'main').mockResolvedValue(0);
+      const { run, notices, sendUserMessage } = setup(repo);
+      await run(`fix 1 ${flag}`);
+      expect(main).not.toHaveBeenCalled();
+      expect(notices[0]).toContain('/review fix');
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['show', 'findings', 'history', 'again', 'dismiss abcd1234', '--sweep'])(
+    'dispatches %s once without posting or starting a turn',
+    async (args) => {
+      const { run, sent, options, sendUserMessage } = setup(repo);
+      const main = vi.spyOn(cli, 'main').mockImplementation(async (_, deps) => {
+        expect(deps?.onFixPrompt).toBeUndefined();
+        deps!.write('result');
+        return 0;
+      });
+      await run(args);
+      expect(main.mock.calls.map(([argv]) => argv)).toEqual([
+        args.startsWith('dismiss') ? ['dismiss', 'abcd1234', '--last'] : [args],
+      ]);
+      expect(sent[0]?.content).toBe('result');
+      expect(options).toEqual([{ triggerTurn: false }]);
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    },
+  );
+
   it('mounts an animated tracking-eyes widget in TUI mode, streams branded status, and sends structured details', async () => {
     vi.useFakeTimers();
     let resolveReview: ((value: { text: string }) => void) | undefined;
@@ -442,6 +581,16 @@ describe('/review', () => {
 });
 
 describe('secondlook Pi tool and lifecycle', () => {
+  it('exposes a boolean sweep and runs one thorough review', async () => {
+    const { runTool, getTool } = setup(repo);
+    const main = vi.spyOn(cli, 'main').mockResolvedValue(0);
+    expect(getTool()?.parameters).toMatchObject({ properties: { sweep: { type: 'boolean' } } });
+    await runTool({ sweep: true });
+    expect(main.mock.calls.map(([argv]) => argv)).toEqual([['--sweep']]);
+    expect(getTool()!.renderCall!({ sweep: true }, fakeTheme(), {}).render(80)[0]).toContain('--sweep');
+    expect(toolArgv({ threads: true, sweep: true })).toEqual(['threads']);
+  });
+
   it('runs a review with animated widget, streams progress snapshots, and returns plain text plus details', async () => {
     const { runTool, spinnerUsed, tuiUsed, widgets, workingIndicatorCalls } = setup(repo);
     const { name, reply, updates } = await runTool({ base: 'main' });
@@ -584,6 +733,35 @@ describe('branded tool and message renderers', () => {
   const keyHint = (_id: string, desc: string) => `ctrl+o ${desc}`;
   const keyText = () => 'ctrl+o';
 
+  it('shows one delta and preserves spaces in wrapped evidence, fixes and checks without terminal controls', () => {
+    const { getMessageRenderer } = setup(repo);
+    const finding = {
+      ...sampleResult.findings[0]!,
+      id: 'abcdef123456',
+      why: 'This example should wrap before `a  b`\u001b[31m.\u001b]8;;bad\u0007',
+      fix: 'Use `c  d`.',
+      check: 'Found `e  f`.',
+    };
+    const result: Result = {
+      ...sampleResult,
+      findings: [finding],
+      delta: { previousScore: 2, added: [finding.id], remaining: 0, notReported: ['previous finding'] },
+    };
+    const rows = getMessageRenderer('review')!(
+      { role: 'custom', customType: 'review', content: '', display: true, details: { result } },
+      { expanded: true, outputPad: 1, keyHint, keyText },
+      fakeTheme(),
+    )!.render(40);
+    expect(rows.filter((row) => row.includes('1 new · 0 remaining'))).toHaveLength(1);
+    const text = rows.join('\n');
+    expect(text).toContain('abcdef12');
+    expect(text).not.toContain('abcdef123456');
+    expect(text).toContain('`a  b`.');
+    expect(text).toContain('Fix: Use `c  d`.');
+    expect(text).toContain('second look: Found `e  f`.');
+    expect(rows.join('')).not.toMatch(/\p{Cc}|bad/u);
+  });
+
   it('renders call summary, live partial progress, errors, and compact/expanded review cards safely', () => {
     const { getTool, getMessageRenderer } = setup(repo);
     const tool = getTool()!;
@@ -643,6 +821,7 @@ describe('branded tool and message renderers', () => {
     const compact = stripAnsi(compactRaw.join('\n'));
     expect(compact).toContain('(ಠ_ಠ)  3/5 hold up  1 blocking finding');
     expect(compact).toContain('a7c550d2b4e1 · 4/4 files · impact 4/5 high · 3 sessions · 18.2s');
+    expect(compact).toContain(findingFingerprint(sampleResult.findings[0]!).slice(0, 8));
     expect(compact).toContain('P1  src/auth/session.ts:84  Expired token accepted [verified]');
     expect(compact).toContain('P2  src/retry.ts:12  Unbounded backoff (was P1)');
     expect(compact).toContain('ctrl+o to expand');

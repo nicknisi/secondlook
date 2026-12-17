@@ -104,6 +104,23 @@ describe('main', () => {
     expect(out[0]).toContain('$0.03');
   });
 
+  it('runs one fresh sweep even for a previously clean diff and never posts or edits', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-sweep-'));
+    const store = fileStateStore(dir);
+    const { deps, sessions, out, ghCalls } = fake({ reply: blocker });
+    deps.stateStore = async () => store;
+    await main(['review'], { ...deps, session: async () => ({ text: clean() }) });
+    await main(['--sweep', '--json'], deps);
+    expect(sessions).toHaveLength(4);
+    expect(sessions.slice(0, 3).every((s) => s.prompt.includes('every changed file and hunk'))).toBe(true);
+    expect(sessions[3]?.prompt).toContain('Another reviewer');
+    expect(JSON.parse(out.at(-1)!)).toMatchObject({ sweep: true, score: 3, coverage: { reviewed: 1, cached: 0 } });
+    expect(ghCalls).toEqual([]);
+    await expect(main(['--sweep', '--quick'], deps)).rejects.toThrow('--sweep and --quick');
+    await expect(main(['--sweep', '--types', 'style'], deps)).rejects.toThrow('requires logic');
+    expect(sessions).toHaveLength(4);
+  });
+
   it('exits 1 only when the score is under --min-score', async () => {
     const low = fake({ reply: blocker });
     expect(await main(['--min-score', '5'], low.deps)).toBe(1);
@@ -860,6 +877,165 @@ describe('secondlook --pr', () => {
     });
     expect(secondRunCached).toBe(1);
     expect(thirdRunReviewed).toBe(1);
+  });
+
+  it('shows and selects saved findings, dismisses locally, and replays the target and options without posting', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-saved-'));
+    const store = fileStateStore(dir);
+    const branch = 'feat/jobs';
+    const run = fake({
+      reply: (session) =>
+        session.prompt.startsWith('Another reviewer')
+          ? JSON.stringify({ verdicts: [{ n: 1, keep: true, why: 'Confirmed.' }] })
+          : JSON.stringify({
+              findings: [10, 11, 12].map((line) => ({
+                path: 'src/jobs.ts',
+                line,
+                priority: line === 11 ? 'P1' : 'P2',
+                title: 'Issue ' + line,
+                why: 'Evidence ' + line,
+              })),
+            }),
+    });
+    const deps = { ...run.deps, currentBranch: async () => branch, stateStore: async () => store };
+    const invoke = async (...args: string[]) => {
+      expect(await main(args, deps)).toBe(0);
+      return run.out.at(-1)!;
+    };
+    await invoke('review', '--base', 'main', '--quick', '--no-tools', '--context', 'local only', '--model', 'my-model');
+    const first = run.sessions.length;
+    expect(await invoke('show')).toContain('Issue 11');
+    expect(await invoke('history')).toContain('feat/jobs vs main');
+    expect(await invoke('findings')).toContain('[P1] src/jobs.ts:11 Issue 11');
+    const rows = JSON.parse(await invoke('findings', '--json'));
+    expect(rows.map((row: { line: number }) => row.line)).toEqual([11, 10, 12]);
+    const id = rows[2].id.slice(0, 8);
+    const prompt = await invoke('fix', '1,3', '--last', '--print');
+    expect(prompt).toContain('Issue 11');
+    expect(prompt).toContain('Issue 12');
+    expect(prompt).not.toContain('Issue 10');
+    expect(await invoke('fix', 'P1', '--last', '--print')).not.toContain('Issue 12');
+    await expect(main(['dismiss', '1,999', '--last'], deps)).rejects.toThrow('does not exist');
+    expect(JSON.parse(await invoke('findings', '--json'))).toHaveLength(3);
+    await invoke('dismiss', '2', '--last');
+    expect(JSON.parse(await invoke('findings', '--json'))).toHaveLength(2);
+    expect(await invoke('fix', id, '--last', '--print')).toContain('Issue 12');
+    expect(await invoke('fix', 'all', '--last', '--print')).not.toContain('Issue 10');
+    expect(run.sessions).toHaveLength(first);
+    await invoke('again', '--fresh');
+    expect(run.sessions).toHaveLength(first + 2);
+    expect(run.sessions[first]).toMatchObject({ model: 'my-model', tools: [] });
+    expect(run.sessions[first]?.prompt).toContain('local only');
+    expect(run.git.at(-1)?.at(-1)).toBe(BASE);
+    expect(run.ghCalls).toEqual([]);
+    await expect(main(['again', '--post'], deps)).rejects.toThrow();
+    await expect(main(['again'], { ...deps, currentBranch: async () => 'unrelated' })).rejects.toThrow(
+      'no saved review',
+    );
+  });
+
+  it('compares complete re-reviews, naming missing findings without certifying a fix', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-delta-'));
+    const store = fileStateStore(dir);
+    let changed = false;
+    const run = fake({
+      diff: () => (changed ? DIFF.replace('queue.push(job);', 'queue.delete(job);') : DIFF),
+      reply: (s) => (changed ? clean() : blocker(s)),
+    });
+    run.deps.stateStore = async () => store;
+    await main(['review'], run.deps);
+    changed = true;
+    await main(['again'], run.deps);
+    expect(run.out.at(-1)).toContain('3/5 → 5/5 · 0 new · 0 remaining · 1 not reported again');
+    expect(run.out.at(-1)).toContain('src/jobs.ts:11 Cancelled job is queued again');
+    await main(['show', '--json'], run.deps);
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ delta: { previousScore: 3, added: [], remaining: 0 } });
+  });
+
+  it('opens the GitHub diff at the highlighted finding without posting', async () => {
+    const { deps } = fake({
+      reply: blocker,
+      gh: () =>
+        JSON.stringify({
+          number: 42,
+          url: 'https://github.com/one/jobs/pull/42',
+          headRefOid: HEAD,
+        }),
+    });
+    const openUrl = vi.fn(async (_url: string) => {});
+    await main(['review'], {
+      ...deps,
+      actions: { openUrl, openInEditor: vi.fn(), fixWithPi: vi.fn(), copyToClipboard: vi.fn() },
+      tui: async (opts) => {
+        const pass = await opts.onReview!({ fresh: false, onProgress: () => {} });
+        await opts.onOpenFinding!(pass.state!.result.findings[0]!, pass.state!);
+        return { state: pass.state! };
+      },
+    });
+    expect(openUrl).toHaveBeenCalledWith(
+      expect.stringMatching(/^https:\/\/github\.com\/one\/jobs\/pull\/42\/files#diff-[a-f0-9]{64}R11$/),
+    );
+  });
+
+  it('checks PR head freshness and keeps follow-ups pointed at that PR', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-pr-state-'));
+    const store = fileStateStore(dir);
+    const run = fake({ reply: blocker });
+    const deps = { ...run.deps, stateStore: async () => store };
+    await main(['review', '--quick'], deps);
+    const branch = await store.load(branchStateKey('HEAD', 'origin/HEAD'));
+    const pr = { repo: 'one/jobs', number: '42' };
+    const target = { kind: 'pr' as const, label: 'one/jobs#42', base: BASE, pr };
+    await store.save(prStateKey(pr.repo, pr.number), { ...branch!, target, workspace: deps.cwd });
+    const saved = fake({ gh: () => JSON.stringify({ headRefOid: BASE }) });
+    const next = { ...saved.deps, stateStore: async () => store };
+    await main(['status', target.label], next);
+    expect(saved.out[0]).toContain('stale (PR head changed)');
+    expect(saved.out[0]).toContain('sl fix --pr one/jobs#42 --copy');
+    expect(saved.ghCalls[0]).toEqual(['pr', 'view', '42', '-R', 'one/jobs', '--json', 'headRefOid']);
+    await main(['status', target.label, '--json'], { ...next, gh: async () => JSON.stringify({ headRefOid: HEAD }) });
+    expect(JSON.parse(saved.out.at(-1)!)).toMatchObject({ stale: false, changedFiles: null });
+    await main(['status', target.label, '--json'], {
+      ...next,
+      gh: async () => {
+        throw new Error('offline');
+      },
+    });
+    expect(JSON.parse(saved.out.at(-1)!)).toMatchObject({ stale: null, stalenessError: 'offline' });
+    await main(['show', target.label], next);
+    expect(saved.out.at(-1)).toContain('one/jobs#42');
+    expect(saved.sessions).toHaveLength(0);
+    expect(saved.ghCalls).toHaveLength(1);
+    await expect(main(['post', '--pr', target.label], next)).rejects.toThrow('PR head changed');
+    expect(saved.ghCalls.every((args) => args[1] === 'view')).toBe(true);
+    const send = vi.fn();
+    const editDeps = { ...next, onFixPrompt: send };
+    await main(['fix', '1', '--pr', target.label], editDeps);
+    expect(send).toHaveBeenCalledOnce();
+    const validate = send.mock.calls[0]![1];
+    await expect(validate()).rejects.toThrow();
+  });
+
+  it('checks freshness after waiting for the Pi turn and before launching an editing CLI', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-check-'));
+    const store = fileStateStore(dir);
+    let diff = DIFF;
+    const run = fake({ reply: blocker, diff: () => diff });
+    const deps = { ...run.deps, stateStore: async () => store };
+    await main(['review', '--quick'], deps);
+    let check: (() => Promise<void>) | undefined;
+    await main(['fix', '1'], {
+      ...deps,
+      onFixPrompt: (_prompt, validate) => {
+        check = validate;
+      },
+    });
+    await expect(check!()).resolves.toBeUndefined();
+    diff = DIFF.replace('queue.push(job);', 'queue.delete(job);');
+    await expect(check!()).rejects.toThrow('changed since this review');
+    const actions = { openInEditor: vi.fn(), fixWithPi: vi.fn(), copyToClipboard: vi.fn() };
+    await expect(main(['fix', '1'], { ...deps, actions })).rejects.toThrow('changed since this review');
+    expect(actions.fixWithPi).not.toHaveBeenCalled();
   });
 
   it('supports stateful shell subcommands: status, post, and fix against saved .git/secondlook state', async () => {

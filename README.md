@@ -54,12 +54,19 @@ sl -R owner/repo                # works outside Git
 sl --branch                     # resume or start a branch review
 sl review                       # run an incremental branch review now
 sl review --quick               # use one logic reviewer instead of three
+sl review --sweep               # one thorough review, all eligible files, no fix loop
 sl 42                           # skip the dashboard
 sl owner/repo#42 --backend claude --model sonnet  # one run only
 sl https://github.com/owner/repo/pull/42
 
 # Check saved status, fix open findings, or post to GitHub without re-running the model
 sl status
+sl show                         # last saved report here
+sl findings                     # numbered open findings and stable short IDs
+sl fix 1,3 --print              # preview the prompt for just those two
+sl dismiss 2                    # local triage only
+sl history                      # recent targets
+sl again                        # same target and review settings, never reposts
 sl fix                          # launches pi, claude, or codex (or --copy / --print / --editor)
 sl post inline                  # deduplicated inline PR threads + summary
 
@@ -68,6 +75,12 @@ sl threads --pr 42
 ```
 
 Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Without a TTY, bare `sl` still reviews the branch. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
+
+## One thorough review, not a fix loop
+
+Use `sl review --sweep` or `/review --sweep` in Pi when you want one consolidated list before editing. Sweep reads the tracked diff afresh, asks all three logic reviewers to check every hunk, and checks blockers for duplicate root causes. One pass can use several model calls. It does not guarantee every bug is found. Unlike `/high-five`, it does not edit or retry.
+
+In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. The comparison distinguishes new and remaining findings from those not reported again; an omitted finding is not proof of a fix.
 
 ## GitHub Action (no self-hosted runner needed)
 

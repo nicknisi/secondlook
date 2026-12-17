@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDiff } from './diff.js';
-import { findingFingerprint, legacyFindingFingerprint, suggestedFix } from './format.js';
+import { findingFingerprint, legacyFindingFingerprint, oneLine as cleanLine, suggestedFix } from './format.js';
 import type { PostMode, PostResult, PrTarget } from './post.js';
 import { counts } from './score.js';
 import type { Finding, FindingType, Result } from './types.js';
@@ -31,8 +31,10 @@ export interface ReviewTargetMeta {
 export interface ReviewSavedOptions {
   types?: FindingType[];
   quick?: boolean;
+  sweep?: boolean;
   impact?: 'signals' | 'model';
   context?: string;
+  customContext?: boolean;
   backend?: string;
   model?: string;
   thinking?: string;
@@ -52,6 +54,8 @@ export interface ReviewState {
   posted: string[];
   lastPost?: PostRecord;
   options?: ReviewSavedOptions;
+  /** Directory that initiated a shared PR review; not the temporary worktree. */
+  workspace?: string;
 }
 
 export interface Staleness {
@@ -60,7 +64,10 @@ export interface Staleness {
   empty: boolean;
 }
 
+export type SavedTarget = Pick<ReviewState, 'target' | 'reviewedAt' | 'workspace'> & { score: number };
+
 export interface StateStore {
+  list?(): Promise<SavedTarget[]>;
   load(key: string): Promise<ReviewState | undefined>;
   save(key: string, state: ReviewState): Promise<void>;
   remove?(key: string): Promise<void>;
@@ -68,12 +75,6 @@ export interface StateStore {
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 const SAFE_KEY = /^[A-Za-z0-9._-]+$/;
-
-const cleanLine = (text: string): string =>
-  text
-    .replace(/\s+/g, ' ')
-    .replace(/\p{Cc}/gu, '')
-    .trim();
 
 const slugOf = (text: string): string => {
   const slug = text
@@ -125,6 +126,33 @@ export function openFindings(
   );
 }
 
+/** Indices apply to the displayed, open list. A short fingerprint survives reordering. */
+export function selectFindings(candidates: Finding[], selector?: string): Finding[] {
+  if (selector === undefined || selector === 'all') return candidates;
+  const picked = new Set<Finding>();
+  for (const part of selector.split(',')) {
+    const token = part.trim();
+    if (/^P[012]$/i.test(token)) {
+      const matches = candidates.filter((f) => counts(f) && f.priority === token.toUpperCase());
+      if (!matches.length) throw new Error(`no open ${token.toUpperCase()} findings`);
+      for (const finding of matches) picked.add(finding);
+    } else if (/^@?[a-f0-9]{8,12}$/i.test(token)) {
+      const id = token.replace(/^@/, '').toLowerCase();
+      const matches = candidates.filter((f) => findingFingerprint(f).startsWith(id));
+      if (matches.length !== 1)
+        throw new Error(matches.length ? `ambiguous finding ID ${id}` : `unknown finding ID ${id}`);
+      picked.add(matches[0]!);
+    } else {
+      if (!/^[1-9]\d*$/.test(token))
+        throw new Error(`invalid finding selector "${token}": use 1, 1,3, P1, an ID or all`);
+      const finding = candidates[Number(token) - 1];
+      if (!finding) throw new Error(`finding #${token} does not exist (${candidates.length} open findings)`);
+      picked.add(finding);
+    }
+  }
+  return [...picked];
+}
+
 /** Check whether the current diff diverged from the saved review, counting changed/added/removed files. */
 export function stalenessOf(state: Pick<ReviewState, 'diff' | 'diffHash'>, currentDiff: string): Staleness {
   const empty = !currentDiff.trim();
@@ -166,6 +194,22 @@ export function mergeTriageOnRerun(
     }
   }
   return { triage, posted: [...posted] };
+}
+
+/** Missing reports are not proof of a fix. Never infer progress from partial coverage. */
+export function reviewDelta(before: Result, after: Result): Result['delta'] {
+  if (before.sweep !== after.sweep) return undefined;
+  for (const { coverage } of [before, after]) {
+    if (!coverage.files || coverage.failed.length || coverage.reviewed + coverage.cached < coverage.files)
+      return undefined;
+  }
+  const old = new Set(before.findings.map(findingFingerprint));
+  const current = new Set(after.findings.map(findingFingerprint));
+  const added = [...current].filter((id) => !old.has(id));
+  const notReported = before.findings
+    .filter((f) => !current.has(findingFingerprint(f)))
+    .map((f) => `${cleanLine(f.path)}:${f.line} ${cleanLine(f.title)}`);
+  return { previousScore: before.score, added, remaining: current.size - added.length, notReported };
 }
 
 /** Record a completed PR post inside a ReviewState snapshot (immutably). */
@@ -285,6 +329,25 @@ export function fileStateStore(dir: string): StateStore {
   };
 
   return {
+    async list() {
+      const entries: SavedTarget[] = [];
+      const names = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      for (const file of names) {
+        if (!file.isFile() || !/^(branch|pr)-[a-z0-9._-]+\.json$/i.test(file.name)) continue;
+        try {
+          const saved = await this.load(file.name.slice(0, -5));
+          if (!saved) continue;
+          const { target, reviewedAt, result, workspace } = saved;
+          entries.push({ target, reviewedAt, score: result.score, ...(workspace ? { workspace } : {}) });
+        } catch (error) {
+          if (!(error instanceof CorruptStateError)) throw error;
+        }
+      }
+      return entries;
+    },
     async load(key) {
       const target = pathFor(key);
       let raw: string;

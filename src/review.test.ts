@@ -88,6 +88,178 @@ describe('review', () => {
     expect(calls[4]?.prompt).toContain('Check my rule.');
   });
 
+  describe('sweep', () => {
+    const input = { diff: A + B, head: 'abc', sweep: true };
+
+    it('reviews every file once per logic lens without prior hints or reuse in either direction', async () => {
+      const normal = { diff: A + B, head: 'abc' };
+      const clean = await review(normal, fake({}).host);
+      const first = fake({ general: { findings: [{ ...p1('src/a.ts', 11, 'Sweep only'), priority: 'P2' }] } });
+      const swept = await review({ ...input, prior: clean }, first.host);
+      expect(swept.coverage).toEqual({ files: 2, reviewed: 2, cached: 0, failed: [] });
+      expect(first.calls.map(({ lens }) => lens)).toEqual(['general', 'edge-cases', 'integration']);
+      for (const { prompt } of first.calls) {
+        expect(prompt).toContain('every changed file and hunk');
+        expect(prompt).toContain('Keep looking after the first defect');
+        expect(prompt).toContain('failure and recovery, concurrency, and callers');
+        expect(prompt).toContain('[NEW:11] +const b = 2;');
+        expect(prompt).toContain('[NEW:2] +export const y = 2;');
+      }
+      for (const next of [input, normal]) {
+        const { host, calls } = fake({});
+        const result = await review({ ...next, prior: swept }, host);
+        expect(result.coverage).toEqual({ files: 2, reviewed: 2, cached: 0, failed: [] });
+        expect(result.findings).toEqual([]);
+        expect(calls).toHaveLength(3);
+        for (const { prompt } of calls) {
+          expect(prompt).not.toContain('Sweep only');
+          expect(prompt.includes('every changed file and hunk')).toBe('sweep' in next);
+        }
+      }
+    });
+
+    it('verifies distinct same-line defects together once, merging duplicates at the highest severity', async () => {
+      const race = { ...p1('src/a.ts', 11, 'Lost update'), why: 'Two writers overwrite state', fix: 'Lock writes' };
+      const leak = p1('src/a.ts', 11, 'Leaks handle');
+      const verify = { verdicts: [1, 2].map((n) => ({ n, keep: true, why: 'confirmed' })) };
+      const { host, calls } = fake({
+        general: { findings: [{ ...race, priority: 'P2' }, leak] },
+        'edge-cases': { findings: [{ ...race, title: 'Concurrent overwrite' }] },
+        integration: { findings: [{ ...leak, title: 'LEAKS   handle.', priority: 'P2' }] },
+        verify,
+      });
+      const result = await review(input, host);
+      expect(calls.map(({ lens }) => lens)).toEqual(['general', 'edge-cases', 'integration', 'verify']);
+      expect(calls[3]?.prompt).toContain('1. [P1] src/a.ts:11 Concurrent overwrite');
+      expect(calls[3]?.prompt).toContain('2. [P1] src/a.ts:11 Leaks handle');
+      expect(result.score).toBe(2);
+      expect(result.dropped).toHaveLength(2);
+      const ids = result.findings.map((finding) => finding.id);
+      expect(ids).toHaveLength(2);
+      for (const id of ids) expect(id).toMatch(/^[a-f0-9]{12}$/);
+      expect(ids[0]).not.toBe(ids[1]);
+      const reversed = fake({
+        integration: {
+          findings: [
+            { ...leak, title: 'LEAKS   handle.' },
+            { ...race, title: 'Concurrent overwrite' },
+          ],
+        },
+        verify,
+      });
+      const again = await review(input, reversed.host);
+      expect(again.findings.map((finding) => finding.id)).toEqual(ids.reverse());
+    });
+
+    it('counts a verified paraphrase once while retaining genuinely different defects', async () => {
+      const first = p1('src/a.ts', 11, 'Lost update');
+      const second = { ...p1('src/a.ts', 11, 'Race between writes'), why: 'Concurrent writes overwrite changes.' };
+      const { host, calls } = fake({
+        general: { findings: [first] },
+        integration: { findings: [second] },
+        verify: {
+          verdicts: [
+            { n: 1, keep: true, why: 'line 11' },
+            { n: 2, keep: true, why: 'same write', duplicateOf: 1 },
+          ],
+        },
+      });
+      const result = await review(input, host);
+      expect(calls).toHaveLength(4);
+      expect(calls.at(-1)?.prompt).toContain('duplicateOf');
+      expect(result.score).toBe(3);
+      expect(result.findings).toHaveLength(1);
+      expect(result.dropped[0]?.reason).toContain('same root cause');
+      const other = await review(
+        input,
+        fake({ general: { findings: [second] }, verify: { verdicts: [{ n: 1, keep: true }] } }).host,
+      );
+      const normal = await bugs(
+        { diff: A + B, head: 'other' },
+        fake({ general: { findings: [first] }, verify: { verdicts: [{ n: 1, keep: true }] } }).host,
+      );
+      expect(other.findings[0]?.id).toBe(result.findings[0]?.id);
+      expect(other.findings[0]?.id).toBe(normal.findings[0]?.id);
+    });
+
+    it('does not infer identity from a reused line after the code changes', async () => {
+      const prior = await bugs(
+        { diff: A, head: 'a' },
+        fake({
+          general: { findings: [p1('src/a.ts', 11, 'Missing null check')] },
+          verify: { verdicts: [{ n: 1, keep: true }] },
+        }).host,
+      );
+      const result = await bugs(
+        { diff: A.replace('const b = 2;', 'if (admin) deny();'), head: 'b', prior },
+        fake({
+          general: { findings: [p1('src/a.ts', 11, 'Incorrect role check')] },
+          verify: { verdicts: [{ n: 1, keep: true }] },
+        }).host,
+      );
+      expect(result.findings[0]?.id).not.toBe(prior.findings[0]?.id);
+      expect(result.findings[0]?.title).toBe('Incorrect role check');
+    });
+
+    it('does not retry, carry prior findings or claim coverage after reviewer and verifier failures', async () => {
+      const prior = await review(
+        { diff: A + B, head: 'abc' },
+        fake({ general: { findings: [{ ...p1('src/b.ts', 2, 'Old issue'), priority: 'P2' }] } }).host,
+      );
+      const { host, calls } = fake({
+        general: { findings: [p1('src/a.ts', 11)] },
+        integration: new Error('timeout'),
+        verify: 'broken',
+      });
+      const result = await review({ ...input, prior }, host);
+      expect(result).toMatchObject({
+        score: 3,
+        files: [],
+        findings: [{ priority: 'P1', path: 'src/a.ts' }],
+        coverage: { reviewed: 0, cached: 0, failed: [{ lens: 'integration' }, { lens: 'verify' }] },
+      });
+      expect(calls.map(({ lens }) => lens)).toEqual(['general', 'edge-cases', 'integration', 'verify']);
+      for (const { prompt } of calls) expect(prompt).not.toContain('Old issue');
+    });
+
+    it('does not report a complete sweep when the verifier omits a blocker', async () => {
+      const { host, calls } = fake({
+        general: { findings: [p1('src/a.ts', 11)] },
+        verify: { verdicts: [] },
+      });
+      const result = await review(input, host);
+      expect(calls).toHaveLength(4);
+      expect(result.coverage.failed).toMatchObject([{ lens: 'verify' }]);
+      expect(result.coverage.reviewed).toBe(0);
+      expect(result.findings[0]?.priority).toBe('P1');
+      expect(result.score).toBeLessThan(5);
+    });
+
+    it('keeps a failed batch incomplete even if no blockers were found', async () => {
+      const { host, calls } = fake({ 'edge-cases': 'not JSON' });
+      const result = await review({ ...input, unitChars: 1 }, host);
+      expect(calls).toHaveLength(6);
+      expect(result).toMatchObject({
+        score: 3,
+        files: [],
+        coverage: { files: 2, reviewed: 0, cached: 0, failed: [{ lens: 'edge-cases' }, { lens: 'edge-cases' }] },
+      });
+    });
+
+    it('requires built-in logic reviewers but allows separate notes', async () => {
+      const { host, calls } = fake({});
+      await expect(review({ ...input, quick: true }, host)).rejects.toThrow(/sweep.*quick/);
+      await expect(review({ ...input, types: ['style'] }, host)).rejects.toThrow(/logic/);
+      await expect(review({ ...input, lenses: [{ name: 'mine', instructions: 'Check' }] }, host)).rejects.toThrow(
+        /built-in/,
+      );
+      expect(calls).toHaveLength(0);
+      await review({ ...input, types: ['logic', 'syntax'] }, host);
+      expect(calls.map(({ lens }) => lens)).toEqual(['general', 'edge-cases', 'integration', 'notes']);
+      expect(calls[3]?.prompt).not.toContain('every changed file and hunk');
+    });
+  });
+
   it('keeps a suggested fix with the evidence without using it as a verdict', async () => {
     const { host, calls } = fake({
       general: { findings: [{ ...p1('src/a.ts', 11), fix: '  Restore the previous default.  ' }] },

@@ -23,6 +23,8 @@ By default, three independent reviewers check each uncached unit of the diff in 
 
 Each built-in logic reviewer adapts its checks to what changed. For example, it checks SDK defaults and serialization against existing callers, looks for the source of generated output, and checks runtime compatibility on dependency updates. It looks for missed paths in bug fixes and behavior changes in refactors. These checks run within the existing sessions. Reviewers suggest a concrete correction in `fix`. Only the evidence (`why`) and finding details go to the verifier, not the proposed repair.
 
+For a thorough single review, use `sl review --sweep` or `/review --sweep`. This skips incremental reuse and prior hints. Each reviewer inventories all changed hunks in its batch and looks for independent defects, even on the same line. The verifier can identify paraphrased blockers with the same root cause. Multiple reports at one anchor use their normalized titles to distinguish IDs. Uncertain duplicates can still remain. A sweep can cost more than an incremental review but never starts a second review automatically.
+
 For a lower-cost run, use `sl review --quick` (or `Input.quick: true`) to run only the general logic reviewer. Both modes verify blockers and produce one score. Syntax and style notes are opt-in with `--types` (or `Input.types`).
 
 | Type | What it covers | Built-in lenses | Counts in score |
