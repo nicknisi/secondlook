@@ -1,5 +1,11 @@
 # @nicknisi/secondlook
 
+## 0.9.0
+
+### Minor Changes
+
+- c966b97: Tailor logic reviews to SDK changes, generated files, dependency updates, bug fixes and refactors. Include a suggested fix with each finding without adding review sessions.
+
 ## 0.8.0
 
 ### Minor Changes
