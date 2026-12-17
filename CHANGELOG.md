@@ -1,5 +1,11 @@
 # @nicknisi/secondlook
 
+## 0.10.0
+
+### Minor Changes
+
+- 87ff218: Add a fresh single-pass sweep, saved-review commands, review comparisons, and selected fixes in the current Pi session. Improve keyboard navigation, PR freshness checks, and whitespace preservation in review output. Configure reviewer models with `sl models`, inspect setup with `sl doctor`, and see model usage in local reports.
+
 ## 0.9.0
 
 ### Minor Changes
