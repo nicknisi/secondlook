@@ -49,6 +49,11 @@ Branch reviews are saved under `<git-common-dir>/secondlook/` by branch and base
 | Key | Action |
 | --- | --- |
 | `j` / `k` or `↑` / `↓` | Move between findings |
+| `/`, `n` / `N` | Search titles, paths, and explanations in this filter, then jump to the next or previous match |
+| `]b` / `[b` | Jump to the next or previous logic blocker |
+| `u` | Undo the last triage change before the next review |
+| `y` / `Y` | Copy the highlighted finding only / checked findings in the active filter only |
+| `o` | Open the highlighted location on GitHub when the review matches the PR head |
 | `g` / `G` (or `Home` / `End`) | Jump to the first or last finding |
 | `PgUp` / `PgDn`, `Ctrl-u` / `Ctrl-d`, `J` / `K` | Scroll the inspector pane |
 | `Tab` or `1` / `2` / `3` | Filter findings: `All`, `Open`, or `Handled` (`dismissed` + `addressed`) |
@@ -81,6 +86,18 @@ sl review
 sl review --fresh
 sl review --backend anthropic --base main --impact signals
 
+# Run one thorough pass with no repair loop, or repeat the last review
+sl review --sweep
+sl again
+
+# Work with saved reviews (no review model calls)
+sl show                  # last report here
+sl show 42               # PR 42 in this repo
+sl history               # most recently reviewed targets
+sl findings --json       # open items with indices and IDs
+sl fix 1,3 --print       # just the two selected items
+sl dismiss P2            # local triage, does not change the score
+
 # Check saved score, staleness, triage counts, and last PR post (0 model calls)
 sl status
 sl status --json
@@ -97,6 +114,8 @@ sl post                 # upsert sticky summary comment
 sl post inline          # post open logic findings as inline PR threads + summary
 sl post --inline --all  # include syntax/style notes as well
 ```
+
+After a changed diff, comparable complete reviews report how many findings are new, remain, or were not reported again. Missing findings have not necessarily been fixed. Use `sl findings` for the current open numbering; dismissing a finding changes the numbers. Use the short ID instead when you want to refer to a particular finding after reordering.
 
 ## Non-interactive output and pipes
 

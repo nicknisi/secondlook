@@ -17,6 +17,7 @@ import {
   openaiSession,
   parseBackend,
   piArgs,
+  piReply,
   resolveBackend,
   resolveInteractiveAgent,
   reviewSettings,
@@ -209,17 +210,65 @@ describe('CLI argument builders', () => {
   });
 });
 
-describe('claudeReply & codexReply', () => {
+describe('CLI replies', () => {
+  it('reports Pi provider/model and only complete usage totals', () => {
+    const line = (usage: unknown) =>
+      JSON.stringify({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          provider: 'openai-codex',
+          model: 'gpt-5.4',
+          thinkingLevel: 'high',
+          content: [{ type: 'text', text: 'ok' }],
+          usage,
+        },
+      });
+    const reply = line({ totalTokens: 12, cost: { total: 0.03 } });
+    expect(piReply(reply)).toStrictEqual({
+      text: 'ok',
+      reportedModel: 'openai-codex/gpt-5.4',
+      reportedThinking: 'high',
+      usage: { tokens: 12, usd: 0.03 },
+    });
+    expect(piReply(`${line({ totalTokens: 5 })}\n${reply}`).usage).toStrictEqual({ tokens: 17 });
+    expect(piReply(`${line(undefined)}\n${reply}`)).not.toHaveProperty('usage');
+  });
+
+  it('keeps explicit zeros, omits ambiguous Claude models and rejects unsafe metadata', () => {
+    const parse = (fields: object) => claudeReply(JSON.stringify({ result: 'ok', ...fields }));
+    expect(
+      parse({ model: 'claude-opus-4-6', total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 } }),
+    ).toStrictEqual({
+      text: 'ok',
+      reportedModel: 'claude-opus-4-6',
+      usage: { tokens: 0, usd: 0 },
+    });
+    expect(parse({ modelUsage: { opus: {}, haiku: {} }, total_cost_usd: 0.01 })).toStrictEqual({
+      text: 'ok',
+      usage: { usd: 0.01 },
+    });
+    expect(
+      parse({ model: 'opus\x1b[2J', effort: 'low\n', total_cost_usd: -1, usage: { input_tokens: 0 } }),
+    ).toStrictEqual({ text: 'ok' });
+  });
+
   it('parses claude JSON output, token totals, cost, warnings, and errors', () => {
     const ok = JSON.stringify({
       subtype: 'success',
       is_error: false,
       result: '{"findings":[]}',
+      modelUsage: { 'claude-sonnet-4-5-20250929': { costUSD: 0.042 } },
       total_cost_usd: 0.042,
       usage: { input_tokens: 100, output_tokens: 25, cache_creation_input_tokens: 10, cache_read_input_tokens: 5 },
     });
-    expect(claudeReply(ok)).toEqual({ text: '{"findings":[]}', usage: { tokens: 140, usd: 0.042 } });
-    expect(claudeReply(`warning line\n${ok}`)).toEqual({ text: '{"findings":[]}', usage: { tokens: 140, usd: 0.042 } });
+    const expected = {
+      text: '{"findings":[]}',
+      reportedModel: 'claude-sonnet-4-5-20250929',
+      usage: { tokens: 140, usd: 0.042 },
+    };
+    expect(claudeReply(ok)).toStrictEqual(expected);
+    expect(claudeReply(`warning line\n${ok}`)).toStrictEqual(expected);
     expect(claudeReply(JSON.stringify({ subtype: 'success', structured_output: { findings: [] } })).text).toBe(
       '{"findings":[]}',
     );
@@ -230,19 +279,24 @@ describe('claudeReply & codexReply', () => {
 
   it('parses codex JSONL stream keeping the final agent message and cumulative usage', () => {
     const stream = [
-      JSON.stringify({ type: 'thread.started', thread_id: 't1' }),
+      JSON.stringify({ type: 'thread.started', thread_id: 't1', model: 'gpt-5.3-codex', reasoning_effort: 'medium' }),
       JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Checking callers...' } }),
       JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 20 } }),
       JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '{"findings":[]}' } }),
       JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 250, output_tokens: 50 } }),
     ].join('\n');
-    expect(codexReply(stream)).toEqual({ text: '{"findings":[]}', usage: { tokens: 300, usd: 0 } });
+    expect(codexReply(stream)).toStrictEqual({
+      text: '{"findings":[]}',
+      reportedModel: 'gpt-5.3-codex',
+      reportedThinking: 'medium',
+      usage: { tokens: 300 },
+    });
 
     const legacy = JSON.stringify({
       type: 'item.completed',
       item: { item_type: 'assistant_message', text: '{"verdicts":[]}' },
     });
-    expect(codexReply(legacy).text).toBe('{"verdicts":[]}');
+    expect(codexReply(legacy)).toStrictEqual({ text: '{"verdicts":[]}' });
 
     const failed = JSON.stringify({ type: 'turn.failed', error: { message: 'quota exceeded' } });
     expect(() => codexReply(failed)).toThrow('quota exceeded');
@@ -319,6 +373,7 @@ describe('direct API sessions (anthropic & openai)', () => {
       }
       return new Response(
         JSON.stringify({
+          model: 'claude-opus-4-6',
           stop_reason: 'end_turn',
           content: [{ type: 'text', text: '{"findings":[]}' }],
           usage: { input_tokens: 150, output_tokens: 30, cache_read_input_tokens: 10 },
@@ -341,7 +396,7 @@ describe('direct API sessions (anthropic & openai)', () => {
       },
     );
 
-    expect(reply).toEqual({ text: '{"findings":[]}', usage: { tokens: 310, usd: 0 } });
+    expect(reply).toStrictEqual({ text: '{"findings":[]}', reportedModel: 'claude-opus-4-6', usage: { tokens: 310 } });
     expect(calls).toHaveLength(3);
     expect(calls[0]?.url).toBe('https://proxy.example/v1/messages');
     expect(calls[0]?.headers['x-api-key']).toBe('sk-ant-test');
@@ -353,7 +408,7 @@ describe('direct API sessions (anthropic & openai)', () => {
 
     // Legacy Claude 4.5 uses manual budget_tokens instead of adaptive thinking.
     const legacyBodies: Record<string, unknown>[] = [];
-    await anthropicSession(
+    const legacy = await anthropicSession(
       { prompt: 'review', tools: [], cwd: repo, model: 'claude-sonnet-4-5', thinking: 'low' },
       {
         env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
@@ -366,6 +421,7 @@ describe('direct API sessions (anthropic & openai)', () => {
         },
       },
     );
+    expect(legacy).toStrictEqual({ text: '{"findings":[]}' });
     expect(legacyBodies[0]?.['thinking']).toEqual({ type: 'enabled', budget_tokens: 2048 });
     expect(legacyBodies[0]?.['output_config']).toBeUndefined();
   });
@@ -404,7 +460,9 @@ describe('direct API sessions (anthropic & openai)', () => {
       return new Response(
         JSON.stringify({
           choices: [{ message: { role: 'assistant', content: '{"findings":[]}' } }],
-          usage: { total_tokens: 180 },
+          model: 'gpt-5.4-2026-03-05',
+          reasoning_effort: 'low',
+          usage: { prompt_tokens: 160, completion_tokens: 20 },
         }),
         { status: 200 },
       );
@@ -424,7 +482,12 @@ describe('direct API sessions (anthropic & openai)', () => {
       },
     );
 
-    expect(reply).toEqual({ text: '{"findings":[]}', usage: { tokens: 300, usd: 0 } });
+    expect(reply).toStrictEqual({
+      text: '{"findings":[]}',
+      reportedModel: 'gpt-5.4-2026-03-05',
+      reportedThinking: 'low',
+      usage: { tokens: 300 },
+    });
     expect(calls[0]?.url).toBe('http://localhost:11434/v1/chat/completions');
     expect(calls[0]?.headers['authorization']).toBeUndefined();
     expect(calls[0]?.body['model']).toBe(DEFAULT_OPENAI_MODEL);
@@ -477,7 +540,7 @@ echo "seen:\${GH_TOKEN:-none}:\${GITHUB_TOKEN:-none}" > "${binDir}/codex.env"
       { prompt: 'review', tools: ['read'], cwd: repo, model: undefined, thinking: 'medium', backend: 'codex' },
       { env },
     );
-    expect(codexRes).toEqual({ text: '{"findings":[]}', usage: { tokens: 55, usd: 0 } });
+    expect(codexRes).toStrictEqual({ text: '{"findings":[]}', usage: { tokens: 55 } });
 
     const { readFile } = await import('node:fs/promises');
     expect((await readFile(join(binDir, 'claude.env'), 'utf8')).trim()).toBe('seen:none:none');

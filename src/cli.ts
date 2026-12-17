@@ -8,14 +8,18 @@ import { copyToClipboard, fixWithPi, openInEditor } from './actions.js';
 import {
   modelSettings,
   piReply,
+  resolveBackend,
   reviewSettings,
   runBackendSession,
   type Backend,
   type BackendChoice,
+  type BackendReply,
 } from './backends.js';
-import { configCmd, describeSettings, readDefaults } from './config.js';
+import { findingFingerprint, oneLine } from './format.js';
+import { configCmd, describeSettings, readDefaults, reviewPlan, DEFAULT_THINKING, type Reviewer } from './config.js';
 import {
   fromThreads,
+  parseDiff,
   review,
   THREADS_QUERY,
   toComment,
@@ -26,9 +30,10 @@ import {
   type Result,
   type TextOptions,
   type Tool,
-  type Usage,
+  type ReviewSession,
 } from './core.js';
 import { postInline, postSummary, type PostMode, type PostResult, type PrTarget } from './post.js';
+import { doctorCmd, modelsCmd } from './models.js';
 import { counts } from './score.js';
 import { stderrSpinner, type ProgressReporter } from './spinner.js';
 import {
@@ -42,7 +47,10 @@ import {
   mergeTriageOnRerun,
   openFindings,
   prStateKey,
+  reviewDelta,
+  selectFindings,
   stalenessOf,
+  type SavedTarget,
   withPostResult,
   type ReviewState,
   type Staleness,
@@ -65,10 +73,17 @@ q or Esc quits. A PR reference skips the dashboard. Without a TTY, the default i
 Subcommands:
   secondlook [options] [pr]         Browse open PRs or review a specific PR
   secondlook config [options]       Show defaults or save --backend and/or --model
+  secondlook models [reviewer]      Inspect or change reviewer assignments (--list, --json)
+  secondlook doctor                 Check local backends, keys, and model selection (--json)
   secondlook review [options] [pr]  Run or incrementally re-run a review now (--fresh skips cache)
+  secondlook show [pr]              Read the last saved review here without running a model
+  secondlook findings [pr]          List open findings with numbers and IDs (--json, --all)
+  secondlook history                List the latest review for each recent target here
+  secondlook again [pr]             Review again with the saved options, never repost
+  secondlook dismiss <selector>     Dismiss saved findings without changing the score
   secondlook status [options]       Show saved review score, staleness, triage counts, and last post
   secondlook post [summary|inline]  Post the last saved review to GitHub without re-running the model
-  secondlook fix [n] [options]      Address open saved findings via pi/claude/codex, --copy, --print, or --editor
+  secondlook fix [selector]         Address open saved findings via pi/claude/codex, --copy, --print, or --editor
   secondlook threads [options]      Score open CodeRabbit review threads on a PR with no model
 
 Review options:
@@ -83,6 +98,8 @@ Review options:
                       or inline (posts hunk findings as inline review threads + summary)
   --inline            Shorthand for --post inline
   --quick             Use one general logic reviewer instead of three, still verifying blockers
+  --sweep             One fresh, thorough review of tracked changes or a PR, no fix loop
+                      (three reviewers per batch + blocker verification; incompatible with --quick)
   --fresh             Ignore cached unchanged files and re-review everything
   --backend <name>    Model backend: auto (default), pi, claude, codex, anthropic, or openai
                       (also via SECONDLOOK_BACKEND; auto checks CLIs then API keys)
@@ -135,11 +152,13 @@ GitHub without re-running the model.
   -h, --help          Show this help
 `;
 
-const FIX_USAGE = `Usage: secondlook fix [<index>] [options]
+const FIX_USAGE = `Usage: secondlook fix [selector] [options]
 
 Address open findings from the last saved review without re-running the model.
 Defaults to launching an interactive coding CLI (pi, claude, or codex) seeded with all open logic
-findings (or one specific finding when <index> is given, 1-based).
+findings. Select by number (1-based), list (1,3), priority (P1), finding ID, or all.
+
+  --last              Use the most recent review here (default without --base or --pr)
 
   --copy              Copy the structured fix prompt to the system clipboard instead of launching a CLI
   --print             Print the structured fix prompt to stdout
@@ -173,7 +192,6 @@ the head commit. Needs the gh CLI. Without a PR argument, uses the current branc
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
 const TYPES: readonly FindingType[] = ['logic', 'syntax', 'style'];
 const DEFAULT_TYPES: readonly FindingType[] = ['logic'];
-const DEFAULT_THINKING = 'medium';
 // Flags that undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
 // and filters (external diff, textconv) that can show a changed file as unchanged.
 const DIFF_FLAGS = [
@@ -202,6 +220,11 @@ export interface Session {
 }
 
 /** Everything the CLI reaches outside itself for, so tests can stand in for git and for the model. */
+/** Pin follow-ups in a Pi session to the displayed target, not another terminal's last review. */
+export interface ReviewSelection {
+  current?: { key: string; reviewedAt: string; target: ReviewState['target'] };
+}
+
 export interface Deps {
   /** The directory being reviewed. A relative --state path is kept here, since a host such as pi can review a directory other than the process's own. */
   cwd: string;
@@ -211,10 +234,11 @@ export interface Deps {
   gh(args: readonly string[], stdin?: string, cwd?: string): Promise<string>;
   configPath?: string;
   resolveSettings?: typeof reviewSettings;
+  requireBackend?: (backend: BackendChoice) => void;
   ghRepo?: string;
   dashboard?: typeof ttyDashboard;
   /** One model session: the prompt in, the final text out. */
-  session(session: Session): Promise<{ text: string; usage?: Usage }>;
+  session(session: Session): Promise<BackendReply>;
   write(text: string): void;
   /** Animated live progress reporter while a review runs (stderr spinner on an interactive TTY). */
   progress?: ProgressReporter;
@@ -224,14 +248,19 @@ export interface Deps {
   tty?: Pick<TextOptions, 'color' | 'width'>;
   /** Optional structured callback for callers such as the Pi tool so they need not parse formatted output. */
   onResult?: (result: Result, posted?: PostResult) => void;
+  /** A host such as Pi can handle an explicit fix in the current session. */
+  onFixPrompt?: (prompt: string, check: () => Promise<void>) => void;
+  selection?: ReviewSelection;
   /** Optional cancellation signal for non-interactive callers such as Pi tools. */
   signal?: AbortSignal;
   /** Branch state belongs to a checkout, PR state to a qualified GitHub target. */
   stateStore?: (pr?: PrTarget, cwd?: string) => Promise<StateStore | undefined>;
+  prHistory?: () => Promise<SavedTarget[]>;
   /** Resolve the active local branch name (or `'detached'`). */
   currentBranch?: (cwd?: string) => Promise<string>;
   /** Host actions for addressing findings (fix with interactive CLI, open in $EDITOR, copy fix prompt). */
   actions?: {
+    openUrl?: (url: string) => Promise<void>;
     fixWithPi: (
       cwd: string,
       prompt: string,
@@ -280,14 +309,18 @@ export function realDeps(cwd: string = process.cwd()): Deps {
       return undefined;
     }
   };
+  const root = process.env['XDG_STATE_HOME'] || join(homedir(), '.local', 'state');
+  const shared = fileStateStore(join(root, 'secondlook'));
   return {
     cwd,
+    prHistory: () => shared.list!(),
     // LC_ALL=C keeps git's messages in the wording readBase() matches on.
     git: runGit,
     gh: (args, stdin, dir) => runGh(args, dir ?? cwd, stdin, dir !== undefined),
     ...(process.env['GH_REPO'] ? { ghRepo: process.env['GH_REPO'] } : {}),
     configPath: join(process.env['XDG_CONFIG_HOME'] || join(homedir(), '.config'), 'secondlook', 'config.json'),
     resolveSettings: reviewSettings,
+    requireBackend: resolveBackend,
     session: (session) => runBackendSession(session),
     write: (text) => process.stdout.write(`${text}\n`),
     ...(progress ? { progress } : {}),
@@ -298,8 +331,6 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     },
     stateStore: async (pr, dir = cwd) => {
       if (!pr) return localStore(dir);
-      const root = process.env['XDG_STATE_HOME'] || join(homedir(), '.local', 'state');
-      const shared = fileStateStore(join(root, 'secondlook'));
       return {
         ...shared,
         async load(key) {
@@ -321,6 +352,10 @@ export function realDeps(cwd: string = process.cwd()): Deps {
       }
     },
     actions: {
+      openUrl: async (url) => {
+        const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open';
+        await run(command, process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url]);
+      },
       fixWithPi,
       openInEditor,
       copyToClipboard,
@@ -376,6 +411,11 @@ async function priorFrom(path: string): Promise<PriorLoad> {
 async function stateFor(id: StateIdentity): Promise<ReviewState | undefined> {
   const state = await id.store?.load(id.key);
   if (!state || state.target.kind !== id.kind) return undefined;
+  if (
+    id.kind === 'branch' &&
+    (state.target.label !== id.label || (state.target.baseRef ?? 'origin/HEAD') !== id.baseRef)
+  )
+    return undefined;
   if (
     id.pr &&
     (state.target.pr?.repo?.toLowerCase() !== id.pr.repo.toLowerCase() || state.target.pr.number !== id.pr.number)
@@ -902,6 +942,151 @@ function parseTargetRef(
   return { ...(pr ? { pr } : {}), prCurrent, baseRef };
 }
 
+/** Inspect recent targets without reviewing anything. Branch state is shared by worktrees. */
+async function recentReviews(deps: Deps): Promise<SavedTarget[]> {
+  const local = await deps.stateStore?.();
+  const entries = [...((await local?.list?.()) ?? []), ...((await deps.prHistory?.()) ?? [])];
+  // Older saved PRs have no workspace. Only infer ownership from a unique GitHub remote.
+  const remotes =
+    local && entries.some((e) => e.target.kind === 'pr' && !e.workspace)
+      ? [...githubRemotes(await deps.git(['remote', '-v'])).keys()]
+      : [];
+  const repo = remotes.length === 1 ? remotes[0] : undefined;
+  return entries
+    .filter(({ target, workspace }) => {
+      if (target.kind === 'branch') return true;
+      if (target.kind !== 'pr' || !target.pr) return false;
+      const pr = parsePr(target.label, false);
+      if (!pr?.repo || pr.repo !== target.pr.repo || pr.number !== target.pr.number) return false;
+      return workspace ? workspace === deps.cwd : repo?.toLowerCase() === pr.repo.toLowerCase();
+    })
+    .sort((a, b) => b.reviewedAt.localeCompare(a.reviewedAt));
+}
+
+async function savedTarget(deps: Deps, pr?: string, base?: string, last = false): Promise<StateIdentity> {
+  if (!last) return resolveStateIdentity(parseTargetRef(pr, undefined, base), deps);
+  if (pr !== undefined || base !== undefined) throw new Error('--last cannot be combined with --pr or --base');
+  const pinned = deps.selection?.current;
+  if (pinned) {
+    const target = pinned.target;
+    const id =
+      target.kind === 'pr' ? await savedTarget(deps, target.label) : await savedTarget(deps, undefined, target.baseRef);
+    if (id.key !== pinned.key) throw new Error('The active branch changed. Select a review again.');
+    return id;
+  }
+  const branch = (await deps.currentBranch?.()) ?? 'HEAD';
+  const recent = (await recentReviews(deps)).find(({ target }) => target.kind === 'pr' || target.label === branch);
+  if (!recent) throw new Error('no saved review here (run `sl review` first)');
+  const { target } = recent;
+  return target.kind === 'pr' ? savedTarget(deps, target.label) : savedTarget(deps, undefined, target.baseRef);
+}
+
+async function prHead(pr: PrTarget, deps: Deps): Promise<string> {
+  const meta = JSON.parse(await deps.gh(['pr', 'view', pr.number, '-R', pr.repo, '--json', 'headRefOid'])) as PrMeta;
+  if (!meta.headRefOid || !COMMIT_SHA.test(meta.headRefOid)) throw new Error('GitHub did not return a valid PR head');
+  return meta.headRefOid;
+}
+
+async function savedCmd(
+  cmd: 'show' | 'findings' | 'history' | 'again',
+  argv: readonly string[],
+  deps: Deps,
+): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: normalizeArgv(argv),
+    allowPositionals: true,
+    options: {
+      pr: { type: 'string' },
+      base: { type: 'string' },
+      json: { type: 'boolean' },
+      all: { type: 'boolean' },
+      verbose: { type: 'boolean', short: 'v' },
+      plain: { type: 'boolean' },
+      fresh: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+  if (values.help) {
+    deps.write(
+      `Usage: sl ${cmd}${cmd === 'history' ? '' : ' [pr | --pr ref | --base ref]'} [--json]${cmd === 'findings' ? ' [--all]' : ''}${cmd === 'again' ? ' [--fresh] [--plain]' : ''}`,
+    );
+    return 0;
+  }
+  if (values.all && cmd !== 'findings') throw new Error('--all is only for findings');
+  if ((values.fresh || values.plain) && cmd !== 'again') throw new Error('--fresh and --plain are only for again');
+  if (cmd === 'history') {
+    if (positionals.length || values.pr || values.base) throw new Error('history takes no target');
+    const entries = (await recentReviews(deps))
+      .slice(0, 20)
+      .map(({ target, score, reviewedAt }) => ({ target, score, reviewedAt }));
+    deps.write(
+      values.json
+        ? JSON.stringify(entries, null, 2)
+        : entries
+            .map(
+              ({ target, score, reviewedAt }) =>
+                `${formatRelativeAge(reviewedAt)}  ${score}/5  ${oneLine(target.label)}${target.baseRef ? ' vs ' + oneLine(target.baseRef) : ''}`,
+            )
+            .join('\n') || 'no saved reviews here',
+    );
+    return 0;
+  }
+  if (positionals.length > 1 || (positionals.length && values.pr)) throw new Error('pass one review target');
+  const pr = values.pr ?? positionals[0];
+  const id = await savedTarget(deps, pr, values.base, pr === undefined && values.base === undefined);
+  const saved = await stateFor(id);
+  if (!saved) throw new Error(`no saved review for ${id.label}`);
+  const result = saved.result;
+  if (deps.selection) deps.selection.current = { key: id.key, reviewedAt: saved.reviewedAt, target: saved.target };
+  if (cmd === 'again') {
+    const options = saved.options;
+    // Rebuild an allowlisted invocation. Never replay a post, a state path, or stale PR metadata.
+    const args = id.pr ? [`--pr=${id.label}`] : [`--base=${id.baseRef}`];
+    if (options?.quick) args.push('--quick');
+    if (options?.sweep) args.push('--sweep');
+    if (options?.noTools) args.push('--no-tools');
+    if (options?.types?.length) args.push('--types=' + options.types.join(','));
+    if (options?.context && (!id.pr || options.customContext)) args.push('--context=' + options.context);
+    // Don't turn an inherited default into a global override on replay.
+    if (options?.explicitRunner) {
+      if (options.backend) args.push('--backend=' + options.backend);
+      if (options.model) args.push('--model=' + options.model);
+    }
+    if (options?.thinking) args.push('--thinking=' + options.thinking);
+    if (options?.impact) args.push('--impact=' + options.impact);
+    for (const flag of ['fresh', 'verbose', 'plain', 'json'] as const) if (values[flag]) args.push('--' + flag);
+    return reviewCmd(args, deps, { forceRun: true });
+  }
+  if (cmd === 'show') {
+    deps.write(
+      values.json
+        ? JSON.stringify(result, null, 2)
+        : `Saved review: ${oneLine(id.label)} · ${formatRelativeAge(saved.reviewedAt)}\n${toText(result, { ...deps.tty, verbose: !!values.verbose })}`,
+    );
+    deps.onResult?.(result);
+    return 0;
+  }
+  const rows = openFindings(saved, { includeNotes: !!values.all }).map((finding, i) => ({
+    ...finding,
+    index: i + 1,
+    id: findingFingerprint(finding),
+  }));
+  deps.write(
+    values.json
+      ? JSON.stringify(rows, null, 2)
+      : rows.length
+        ? `Open findings: ${oneLine(id.label)}\n` +
+          rows
+            .map(
+              (f) =>
+                `${f.index}. ${f.id.slice(0, 8)} [${counts(f) ? f.priority : f.type}] ${oneLine(f.path)}:${f.line} ${oneLine(f.title)}`,
+            )
+            .join('\n')
+        : `no open findings for ${oneLine(id.label)}`,
+  );
+  return 0;
+}
+
 /** `secondlook status`: inspect the saved review state in `.git/secondlook/` without calling a model. */
 async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -964,6 +1149,12 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
     } catch (error) {
       stalenessError = message(error);
     }
+  } else if (id.pr) {
+    try {
+      staleness = { stale: (await prHead(id.pr, deps)) !== saved.result.head, changedFiles: 0, empty: false };
+    } catch (error) {
+      stalenessError = message(error);
+    }
   }
 
   const total = saved.result.findings.length;
@@ -985,7 +1176,7 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
             ? { impact: { level: saved.result.impact.level, band: saved.result.impact.band } }
             : {}),
           stale: stalenessError !== undefined ? null : (staleness?.stale ?? false),
-          changedFiles: staleness?.changedFiles ?? 0,
+          changedFiles: id.pr ? null : (staleness?.changedFiles ?? 0),
           ...(stalenessError !== undefined ? { stalenessError } : {}),
           counts: {
             total,
@@ -1012,12 +1203,16 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const freshText =
     stalenessError !== undefined
       ? paint('33', `freshness unknown (${stalenessError})`)
-      : staleness?.stale
-        ? paint(
-            '33',
-            `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
-          )
-        : paint('32', 'up to date');
+      : id.pr
+        ? staleness?.stale
+          ? paint('33', 'stale (PR head changed)')
+          : paint('32', 'PR head matches')
+        : staleness?.stale
+          ? paint(
+              '33',
+              `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
+            )
+          : paint('32', 'up to date');
   const lines = [
     `Target      ${saved.target.label}${saved.target.baseRef ? ` (base ${saved.target.baseRef})` : ''}`,
     `Confidence  ${paint(scoreCode, `${saved.result.score}/5`)}${saved.result.impact ? `  ·  Impact ${saved.result.impact.level}/5 ${saved.result.impact.band}` : ''}`,
@@ -1030,10 +1225,11 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
       `Last post   ${saved.lastPost.mode}${postAge ? ` (${postAge})` : ''}${saved.lastPost.url ? `: ${saved.lastPost.url}` : ''}`,
     );
   }
+  const target = id.pr ? ` --pr ${id.label}` : ` --base ${oneLine(id.baseRef ?? 'origin/HEAD')}`;
   lines.push(
     paint(
       '2',
-      'Next: `sl --branch` to inspect the branch, `sl review` to re-run, `sl fix` to address, or `sl post` to comment.',
+      `Next: sl show${target} · sl review${target} · sl fix${target}${id.pr ? ' --copy' : ''} · sl post${target}`,
     ),
   );
   deps.write(lines.join('\n'));
@@ -1147,6 +1343,8 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
     prTarget = current.target;
   }
 
+  if (id.pr && (await prHead(id.pr, deps)) !== saved.result.head)
+    throw new Error('PR head changed since review. Run sl again before posting.');
   const selected = openFindings(saved, { includeNotes: values.all });
   if (mode === 'inline' && selected.length === 0) {
     throw new Error(
@@ -1170,13 +1368,14 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
 }
 
 /** `secondlook fix`: address open findings from the last saved review via pi, clipboard, stdout, or $EDITOR. */
-async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
+async function fixCmd(argv: readonly string[], deps: Deps, dismiss = false): Promise<number> {
   const { values, positionals } = parseArgs({
     args: normalizeArgv(argv),
     allowPositionals: true,
     options: {
       pr: { type: 'string' },
       base: { type: 'string' },
+      last: { type: 'boolean', default: false },
       copy: { type: 'boolean', default: false },
       print: { type: 'boolean', default: false },
       editor: { type: 'boolean', default: false },
@@ -1188,44 +1387,42 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     },
   });
   if (values.help) {
-    deps.write(FIX_USAGE);
+    deps.write(
+      dismiss ? 'Usage: sl dismiss <1,3 | P1 | ID | all> [--last | --base ref | --pr ref] [--all]' : FIX_USAGE,
+    );
     return 0;
   }
   const modeCount = Number(values.copy) + Number(values.print) + Number(values.editor);
   if (modeCount > 1) throw new Error('--copy, --print, and --editor cannot be used together');
   if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
 
-  let index: number | undefined;
-  if (positionals[0] !== undefined) {
-    const parsedIndex = Number(positionals[0]);
-    if (!Number.isInteger(parsedIndex) || parsedIndex < 1) {
-      throw new Error(`finding index must be a positive whole number, not "${positionals[0]}"`);
-    }
-    index = parsedIndex;
+  if (dismiss && (!positionals[0] || modeCount || values.model || values.thinking || values.backend)) {
+    throw new Error('use sl dismiss <number, ID, priority or all>');
   }
-
-  const parsed = parseTargetRef(values.pr, undefined, values.base);
-  const id = await resolveStateIdentity(parsed, deps);
+  if (deps.onFixPrompt && !positionals[0]?.trim())
+    throw new Error('Choose findings: /review fix 1,3, P1, an ID, or all.');
+  const last = values.last || (values.pr === undefined && values.base === undefined);
+  const id = await savedTarget(deps, values.pr, values.base, last);
   const saved = await stateFor(id);
   if (!saved) {
     throw new Error(`no saved review for ${id.label} (run \`secondlook review\` first)`);
   }
 
+  if (last && deps.selection?.current && saved.reviewedAt !== deps.selection.current.reviewedAt)
+    throw new Error('This saved review changed. Run /review findings to check the selection.');
   const candidates = openFindings(saved, { includeNotes: values.all });
   if (candidates.length === 0) {
     deps.write(`no open findings to address for ${saved.target.label}`);
     return 0;
   }
 
-  let chosen = candidates;
-  if (index !== undefined) {
-    const picked = candidates[index - 1];
-    if (!picked) {
-      throw new Error(
-        `finding #${index} does not exist (${candidates.length} open ${candidates.length === 1 ? 'finding' : 'findings'})`,
-      );
-    }
-    chosen = [picked];
+  const chosen = selectFindings(candidates, positionals[0]);
+  if (dismiss) {
+    const triage = { ...saved.triage };
+    for (const finding of chosen) triage[findingFingerprint(finding)] = 'dismissed';
+    await id.store!.save(id.key, { ...saved, triage });
+    deps.write(`Dismissed ${chosen.length} for ${oneLine(id.label)}. The review score is unchanged.`);
+    return 0;
   }
 
   const prLabel = saved.target.pr ? `${saved.target.pr.repo}#${saved.target.pr.number}` : undefined;
@@ -1242,12 +1439,42 @@ async function fixCmd(argv: readonly string[], deps: Deps): Promise<number> {
     return 0;
   }
 
+  const check = async () => {
+    if (id.pr) {
+      const { ghRepo: _ambientRepo, ...localDeps } = deps;
+      const repo = await checkoutRepo(localDeps);
+      const head = (await deps.git(['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+      if (
+        repo.toLowerCase() !== id.pr.repo.toLowerCase() ||
+        head !== saved.result.head ||
+        (await deps.git(['status', '--porcelain', '--untracked-files=no'])).trim() ||
+        (await prHead(id.pr, deps)) !== head
+      )
+        throw new Error(
+          'Check out the reviewed PR head with no tracked edits, or run /review on your local changes first.',
+        );
+    } else {
+      const local = await readLocalTarget(id.baseRef!, deps);
+      if (
+        ((await deps.currentBranch?.()) ?? 'HEAD') !== id.label ||
+        local.head.replace(/-dirty$/, '') !== saved.result.head.replace(/-dirty$/, '') ||
+        stalenessOf(saved, local.diff).stale
+      )
+        throw new Error('Files or branch changed since this review. Review again before fixing.');
+    }
+  };
+  if (deps.onFixPrompt) {
+    deps.onFixPrompt(prompt, check);
+    return 0;
+  }
+
   if (saved.target.kind === 'pr') {
     throw new Error(
       'cannot edit or launch pi against a temporary PR review (check out the branch locally, or use --copy / --print)',
     );
   }
   if (!deps.actions) throw new Error('interactive actions are not available in this host');
+  await check();
   const root = (await deps.git(['rev-parse', '--show-toplevel'])).trim();
   if (values.editor) {
     const first = chosen[0]!;
@@ -1281,6 +1508,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       repo: { type: 'string', short: 'R' },
       branch: { type: 'boolean' },
       quick: { type: 'boolean', default: false },
+      sweep: { type: 'boolean', default: false },
       fresh: { type: 'boolean', default: false },
       backend: { type: 'string' },
       model: { type: 'string' },
@@ -1329,12 +1557,17 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     throw new Error(`--types takes a list of ${TYPES.join(', ')} (or all), not "${values.types}"`);
   }
 
+  if (values.sweep && values.quick) throw new Error('--sweep and --quick cannot be combined');
+  if (values.sweep && !types.includes('logic')) throw new Error('--sweep requires logic reviews');
   const impact = values.impact;
   if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
-  const requested = modelSettings(await readDefaults(deps.configPath), values);
-  const settings = deps.resolveSettings?.(requested) ?? requested;
+  const {
+    base: settings,
+    fallback,
+    routes,
+  } = reviewPlan(await readDefaults(deps.configPath), values, deps.resolveSettings ?? ((s) => s));
   const { backend, model } = settings;
   if (values.cwd !== undefined) deps = inDirectory(deps, values.cwd);
   const baseRef = parsed.baseRef;
@@ -1356,7 +1589,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     parsed.pr.repo = repo;
   }
   if (!parsed.pr && !parsed.prCurrent && !values.branch && values.base === undefined) {
-    if (useTui && !mode.forceRun) {
+    if (useTui && !mode.forceRun && !values.sweep) {
       const selectedRepo = repo ?? (await checkoutRepo(deps));
       if (!deps.dashboard) throw new Error('PR dashboard unavailable in this host');
       if (deps.signal?.aborted) return 0;
@@ -1365,7 +1598,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       const number = await deps.dashboard({
         repo: selectedRepo,
         prs,
-        settings: describeSettings(settings),
+        settings: describeSettings(settings) + (Object.keys(routes).length ? ' · reviewer overrides' : ''),
         color: Boolean(tty?.color),
         ...(deps.signal ? { signal: deps.signal } : {}),
       });
@@ -1381,10 +1614,25 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   const loadedSaved = await loadSavedState(id);
   let saved = loadedSaved.state;
   const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
+  const roles: Reviewer[] = [];
+  if (types.includes('logic')) {
+    roles.push('general', 'verify');
+    if (!values.quick) roles.push('edge-cases', 'integration');
+  }
+  if (types.some((t) => t !== 'logic')) roles.push('notes');
+  if (impact === 'model') roles.push('impact');
+  const runners = roles.map((role) => routes[role] ?? fallback);
+  const endpoints = ['openai', 'anthropic'].flatMap((name) => {
+    const endpoint = process.env[name.toUpperCase() + '_BASE_URL']?.trim().replace(/\/+$/, '');
+    return endpoint && runners.some((r) => r.backend === name) ? [[name, endpoint]] : [];
+  });
+  const endpointHash = endpoints.length ? diffHashOf(JSON.stringify(endpoints)) : undefined;
   const matchesSettings = (state: ReviewState): boolean =>
     state.options?.backend === backend &&
     state.options?.model === model &&
-    (state.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING);
+    state.options?.endpointHash === endpointHash &&
+    JSON.stringify(state.options?.reviewers ?? {}) === JSON.stringify(routes) &&
+    (state.options?.thinking ?? DEFAULT_THINKING) === fallback.thinking;
   const staleWarning = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
   const executeReviewPass = async (opts: {
@@ -1441,26 +1689,52 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       }
 
       const slot = limited(SESSIONS_AT_ONCE);
+      const sessions: ReviewSession[] = [];
+      let checked = false;
       const host: Host = {
         tools: values['no-tools'] ? [] : TOOLS,
         ...(progress ? { progress: (event) => progress.emit(event) } : {}),
         run: (request) =>
           slot(async () => {
             if (signal?.aborted) throw new Error('review cancelled');
-            if (useTui && backend === 'pi' && !model) {
-              throw new Error(
-                'choose a Pi model with sl config --backend pi --model provider/id or --model provider/id',
-              );
+            // Wait for a real cache miss, but check the entire lineup before paying for any lens.
+            if (!checked) {
+              for (const candidate of runners) {
+                if (useTui && candidate.backend === 'pi' && !candidate.model)
+                  throw new Error(
+                    'choose a Pi model with sl config --backend pi --model provider/id or --model provider/id',
+                  );
+                deps.requireBackend?.(candidate.backend);
+              }
+              checked = true;
             }
-            return deps.session({
-              prompt: request.prompt,
-              tools: request.tools,
-              cwd: target.cwd,
-              model,
-              thinking: values.thinking ?? DEFAULT_THINKING,
-              backend,
-              ...(signal ? { signal } : {}),
-            });
+            const runner = routes[request.lens as Reviewer] ?? fallback;
+            const session: ReviewSession = { lens: request.lens, ...runner };
+            sessions.push(session);
+            try {
+              const reply = await deps.session({
+                prompt: request.prompt,
+                tools: request.tools,
+                cwd: target.cwd,
+                model: runner.model,
+                thinking: runner.thinking,
+                backend: runner.backend,
+                ...(signal ? { signal } : {}),
+              });
+              if (reply.reportedModel) session.reportedModel = reply.reportedModel;
+              if (reply.reportedThinking) session.reportedThinking = reply.reportedThinking;
+              if (reply.usage?.tokens !== undefined) session.tokens = reply.usage.tokens;
+              if (reply.usage?.usd !== undefined) session.usd = reply.usage.usd;
+              return {
+                ...reply,
+                onInvalid: () => {
+                  session.failed = true;
+                },
+              };
+            } catch (error) {
+              session.failed = true;
+              throw error;
+            }
           }),
         readBase: async (path) => {
           try {
@@ -1488,12 +1762,14 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
               JSON.stringify([
                 id.pr ? [id.key, target.base, target.head] : target.cwd,
                 settings,
-                values.thinking ?? DEFAULT_THINKING,
+                routes,
+                endpointHash,
+                fallback.thinking,
                 context,
               ]),
             );
       let prior: Result | undefined;
-      if (!opts.fresh) {
+      if (!opts.fresh && !values.sweep) {
         if (explicitState !== undefined) {
           const loadedPrior = await priorFrom(explicitState);
           if (loadedPrior.status === 'ok' && loadedPrior.result.secondlookCacheKey === secondlookCacheKey)
@@ -1510,6 +1786,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           diff: target.diff,
           head: target.head,
           quick: values.quick,
+          sweep: values.sweep,
           types,
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
@@ -1518,12 +1795,23 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         host,
       );
       if (signal?.aborted) throw new Error('review cancelled');
+      result.sessions = sessions;
       const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
       if (result.usage.runs > 0 && broke >= result.usage.runs) {
         throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
       }
       const moved = target.checkMoved ? await target.checkMoved() : false;
       if (signal?.aborted) throw new Error('review cancelled');
+      if (
+        saved &&
+        !moved &&
+        saved.diffHash !== diffHashOf(target.diff) &&
+        saved.options?.quick === values.quick &&
+        saved.options.types?.join(',') === types.join(',')
+      ) {
+        const delta = reviewDelta(saved.result, result);
+        if (delta) result.delta = delta;
+      }
       if (explicitState !== undefined && !moved) {
         await writeFile(explicitState, `${JSON.stringify({ ...result, secondlookCacheKey }, null, 2)}\n`);
       }
@@ -1547,6 +1835,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           ...(detectedPr ? { pr: detectedPr } : {}),
         },
         reviewedAt: new Date().toISOString(),
+        ...(id.pr ? { workspace: deps.cwd } : {}),
         result,
         diff: target.diff,
         diffHash: diffHashOf(target.diff),
@@ -1556,9 +1845,14 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         options: {
           types: [...types],
           quick: values.quick,
+          ...(values.sweep ? { sweep: true } : {}),
           ...(impact ? { impact } : {}),
           ...(context ? { context } : {}),
+          ...(values.context !== undefined ? { customContext: true } : {}),
           ...settings,
+          ...(Object.keys(routes).length ? { reviewers: routes } : {}),
+          ...(endpointHash ? { endpointHash } : {}),
+          ...(values.model !== undefined || values.backend !== undefined ? { explicitRunner: true } : {}),
           ...(values.thinking ? { thinking: values.thinking } : {}),
           ...(values['no-tools'] ? { noTools: true } : {}),
         },
@@ -1566,6 +1860,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       if (id.store && !moved) {
         await id.store.save(id.key, nextState);
         saved = nextState;
+        if (deps.selection)
+          deps.selection.current = { key: id.key, reviewedAt: nextState.reviewedAt, target: nextState.target };
       }
 
       const prLabel = detectedPr ? `${detectedPr.repo}#${detectedPr.number}` : undefined;
@@ -1589,6 +1885,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (useTui && deps.tui) {
     const hasReviewOptions = Boolean(
       values.fresh ||
+      values.sweep ||
       values.quick ||
       values.types !== undefined ||
       values.impact !== undefined ||
@@ -1723,6 +2020,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           activePr = targetPr;
         }
         if (!targetPr) throw new Error('no pull request target available');
+        if (id.pr && (await prHead(id.pr, deps)) !== currentState.result.head)
+          throw new Error('PR head changed since review. Re-review before posting.');
         return postKind === 'inline'
           ? postInline(targetPr, currentState.result, currentState.diff, deps.gh, {
               verbose: values.verbose,
@@ -1732,6 +2031,26 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       },
       ...(deps.actions
         ? {
+            ...(deps.actions.openUrl
+              ? {
+                  onOpenFinding: async (finding, currentState) => {
+                    const pr = activePr ?? currentState.target.pr;
+                    if (!pr || !validRepo(pr.repo) || !/^[1-9]\d*$/.test(pr.number))
+                      throw new Error('no valid PR target');
+                    if (
+                      currentState.result.head.endsWith('-dirty') ||
+                      (await prHead(pr, deps)) !== currentState.result.head
+                    )
+                      throw new Error('This review does not match the PR head. Push and review again first.');
+                    const file = parseDiff(currentState.diff).find((f) => f.path === finding.path);
+                    if (!file || !Number.isSafeInteger(finding.line) || finding.line < 1)
+                      throw new Error('invalid finding location');
+                    await deps.actions!.openUrl!(
+                      `https://github.com/${pr.repo}/pull/${pr.number}/files#diff-${diffHashOf(file.path)}${file.deleted ? 'L' : 'R'}${finding.line}`,
+                    );
+                  },
+                }
+              : {}),
             onCopy: async (_selected, prompt) => {
               await deps.actions!.copyToClipboard(prompt);
             },
@@ -1840,11 +2159,23 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
 export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
   const cmd = argv[0];
+  if (cmd === 'doctor') {
+    const result = await doctorCmd(argv.slice(1), deps.configPath);
+    deps.write(result.text);
+    return result.ok ? 0 : 1;
+  }
+  if (cmd === 'models') {
+    deps.write(await modelsCmd(argv.slice(1), deps.configPath, Boolean(deps.tui)));
+    return 0;
+  }
   if (cmd === 'config') {
     deps.write(await configCmd(argv.slice(1), deps.configPath));
     return 0;
   }
   if (cmd === 'threads') return threads(argv.slice(1), deps);
+  if (cmd === 'show' || cmd === 'history' || cmd === 'findings' || cmd === 'again')
+    return savedCmd(cmd, argv.slice(1), deps);
+  if (cmd === 'dismiss') return fixCmd(argv.slice(1), deps, true);
   if (cmd === 'status') return statusCmd(argv.slice(1), deps);
   if (cmd === 'post') return postCmd(argv.slice(1), deps);
   if (cmd === 'fix') return fixCmd(argv.slice(1), deps);

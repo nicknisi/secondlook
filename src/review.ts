@@ -33,6 +33,20 @@ const SPECIALISTS: Lens[] = [
   },
 ];
 
+const SWEEP_FOCUS: Record<string, string> = {
+  general:
+    'Follow inputs through branches, mutations and side effects. Check which invariants can now fail and whether tests would catch it.',
+  'edge-cases':
+    'Walk each exit and interruption point. What state or resources remain after partial success, retry or overlapping operations?',
+  integration:
+    'Trace each changed value or error from producer to consumers. Check defaults, persisted state and call sites that still expect the previous contract.',
+};
+
+function sweepGuide(lens: Lens): string {
+  return `Inventory every changed file and hunk in this diff before reporting. For each area, compare old and new behavior and trace multiple distinct failure modes within your focus. ${SWEEP_FOCUS[lens.name]} Keep looking after the first defect, including on the same line.
+Before returning, revisit your inventory for missed paths: failure and recovery, concurrency, and callers that depend on old behavior. Check each trigger against the code and discard speculation. Return all independently actionable issues, with no quota. Give each distinct defect a specific title naming the root cause. Combine symptoms of the same root cause and point to the line that needs fixing.`;
+}
+
 const NOTE = {
   syntax:
     'syntax: the language or one of its libraries used against its contract or documented best practice, such as a deprecated call, an unsafe construct where a safe one exists, or an API that works here only by accident.',
@@ -40,10 +54,10 @@ const NOTE = {
 } as const;
 
 /** Notes run separately so looking for nits takes nothing from looking for bugs. */
-function builtIn(types: readonly FindingType[], quick = false): Lens[] {
+function builtIn(types: readonly FindingType[], quick = false, sweep = false): Lens[] {
   const logic = (quick ? [GENERAL] : [GENERAL, ...SPECIALISTS]).map((lens) => ({
     ...lens,
-    instructions: `${lens.instructions}\n\n${CHANGE_GUIDE}`,
+    instructions: `${lens.instructions}\n\n${CHANGE_GUIDE}${sweep ? `\n\n${sweepGuide(lens)}` : ''}`,
   }));
   const small = (['syntax', 'style'] as const).filter((type) => types.includes(type));
   const notes: Lens = {
@@ -93,7 +107,12 @@ const VERDICTS_SCHEMA = {
       items: {
         type: 'object',
         required: ['n', 'keep', 'why'],
-        properties: { n: { type: 'integer' }, keep: { type: 'boolean' }, why: { type: 'string' } },
+        properties: {
+          n: { type: 'integer' },
+          keep: { type: 'boolean' },
+          why: { type: 'string' },
+          duplicateOf: { type: 'integer', minimum: 1 },
+        },
       },
     },
   },
@@ -236,13 +255,22 @@ function lensPrompt(
     .join('\n\n');
 }
 
-function verifyPrompt(blockers: readonly Finding[], unit: Unit, tools: readonly Tool[], context?: string): string {
+function verifyPrompt(
+  blockers: readonly Finding[],
+  unit: Unit,
+  tools: readonly Tool[],
+  context?: string,
+  sweep = false,
+): string {
   const goal = context?.trim().slice(0, MAX_CONTEXT_CHARS) ?? '';
   return [
     'Another reviewer marked these findings as blocking a code change. Decide for each whether it holds and genuinely should block the merge.',
     toolsLine(tools),
     "Keep a finding (keep: true) only when you can name the lines that prove a real defect or explicit merge-blocking rule violation within the change's stated scope. Return keep: false (downgrading to P2) for false positives, minor edge cases, style or component-choice guidelines that do not break behavior, or concerns outside the stated scope (such as production concerns in a dev-only preview).",
     'Keep "why" to 1 short sentence: when keeping, cite only the confirming line(s) without repeating the finding; when downgrading, state briefly why it should not block.',
+    sweep &&
+      blockers.length > 1 &&
+      'When two verified reports describe the same root cause and need the same repair, keep both true but mark the later one with "duplicateOf": the earlier finding number. Sharing a line alone does not make two defects duplicates. Omit duplicateOf if unsure.',
     `Findings:\n${listed(blockers)}`,
     fenceFor(goal),
     'Reply with JSON only, one verdict for each finding by its number.\n{"verdicts":[{"n":1,"keep":true,"why":"1 short sentence citing the confirming lines or why it should not block"}]}',
@@ -301,23 +329,33 @@ function sameBasis(a: Record<string, string>, b: Record<string, string>): boolea
   return keysA.length === keysB.length && keysA.every((key) => a[key] === b[key]);
 }
 
-/**
- * One finding per line, keeping the highest priority: the same bug reported twice must not count twice.
- * A note and a finding that counts can share a line, since only one of them is scored.
- * The one that loses goes to `dropped`, since it may be a different problem on that line.
- */
-// shortcut: near-duplicates a few lines apart still count twice, merge them if the eval shows inflated scores.
-function onePerLine(findings: readonly Finding[], dropped: Result['dropped']): Finding[] {
-  const kept = new Map<string, Finding>();
-  for (const finding of findings) {
-    const key = `${finding.path}:${finding.line}:${counts(finding)}`;
-    const other = kept.get(key);
-    const wins = !other || RANK[finding.priority] < RANK[other.priority];
-    const loser = wins ? other : finding;
-    if (loser) dropped.push({ finding: loser, reason: 'another finding is at the same line' });
-    if (wins) kept.set(key, finding);
+const normalizedTitle = (finding: Finding): string =>
+  finding.title
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/, '');
+
+/** Keep the highest priority per line (per defect in a sweep), separating scored findings from notes. */
+function coalesce(findings: readonly Finding[], dropped: Result['dropped'], sweep = false): Finding[] {
+  const reason = sweep ? 'duplicate finding at the same line' : 'another finding is at the same line';
+  function unique(list: readonly Finding[], identity: (finding: Finding) => string | string[]): Finding[] {
+    const kept = new Map<string, Finding>();
+    for (const finding of list) {
+      const key = JSON.stringify([finding.path, finding.line, counts(finding), identity(finding)]);
+      const other = kept.get(key);
+      const wins = !other || RANK[finding.priority] < RANK[other.priority];
+      const loser = wins ? other : finding;
+      if (loser) dropped.push({ finding: loser, reason });
+      if (wins) kept.set(key, finding);
+    }
+    return [...kept.values()];
   }
-  return [...kept.values()];
+  if (!sweep) return unique(findings, () => '');
+  // shortcut: require identical evidence and repair for differently titled reports; don't guess at paraphrases.
+  return unique(unique(findings, normalizedTitle), (finding) =>
+    finding.fix && finding.why.trim() ? [finding.why.trim(), finding.fix] : normalizedTitle(finding),
+  );
 }
 
 /**
@@ -327,6 +365,10 @@ function onePerLine(findings: readonly Finding[], dropped: Result['dropped']): F
  */
 export async function review(input: Input, host: Host): Promise<Result> {
   const started = performance.now();
+  const custom = input.lenses?.length ? input.lenses : undefined;
+  const types = input.types?.length ? input.types : (['logic'] as const);
+  if (input.sweep && input.quick) throw new Error('sweep and quick cannot be combined');
+  if (input.sweep && (custom || !types.includes('logic'))) throw new Error('sweep requires built-in logic reviewers');
   const changed = parseDiff(input.diff);
   // A wrong base or an empty command output must not pass as a clean review.
   if (changed.length === 0) throw new Error('the diff has no files to review');
@@ -338,8 +380,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   );
   const files = changed.filter((file) => !rules.get(file.path)?.ignored);
   const byPath = new Map(files.map((file) => [file.path, file]));
-  const custom = input.lenses?.length ? input.lenses : undefined;
-  const lenses = custom ?? builtIn(input.types?.length ? input.types : ['logic'], input.quick);
+  const lenses = custom ?? builtIn(types, input.quick, input.sweep);
   const asked = new Set(lenses.map((lens) => lens.name));
 
   // A file's earlier review still stands only if its hunks, its rules, the lenses and the tools are all the same.
@@ -353,7 +394,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
     ]),
   );
   // A prior Result comes back from disk, so it may be from another version of this shape.
-  const prior = input.prior?.version === 1 ? input.prior : undefined;
+  // Hash misses alone still feed earlier findings into prompts, even from incomplete units.
+  const prior = !input.sweep && input.prior?.version === 1 && !input.prior.sweep ? input.prior : undefined;
   const before = new Map((prior?.files ?? []).map((file) => [file.path, file.hash]));
   const unchanged = (file: ChangedFile): boolean => before.get(file.path) === keys.get(file.path);
   // A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change
@@ -369,13 +411,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const failed: Result['coverage']['failed'] = [];
   const dropped: Result['dropped'] = [];
 
-  const ask = async (lens: string, prompt: string, schema: object): Promise<string | undefined> => {
+  const ask = async (lens: string, prompt: string, schema: object) => {
     usage.runs += 1;
     try {
       const reply = await host.run({ lens, prompt, tools: host.tools, schema });
       usage.tokens += reply.usage?.tokens ?? 0;
       usage.usd += reply.usage?.usd ?? 0;
-      return reply.text;
+      return reply;
     } catch (error) {
       failed.push({ lens, error: error instanceof Error ? error.message : String(error) });
       return undefined;
@@ -432,6 +474,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
         return { ...evaluated, basis: impactBasis };
       }
       host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
+      reply.onInvalid?.();
       return { ...floor, error: 'the reply was not the JSON asked for' };
     } catch (error) {
       host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
@@ -469,14 +512,17 @@ export async function review(input: Input, host: Host): Promise<Result> {
         lenses.map(async (lens) => {
           // Each lens checks its own earlier findings again: a bug shown to the notes lens would come back as a note.
           const mine = earlier.filter((finding) => finding.lens === lens.name);
-          const text = await ask(
+          const reply = await ask(
             lens.name,
             lensPrompt(lens, unit, rules, host.tools, mine, input.context),
             FINDINGS_SCHEMA,
           );
-          if (text === undefined) return undefined;
-          const found = findingsOf(text, lens);
-          if (!found) failed.push({ lens: lens.name, error: 'the reply was not the JSON asked for' });
+          if (!reply) return undefined;
+          const found = findingsOf(reply.text, lens);
+          if (!found) {
+            reply.onInvalid?.();
+            failed.push({ lens: lens.name, error: 'the reply was not the JSON asked for' });
+          }
           return found;
         }),
       );
@@ -527,7 +573,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
             );
           }
           if (matchIndex === -1) {
-            matchIndex = earlier.findIndex((prev, idx) => eligible(prev, idx) && prev.line === finding.line);
+            matchIndex = earlier.findIndex(
+              (prev, idx) => eligible(prev, idx) && prev.id === undefined && prev.line === finding.line,
+            );
           }
           if (matchIndex !== -1) {
             claimedEarlier.add(matchIndex);
@@ -544,7 +592,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
           }
         }
       }
-      const kept = onePerLine(pointed, dropped);
+      const kept = coalesce(pointed, dropped, input.sweep);
       // Earlier findings a lens was asked about and did not report again. What happens to them waits for the second look.
       const omitted = complete
         ? earlier.filter(
@@ -562,23 +610,38 @@ export async function review(input: Input, host: Host): Promise<Result> {
         : [];
 
       const blockers = kept.filter((finding) => finding.priority !== 'P2');
+      if (input.sweep) blockers.sort((a, b) => RANK[a.priority] - RANK[b.priority]);
       if (blockers.length > 0) {
         const verifyStage = units.length > 1 ? `verify-${unitIndex + 1}` : 'verify';
         const blockerWord = blockers.length === 1 ? 'blocking finding' : 'blocking findings';
         host.progress?.({ stage: verifyStage, label: `verifying ${blockers.length} ${blockerWord}`, state: 'start' });
-        const text = await ask('verify', verifyPrompt(blockers, unit, host.tools, input.context), VERDICTS_SCHEMA);
-        const verdicts = text === undefined ? undefined : jsonObject(text)?.['verdicts'];
-        if (Array.isArray(verdicts)) {
+        const reply = await ask(
+          'verify',
+          verifyPrompt(blockers, unit, host.tools, input.context, input.sweep),
+          VERDICTS_SCHEMA,
+        );
+        const verdicts = reply && jsonObject(reply.text)?.['verdicts'];
+        const answers = Array.isArray(verdicts) ? verdicts.filter(isRecord) : undefined;
+        const verified = answers && blockers.map((_, i) => answers.find((item) => Number(item['n']) === i + 1));
+        if (verified && (!input.sweep || verified.every((item) => typeof item?.['keep'] === 'boolean'))) {
           let keptCount = 0;
           blockers.forEach((finding, index) => {
-            const verdict = verdicts.filter(isRecord).find((item) => Number(item['n']) === index + 1);
+            const verdict = verified[index];
             finding.check = typeof verdict?.['why'] === 'string' ? verdict['why'] : 'the second look gave no verdict';
             // Unproven means not blocking: a false blocker costs the author a fix round.
             if (verdict?.['keep'] !== true) {
               finding.was = finding.priority;
               finding.priority = 'P2';
             } else {
-              keptCount += 1;
+              const duplicate = verdict['duplicateOf'];
+              const earlier =
+                typeof duplicate === 'number' && Number.isInteger(duplicate) && duplicate <= index
+                  ? blockers[duplicate - 1]
+                  : undefined;
+              if (input.sweep && earlier && earlier.priority !== 'P2' && kept.includes(earlier)) {
+                dropped.push({ finding, reason: 'verifier confirmed the same root cause as finding ' + duplicate });
+                kept.splice(kept.indexOf(finding), 1);
+              } else keptCount += 1;
             }
           });
           host.progress?.({
@@ -588,7 +651,12 @@ export async function review(input: Input, host: Host): Promise<Result> {
           });
         } else {
           // The second look itself broke, so the blockers stand unchecked and the unit is reviewed again next time.
-          if (text !== undefined) failed.push({ lens: 'verify', error: 'the reply was not the JSON asked for' });
+          reply?.onInvalid?.();
+          if (reply)
+            failed.push({
+              lens: 'verify',
+              error: verified ? 'missing a verdict for a blocker' : 'the reply was not the JSON asked for',
+            });
           host.progress?.({ stage: verifyStage, label: 'second look failed', state: 'fail' });
           complete = false;
         }
@@ -605,19 +673,34 @@ export async function review(input: Input, host: Host): Promise<Result> {
 
   const carriedFrom = new Set(cached.map((file) => file.path));
   // A session can report a line in a file from another unit, so merge once more across all of them.
-  const findings = onePerLine(
+  const findings = coalesce(
     [
       ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
       ...perUnit.flatMap((unit) => unit.findings),
     ],
     dropped,
+    input.sweep,
   ).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
+  if (input.sweep) {
+    // Preserve the normal code ID unless multiple distinct defects actually share an anchor.
+    const ids = new Set<string>();
+    const shared = new Set<string>();
+    for (const { id } of findings)
+      if (id) {
+        if (ids.has(id)) shared.add(id);
+        ids.add(id);
+      }
+    for (const finding of findings)
+      if (finding.id && shared.has(finding.id))
+        finding.id = findingId(finding.path, finding.id, GENERAL.name, normalizedTitle(finding));
+  }
   const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
   const impact = await staked;
 
   return {
     version: 1,
+    ...(input.sweep ? { sweep: true } : {}),
     head: input.head,
     score: score(findings, coverage),
     findings,

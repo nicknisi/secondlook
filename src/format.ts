@@ -51,7 +51,7 @@ const style = (color: boolean, code: string, text: string): string =>
 function wrap(text: string, width: number, indent: string, nextIndent: string = indent): string[] {
   if (width <= 0) return [`${indent}${text}`];
   const limit = Math.max(width, indent.length + 20);
-  const words = text.split(' ').filter(Boolean);
+  const words = text.split(/(?<! ) (?! )/).filter(Boolean);
   if (words.length === 0) return [];
   const lines: string[] = [];
   let prefix = indent;
@@ -76,9 +76,9 @@ function wrap(text: string, width: number, indent: string, nextIndent: string = 
 const short = (head: string): string => head.replace(/^([0-9a-f]{12})[0-9a-f]{28}(?![0-9a-f])/i, '$1');
 
 // Finding text is written by a model that read the code under review, so it is untrusted: keep it to one line with no control characters.
-const oneLine = (text: string): string =>
+export const oneLine = (text: string): string =>
   text
-    .replace(/\s+/g, ' ')
+    .replace(/[^\S ]+/g, ' ')
     .replace(/\p{Cc}/gu, '')
     .trim();
 
@@ -87,7 +87,9 @@ const oneLine = (text: string): string =>
 const cell = (text: string): string =>
   oneLine(text)
     .replace(/[\\`*_[\]<>|~]/g, '\\$&')
-    .replace(/[@#]/g, '$&\u200b');
+    .replace(/[@#]/g, '$&\u200b')
+    // GitHub collapses ordinary spaces in rendered prose and tables.
+    .replace(/ {2,}/g, (spaces) => ' ' + '&nbsp;'.repeat(spaces.length - 1));
 
 const scoreColor = (score: Result['score']): string =>
   score === 5 ? ANSI.boldGreen : score === 4 ? ANSI.boldCyan : score === 3 ? ANSI.boldYellow : ANSI.boldRed;
@@ -148,6 +150,33 @@ function covered(result: Result): string {
   return `${reviewed + cached} of ${plural(files, 'file')} reviewed${cached > 0 ? ` (${cached} carried over unchanged)` : ''}`;
 }
 
+export function deltaLine(result: Result): string | undefined {
+  const delta = result.delta;
+  if (!delta) return undefined;
+  return `${delta.previousScore}/5 → ${result.score}/5 · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
+}
+
+/** Keep runner names and costs local, not in posted review comments. */
+export function reviewerLines(result: Result): string[] {
+  if (!Array.isArray(result.sessions)) return [];
+  const totals = new Map<string, { runs: number; tokens: number | undefined; usd: number | undefined }>();
+  for (const s of result.sessions) {
+    if (!s || typeof s.lens !== 'string' || typeof s.backend !== 'string') continue;
+    const model = s.reportedModel || (s.model ? s.model + ' (requested)' : 'backend default');
+    const thinking = s.reportedThinking || (s.thinking ? s.thinking + ' (requested)' : 'unknown');
+    const label = oneLine(`${s.lens} · ${s.backend} · ${model} · ${thinking}${s.failed ? ' · failed' : ''}`);
+    const row = totals.get(label) ?? { runs: 0, tokens: 0, usd: 0 };
+    row.runs++;
+    row.tokens = row.tokens !== undefined && typeof s.tokens === 'number' ? row.tokens + s.tokens : undefined;
+    row.usd = row.usd !== undefined && typeof s.usd === 'number' ? row.usd + s.usd : undefined;
+    totals.set(label, row);
+  }
+  return [...totals].map(
+    ([label, { runs, tokens, usd }]) =>
+      `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`,
+  );
+}
+
 /** A Result as plain (or ANSI-colored) text, for a terminal. */
 export function toText(result: Result, options: TextOptions = {}): string {
   const color = options.color ?? false;
@@ -168,6 +197,12 @@ export function toText(result: Result, options: TextOptions = {}): string {
     '',
   );
 
+  const delta = deltaLine(result);
+  if (delta) {
+    lines.push(delta);
+    for (const previous of result.delta!.notReported) lines.push(...wrap(oneLine(previous), width, '  - '));
+    lines.push('');
+  }
   const counted = ordered(result.findings.filter(counts));
   const notes = ordered(result.findings.filter((finding) => !counts(finding)));
   counted.forEach((finding, index) => {
@@ -179,7 +214,9 @@ export function toText(result: Result, options: TextOptions = {}): string {
       : finding.check
         ? style(color, ANSI.green, '  [verified]')
         : '';
-    lines.push(`  ${badge}  ${where}${tag}`);
+    const id = findingFingerprint(finding);
+    const fresh = result.delta?.added.includes(id) ? 'new ' : '';
+    lines.push(`  ${badge}  ${where}${tag}  ${fresh}${id.slice(0, 8)}`);
     lines.push(...wrap(oneLine(finding.title), width, '      ').map((line) => style(color, ANSI.bold, line)));
     const why = oneLine(findingDetail(finding));
     if (why) lines.push(...wrap(why, width, '      '));
@@ -211,7 +248,16 @@ export function toText(result: Result, options: TextOptions = {}): string {
   for (const failed of result.coverage.failed) {
     lines.push(style(color, ANSI.red, `session "${oneLine(failed.lens)}" failed: ${oneLine(failed.error)}`));
   }
+  let duplicates = 0;
   for (const { finding, reason: why } of result.dropped) {
+    if (
+      result.sweep &&
+      !verbose &&
+      (why === 'duplicate finding at the same line' || why.startsWith('verifier confirmed the same root cause'))
+    ) {
+      duplicates++;
+      continue;
+    }
     lines.push(
       ...wrap(
         `set aside: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(why)})`,
@@ -221,6 +267,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
       ).map((line) => style(color, ANSI.dim, line)),
     );
   }
+  if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
   if (result.sources.length > 0) {
     lines.push(
       ...wrap(`rules from: ${result.sources.map(oneLine).join(', ')}`, width, '', '  ').map((line) =>
@@ -228,13 +275,16 @@ export function toText(result: Result, options: TextOptions = {}): string {
       ),
     );
   }
+  for (const line of reviewerLines(result))
+    lines.push(...wrap(line, width, '  ', '    ').map((row) => style(color, ANSI.dim, row)));
   const { ms, runs, usd } = result.usage;
+  const partial = Array.isArray(result.sessions) && result.sessions.some((s) => s?.usd === undefined);
   if (result.origin === undefined) {
     lines.push(
       style(
         color,
         ANSI.dim,
-        `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`,
+        `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}${partial ? ' reported (partial)' : ''}` : ''}`,
       ),
     );
   }
@@ -246,12 +296,15 @@ export interface CommentOptions {
   verbose?: boolean;
 }
 
+// Keep the original normalization for persisted IDs and GitHub markers, not displayed examples.
+const identityText = (text: string): string => oneLine(text.replace(/\s+/g, ' '));
+
 const ID_RE = /^[0-9a-f]{12}$/i;
 
 /** Deterministic 12-char identity anchored on path, code anchor, lens, and finding kind (independent of wording). */
 export function findingId(path: string, anchor: string, lens: string, kind: string): string {
   return createHash('sha256')
-    .update(`${oneLine(path)}\0${anchor}\0${lens}\0${kind}`)
+    .update(`${identityText(path)}\0${anchor}\0${lens}\0${kind}`)
     .digest('hex')
     .slice(0, 12);
 }
@@ -259,7 +312,7 @@ export function findingId(path: string, anchor: string, lens: string, kind: stri
 /** Legacy 12-char fingerprint based on path, line, and title (fallback and dual-match for pre-id PR markers). */
 export function legacyFindingFingerprint(finding: Finding): string {
   return createHash('sha256')
-    .update(`${oneLine(finding.path)}\0${finding.line}\0${oneLine(finding.title)}`)
+    .update(`${identityText(finding.path)}\0${finding.line}\0${identityText(finding.title)}`)
     .digest('hex')
     .slice(0, 12);
 }

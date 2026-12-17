@@ -1,5 +1,5 @@
 import { diffSnippet, parseDiff, type ChangedFile } from './diff.js';
-import { findingDetail, findingFingerprint } from './format.js';
+import { deltaLine, findingDetail, findingFingerprint, reviewerLines } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { counts } from './score.js';
 import {
@@ -65,10 +65,7 @@ const sanitize = (text: string): string =>
     .replace(/\t/g, '  ')
     .replace(/\p{Cc}/gu, '');
 
-const oneLine = (text: string): string =>
-  sanitize(text.replace(ANSI_RE, '').replace(/[\r\n]+/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
+const oneLine = (text: string): string => sanitize(text.replace(ANSI_RE, '').replace(/[\r\n]+/g, ' ')).trim();
 
 const visibleWidth = (styled: string): number => [...styled.replace(ANSI_RE, '')].length;
 
@@ -133,7 +130,7 @@ function formatElapsed(ms: number): string {
 
 function wrapPlain(text: string, width: number): string[] {
   const limit = Math.max(12, width);
-  const words = text.split(' ').filter(Boolean);
+  const words = text.split(/(?<! ) (?! )/).filter(Boolean);
   if (words.length === 0) return [];
   const lines: string[] = [];
   let line = '';
@@ -202,6 +199,7 @@ export function runDashboard(options: DashboardOptions, io: TuiIO): Promise<numb
   if (signal?.aborted) return Promise.resolve(undefined);
   return new Promise((resolve) => {
     let cursor = 0;
+    const fits = () => io.size().rows >= 4 && io.size().cols >= 16;
     const render = (): void => {
       const { cols, rows } = io.size();
       const style = (code: string, text: string): string => (io.color ? `\u001b[${code}m${text}\u001b[0m` : text);
@@ -222,7 +220,7 @@ export function runDashboard(options: DashboardOptions, io: TuiIO): Promise<numb
         lines.push(active ? style('1;36', title) : title, style('2', meta));
       }
       lines.push('', prs.length ? '  ↑↓ j/k move    Enter review    q/Esc quit' : '  q/Esc quit');
-      const frame = lines
+      const frame = (fits() ? lines : ['Resize to select a PR, or q to quit'])
         .slice(0, rows)
         .map((line) => truncateStyled(line, cols))
         .join('\n');
@@ -239,7 +237,7 @@ export function runDashboard(options: DashboardOptions, io: TuiIO): Promise<numb
     };
     const offKey = io.onKey((key) => {
       if (key === 'q' || key === '\u001b' || key === '\u0003') return cancel();
-      if (!prs.length) return;
+      if (!prs.length || !fits()) return;
       if (key === '\r' || key === '\n') return finish(prs[cursor]!.number);
       if (key === 'j' || key === '\u001b[B') cursor = Math.min(cursor + 1, prs.length - 1);
       else if (key === 'k' || key === '\u001b[A') cursor = Math.max(cursor - 1, 0);
@@ -296,6 +294,8 @@ export interface TuiOptions {
   onFix?: (selected: readonly Finding[], prompt: string) => Promise<void>;
   /** Open the highlighted finding at `file:line` in `$VISUAL` / `$EDITOR`. */
   onEdit?: (finding: Finding) => Promise<void>;
+  /** Open the highlighted finding on GitHub for a PR. */
+  onOpenFinding?: (finding: Finding, state: ReviewState) => Promise<void>;
   /** Copy a structured fix prompt to the system clipboard. */
   onCopy?: (selected: readonly Finding[], prompt: string) => Promise<void>;
   io: TuiIO;
@@ -335,6 +335,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   let allItems: Finding[] = [];
   const selected = new Set<string>(); // finding fingerprints
 
+  let lastTriage: { finding: Finding; previous: FindingStatus; checked: boolean } | undefined;
+  let search = '';
+  let prefix = '';
   let filter: FilterMode = 'all';
   let cursor = 0;
   let listOffset = 0;
@@ -349,6 +352,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 
   const syncFromState = (next: ReviewState | undefined, resetSelection: boolean): void => {
     state = next;
+    lastTriage = undefined;
+    search = '';
     if (!next) {
       byPath = new Map();
       allItems = [];
@@ -690,6 +695,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         lines.push('');
         lines.push(...renderImpactLines(state.result.impact, innerW));
       }
+      for (const session of reviewerLines(state.result))
+        for (const row of wrapPlain(session, innerW - 4)) lines.push(`  ${fg(C.muted, row, false, '2')}`);
       if (state.lastPost) {
         lines.push('');
         lines.push(
@@ -739,6 +746,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     if (fStatus === 'addressed') badges.push(pill('addressed', C.emerald, C.okBg, '32'));
     if (posted) badges.push(pill('posted', C.sky, C.p2Bg, '36'));
 
+    if (visibleWidth(badges.join(' ')) + 11 <= innerW)
+      badges.push(fg(C.muted, findingFingerprint(finding).slice(0, 8), false, '2'));
     out.push(`  ${badges.join(' ')}`);
     out.push('');
 
@@ -804,6 +813,10 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       out.push(`  ${frame(`╰${'─'.repeat(boxW - 2)}╯`)}`);
     }
 
+    if (state) {
+      for (const session of reviewerLines(state.result))
+        for (const row of wrapPlain(session, contentW)) out.push(`  ${fg(C.muted, row, false, '2')}`);
+    }
     if (state?.result.impact) {
       out.push('');
       out.push(...renderImpactLines(state.result.impact, contentW));
@@ -855,6 +868,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       else if (fStatus === 'addressed') icons.push(fg(C.emerald, '✔', true, '32'));
       else if (item.check && !item.was) icons.push(fg(C.emerald, '✓', false, '32'));
       if (posted) icons.push(fg(C.sky, '↗', false, '36'));
+      if (innerW >= 42) icons.push(fg(C.muted, fp.slice(0, 8), false, '2'));
       const rightIcons = icons.join(' ');
       const rightW = visibleWidth(rightIcons);
 
@@ -922,25 +936,26 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       `  ${fg(C.sky, key.padEnd(11), true, '1;36')} ${fg(C.ice, desc, false, '0')}`;
     const section = (label: string): string => `  ${fg(C.slate, label, true, '1')}`;
     return [
-      '',
       section('Navigate & Filter'),
       row('j / k / ↑↓', 'Move between findings'),
       row('g / G', 'Jump to first / last finding'),
+      row('/  n / N', 'Search title/file/why · next / previous match'),
+      row(']b / [b', 'Next / previous P0 or P1 logic blocker'),
       row('PgUp / Dn', 'Scroll inspector pane (or Ctrl-u / Ctrl-d, J / K)'),
       row('Tab  1/2/3', 'Filter: All / Open / Handled (dismissed + addressed)'),
-      '',
       section('Select & Triage (saved to .git/secondlook/)'),
       row('Space / a', 'Toggle [x] selection on current / all in filter'),
-      row('d', 'Toggle dismissed on highlighted finding'),
-      row('m', 'Toggle marked addressed on highlighted finding'),
-      '',
+      row('d / m', 'Toggle dismissed / addressed on current finding'),
+      row('u', 'Undo last triage'),
       section('Address & Post'),
       row('f', canEditLocal ? 'Fix [x] selected (or current) finding(s) with pi' : 'Fix with pi (local branches only)'),
       row(
         'e',
         canEditLocal ? 'Open highlighted finding at file:line in $EDITOR' : 'Open in $EDITOR (local branches only)',
       ),
-      row('c', 'Copy structured fix prompt for selected/current finding(s)'),
+      row('o', 'Open current finding on GitHub (PR only)'),
+      row('y / Y', 'Copy current / checked in filter only'),
+      row('c', 'Copy fix prompt for all checked, or current if none'),
       row(
         's / i',
         canPost
@@ -948,8 +963,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           : 'PR posting (requires clean pushed PR or --pr)',
       ),
       row('r / R', 'Re-run incremental review (r) or full uncached review (R)'),
-      row('? / q', 'Close help or quit TUI'),
-      '',
+      row('? / Esc', 'Close help'),
     ];
   };
 
@@ -1058,12 +1072,16 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       metaParts.push(shortSha(state.result.head));
       const age = formatRelativeAge(state.reviewedAt, now());
       if (age) metaParts.push(age);
-      if (state.result.usage.usd > 0) metaParts.push(`$${state.result.usage.usd.toFixed(2)}`);
+      if (state.result.usage.usd > 0)
+        metaParts.push(
+          `$${state.result.usage.usd.toFixed(2)}${Array.isArray(state.result.sessions) && state.result.sessions.some((s) => s?.usd === undefined) ? ' partial' : ''}`,
+        );
     }
     const rightRow2 = `${fg(C.muted, clip(metaParts.join(' · '), Math.max(12, cols - visibleWidth(leftRow2) - 4)), false, '2')}  `;
     const headerRow2 = joinRow(leftRow2, rightRow2, cols);
 
-    // Row 3: Stale / Moved Banner or Hairline Rule
+    const delta = state && mode.kind !== 'reviewing' ? deltaLine(state.result) : undefined;
+    // Staleness takes precedence over the review comparison.
     const headerRow3 =
       staleness?.stale && mode.kind !== 'reviewing'
         ? fillBg(
@@ -1077,7 +1095,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
               cols,
               C.p1Bg,
             )
-          : fg(C.border, '─'.repeat(cols), false, '2');
+          : delta
+            ? fg(C.sky, '  ' + clip(oneLine(delta), cols - 3))
+            : fg(C.border, '─'.repeat(cols), false, '2');
 
     // Main body height: total rows - 3 header - 2 footer
     const bodyHeight = Math.max(8, rows - 5);
@@ -1202,14 +1222,17 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
               .join(' · ')
           : 'press r to run a review or q to quit';
 
-    const statusRow = status
-      ? `  ${fg(status.kind === 'ok' ? C.emerald : status.kind === 'err' ? C.coral : C.sky, clip(oneLine(status.text), cols - 4), status.kind === 'err', status.kind === 'ok' ? '32' : status.kind === 'err' ? '31' : '36')}`
-      : `  ${fg(C.muted, clip(oneLine(defaultStatus), cols - 4), false, '2')}`;
+    const statusRow =
+      mode.kind === 'search'
+        ? `  /${[...mode.query].slice(4 - cols).join('')}▏`
+        : status
+          ? `  ${fg(status.kind === 'ok' ? C.emerald : status.kind === 'err' ? C.coral : C.sky, clip(oneLine(status.text), cols - 4), status.kind === 'err', status.kind === 'ok' ? '32' : status.kind === 'err' ? '31' : '36')}`
+          : `  ${fg(C.muted, clip(oneLine(defaultStatus), cols - 4), false, '2')}`;
 
     // Footer Row 2: Dynamic Keycap Bar (always keeps `? help` and `q quit` visible on the right!)
     const keycap = (k: string, d: string): string => `${fg(C.sky, k, true, '1;36')} ${fg(C.slate, d, false, '2')}`;
     const rightHintDefs: readonly [string, string][] =
-      mode.kind === 'confirmPost'
+      mode.kind === 'confirmPost' || mode.kind === 'search'
         ? []
         : mode.kind === 'help'
           ? [
@@ -1224,33 +1247,44 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
               ];
 
     const leftHintDefs: readonly [string, string][] =
-      mode.kind === 'confirmPost'
+      mode.kind === 'search'
         ? [
-            ['y/Enter', 'confirm post'],
-            ['n/Esc', 'cancel'],
+            ['Enter', 'find title/file/why'],
+            ['Esc', 'cancel'],
           ]
-        : mode.kind === 'help' || mode.kind === 'reviewing'
-          ? []
-          : [
-              ...(allItems.length > 0
-                ? [
-                    ['j/k', 'move'] as [string, string],
-                    ['Space', 'select'] as [string, string],
-                    ...(canEditLocal && options.onFix ? [['f', 'fix(pi)'] as [string, string]] : []),
-                    ...(canEditLocal && options.onEdit ? [['e', 'edit'] as [string, string]] : []),
-                    ...(options.onCopy ? [['c', 'copy'] as [string, string]] : []),
-                    ['d', 'dismiss'] as [string, string],
-                    ['m', 'done'] as [string, string],
-                  ]
-                : []),
-              ...(canPost
-                ? [
-                    ['s', 'summary'] as [string, string],
-                    ...(allItems.length > 0 ? [['i', 'inline'] as [string, string]] : []),
-                  ]
-                : []),
-              ...(options.onReview ? [['r', 'rerun'] as [string, string]] : []),
-            ];
+        : mode.kind === 'confirmPost'
+          ? [
+              ['y/Enter', 'confirm post'],
+              ['n/Esc', 'cancel'],
+            ]
+          : mode.kind === 'help' || mode.kind === 'reviewing'
+            ? []
+            : [
+                ...(allItems.length > 0
+                  ? [
+                      ['j/k', 'move'] as [string, string],
+                      ['/', 'search'] as [string, string],
+                      ...(search ? [['n/N', 'match'] as [string, string]] : []),
+                      ...(lastTriage ? [['u', 'undo'] as [string, string]] : []),
+                      ['Space', 'check'] as [string, string],
+                      ...(options.onCopy ? [['y/Y', 'current/checked'] as [string, string]] : []),
+                      ...(options.onOpenFinding && prLabel ? [['o', 'GitHub'] as [string, string]] : []),
+                      [']b/[b', 'blocker'] as [string, string],
+                      ...(canEditLocal && options.onFix ? [['f', 'fix(pi)'] as [string, string]] : []),
+                      ...(canEditLocal && options.onEdit ? [['e', 'edit'] as [string, string]] : []),
+                      ...(options.onCopy ? [['c', 'copy'] as [string, string]] : []),
+                      ['d', 'dismiss'] as [string, string],
+                      ['m', 'done'] as [string, string],
+                    ]
+                  : []),
+                ...(canPost
+                  ? [
+                      ['s', 'summary'] as [string, string],
+                      ...(allItems.length > 0 ? [['i', 'inline'] as [string, string]] : []),
+                    ]
+                  : []),
+                ...(options.onReview ? [['r', 'rerun'] as [string, string]] : []),
+              ];
 
     const rightKeys = rightHintDefs.length > 0 ? `${rightHintDefs.map(([k, d]) => keycap(k, d)).join('  ')}  ` : '';
     const leftBudget = Math.max(0, cols - visibleWidth(rightKeys) - 2);
@@ -1367,7 +1401,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         emptyMessage = runResult.emptyMessage;
         untracked = runResult.untracked ?? 0;
         movedMessage = runResult.movedMessage;
-        if (runResult.prLabel !== undefined) prLabel = runResult.prLabel;
+        const pr = runResult.state?.target.pr;
+        prLabel = runResult.prLabel ?? (pr ? `${pr.repo}#${pr.number}` : prLabel);
         if (runResult.canPost !== undefined) canPost = runResult.canPost && Boolean(options.onPost);
         if (runResult.staleness !== undefined) staleness = runResult.staleness;
         if (runResult.state) {
@@ -1528,28 +1563,35 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       }
     };
 
-    const toggleTriage = async (targetStatus: 'dismissed' | 'addressed'): Promise<void> => {
+    const toggleTriage = async (targetStatus: 'dismissed' | 'addressed' | 'undo'): Promise<void> => {
       if (!state) return;
-      const items = visibleItems();
-      const current = items[cursor];
+      const undo = targetStatus === 'undo' ? lastTriage : undefined;
+      const current = targetStatus === 'undo' ? undo?.finding : visibleItems()[cursor];
       if (!current) return;
       if (!dispatch({ type: 'startBusy', op: 'triage' })) return;
       const controller = beginGeneration();
       try {
         const fp = findingFingerprint(current);
         const currentStatus = findingStatus(state, current);
-        const nextStatus: FindingStatus = currentStatus === targetStatus ? 'open' : targetStatus;
+        const nextStatus =
+          targetStatus === 'undo' ? undo!.previous : currentStatus === targetStatus ? 'open' : targetStatus;
+        lastTriage = undo ? undefined : { finding: current, previous: currentStatus, checked: selected.has(fp) };
         const nextTriage = { ...state.triage };
         if (nextStatus === 'open') delete nextTriage[fp];
         else nextTriage[fp] = nextStatus;
-        if (nextStatus !== 'open') selected.delete(fp);
+        if (undo?.checked) selected.add(fp);
+        else if (undo || nextStatus !== 'open') selected.delete(fp);
+        detailOffset = 0;
         const saveError = await persistState({ ...state, triage: nextTriage });
         if (isStale(controller.signal)) return;
         if (saveError) {
           status = { kind: 'err', text: saveError };
         } else {
           const label = nextStatus === 'open' ? 'reopened' : nextStatus;
-          status = { kind: 'info', text: `${label}: ${oneLine(current.path)}:${current.line}` };
+          status = {
+            kind: 'info',
+            text: `${undo ? 'undid triage · ' : ''}${label}: ${oneLine(current.path)}:${current.line}`,
+          };
         }
       } finally {
         if (activeController === controller) activeController = undefined;
@@ -1558,22 +1600,18 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       }
     };
 
-    const runCopy = async (targetFindings: readonly Finding[], prompt: string): Promise<void> => {
-      if (!options.onCopy) return;
-      if (!dispatch({ type: 'startBusy', op: 'copy' })) return;
+    const runAction = async (op: 'copy' | 'open', action: () => Promise<void>, success: string): Promise<void> => {
+      if (!dispatch({ type: 'startBusy', op })) return;
       const controller = beginGeneration();
       try {
-        await options.onCopy(targetFindings, prompt);
+        await action();
         if (isStale(controller.signal)) return;
-        status = {
-          kind: 'ok',
-          text: `✓ copied fix prompt for ${targetFindings.length} ${targetFindings.length === 1 ? 'finding' : 'findings'} to clipboard`,
-        };
+        status = { kind: 'ok', text: success };
       } catch (error) {
         if (!isStale(controller.signal)) {
           status = {
             kind: 'err',
-            text: `✗ copy failed: ${error instanceof Error ? error.message : String(error)}`,
+            text: `✗ ${op} failed: ${error instanceof Error ? error.message : String(error)}`,
           };
         }
       } finally {
@@ -1581,6 +1619,30 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         dispatch({ type: 'busyFinished' });
         if (!isClosed()) render();
       }
+    };
+
+    const jump = (direction: 1 | -1, blocker: boolean): void => {
+      const items = visibleItems();
+      const query = search.toLowerCase();
+      const label = blocker ? 'blocker' : `/${search}`;
+      for (let step = 1; step <= items.length; step++) {
+        const index = (cursor + direction * step + items.length) % items.length;
+        const item = items[index]!;
+        const matches = blocker
+          ? counts(item) && (item.priority === 'P0' || item.priority === 'P1')
+          : [item.title, item.path, item.why].some((field) => oneLine(field).toLowerCase().includes(query));
+        if (!matches) continue;
+        cursor = index;
+        detailOffset = 0;
+        status = { kind: 'info', text: label };
+        render();
+        return;
+      }
+      status = {
+        kind: 'info',
+        text: blocker ? 'no blockers in this filter' : `no matches for ${label} in this filter`,
+      };
+      render();
     };
 
     const onKey = (key: string): void => {
@@ -1616,7 +1678,41 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         return;
       }
 
+      if (mode.kind === 'search') {
+        if (key === '\u001b') dispatch({ type: 'closeModal' });
+        else if (key === '\r' || key === '\n') {
+          search = mode.query.trim();
+          dispatch({ type: 'closeModal' });
+          status = undefined;
+          if (search) return jump(1, false);
+        } else if (key === '\u007f' || key === '\b') {
+          dispatch({ type: 'search', query: [...mode.query].slice(0, -1).join('') });
+        } else if (!/\p{Cc}/u.test(key)) {
+          dispatch({ type: 'search', query: mode.query + key });
+        }
+        render();
+        return;
+      }
+
       // mode.kind === 'browsing'
+      const chord = prefix + key;
+      prefix = '';
+      if (chord === ']b' || chord === '[b') return jump(chord === ']b' ? 1 : -1, true);
+      if (key === ']' || key === '[') {
+        prefix = key;
+        return;
+      }
+      if (key === '/') {
+        dispatch({ type: 'search', query: '' });
+        render();
+        return;
+      }
+      if (key === 'n' || key === 'N') {
+        if (search) return jump(key === 'n' ? 1 : -1, false);
+        status = { kind: 'info', text: 'press / to search first' };
+        render();
+        return;
+      }
       if (key === '?') {
         dispatch({ type: 'openHelp' });
         render();
@@ -1716,6 +1812,14 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       }
 
       // Triage
+      if (key === 'u') {
+        if (lastTriage) void toggleTriage('undo');
+        else {
+          status = { kind: 'info', text: 'no triage to undo' };
+          render();
+        }
+        return;
+      }
       if (key === 'd') {
         void toggleTriage('dismissed');
         return;
@@ -1762,10 +1866,34 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         void runSuspended('editor', () => options.onEdit!(current));
         return;
       }
-      if (key === 'c' && options.onCopy) {
-        const targetFindings = chosenFindings();
+      const current = items[cursor];
+      if (key === 'o') {
+        const { onOpenFinding } = options;
+        const review = state;
+        if (!review || !current) return;
+        if (!prLabel || !onOpenFinding) {
+          status = { kind: 'err', text: 'opening on GitHub requires an available PR' };
+          render();
+          return;
+        }
+        void runAction('open', () => onOpenFinding(current, review), '✓ opened current finding on GitHub');
+        return;
+      }
+      const { onCopy } = options;
+      if ((key === 'c' || key === 'y' || key === 'Y') && onCopy) {
+        const targetFindings =
+          key === 'c'
+            ? chosenFindings()
+            : key === 'Y'
+              ? items.filter((item) => selected.has(findingFingerprint(item)))
+              : current
+                ? [current]
+                : [];
         if (targetFindings.length === 0) {
-          status = { kind: 'err', text: 'no finding selected to copy' };
+          status = {
+            kind: 'err',
+            text: key === 'Y' ? 'no checked findings in this filter' : 'no finding selected to copy',
+          };
           render();
           return;
         }
@@ -1773,7 +1901,11 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
           targetLabel: options.targetLabel,
           ...(prLabel ? { prLabel } : {}),
         });
-        void runCopy(targetFindings, prompt);
+        void runAction(
+          'copy',
+          () => onCopy(targetFindings, prompt),
+          `✓ copied fix prompt for ${targetFindings.length} ${targetFindings.length === 1 ? 'finding' : 'findings'} to clipboard`,
+        );
         return;
       }
 

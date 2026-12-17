@@ -10,12 +10,51 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 | Command | Model calls | What it does |
 | --- | --- | --- |
 | `secondlook [options] [pr]` | None until selection on a TTY | Browse open PRs, or pass a PR to review it directly. Non-interactive runs default to a branch review. |
+| `secondlook doctor [--json]` | None | Check installed CLIs, key presence, and active reviewer assignments without contacting providers. |
+| `secondlook models [reviewer]` | None | Edit an assignment interactively or pass flags. Use `--list` or `--json` to print the lineup. |
 | `secondlook config [--backend name] [--model id]` | None | Show saved and effective settings or update defaults in `$XDG_CONFIG_HOME/secondlook/config.json` (default `~/.config/secondlook/config.json`). |
 | `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. Uses cached unchanged files by default; pass `--fresh` to ignore cache. |
+| `secondlook show [pr]` | None | Render a saved result. Use `--json` for the full result. |
+| `secondlook findings [pr]` | None | List open logic findings, numbered with short IDs. `--all` includes notes, `--json` includes full IDs. |
+| `secondlook history` | None | Latest saved review per target here, up to 20. |
+| `secondlook dismiss selector` | None | Dismiss selected findings locally. Does not post or change the score. |
+| `secondlook again [pr]` | Yes | Repeat saved review settings, never the post. Supports `--fresh` and `--plain`. |
 | `secondlook status [options] [pr]` | None | Prints saved review score, staleness against the working tree, triage counts (`open`/`dismissed`/`addressed`), and last PR post. |
 | `secondlook post [summary\|inline] [options] [pr]` | None | Posts the last saved review (or a raw `--state` Result JSON file) to GitHub. |
-| `secondlook fix [<index>] [options]` | None (interactive CLI optional) | Addresses open saved findings via interactive `pi`, `claude`, or `codex` (default), `--copy`, `--print`, or `--editor`. |
+| `secondlook fix [selector] [options]` | None (interactive CLI optional) | Addresses open saved findings via interactive `pi`, `claude`, or `codex` (default), `--copy`, `--print`, or `--editor`. |
 | `secondlook threads [options] [pr]` | None | Scores unresolved CodeRabbit review threads on a PR. |
+
+## Reviewer settings
+
+The public default is `auto`. The optional `reviewers` object in the user config (`~/.config/secondlook/config.json` or `$XDG_CONFIG_HOME/secondlook/config.json`) maps reviewer names to overrides. There is no project config for model selection. For example:
+
+```json
+{
+  "backend": "claude",
+  "model": "sonnet",
+  "reviewers": {
+    "edge-cases": { "model": "claude-opus-5-5" },
+    "integration": { "backend": "codex" },
+    "verify": { "thinking": "high" }
+  }
+}
+```
+
+The roles are `general`, `edge-cases`, `integration`, `verify` (blockers), `notes` (syntax/style), and `impact` (only with `--impact model`). Omitted settings inherit the default. A different backend does not inherit the default model. A Pi model uses the full `provider/id` syntax. Thinking defaults to `medium`; backends may map levels or omit unsupported settings.
+
+```bash
+sl doctor
+sl models --list
+sl models                           # interactive edit with confirmation
+sl models integration --backend codex --model my-model
+sl models verify --thinking xhigh
+sl models verify --thinking -       # inherit one field
+sl models verify --reset            # inherit every field
+```
+
+`--backend` or `--model` on a review, or either Secondlook backend/model environment variable, selects a single runner for all roles. `--thinking` overrides per-role thinking independently. `sl again` replays explicit runner flags; otherwise it uses your current lineup. Changing the lineup invalidates cached results. `sl doctor` reports local availability only. It does not test authentication, permissions, or billing.
+
+Local reports show reviewer, backend, model, thinking, tokens, and reported USD when available. A requested setting is not a confirmation from the backend. Missing values are labeled, and partially reported totals are not full cost estimates. The JSON `sessions` array describes actual invocations on this run; a cache hit adds no model calls. Posted comments do not include these details.
 
 ## `secondlook` and `secondlook review`
 
@@ -33,6 +72,7 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 | `--base <ref>` | `origin/HEAD` | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
 | `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
 | `--inline` | off | Shorthand for `--post inline`. |
+| `--sweep` | off | One thorough pass, no prior findings or cached files. All three logic reviewers per batch plus verification. Cannot combine with `--quick` or notes-only review. |
 | `--quick` | off | Run one general logic reviewer per batch instead of three. Blocker verification and requested notes are unchanged. |
 | `--fresh` | off | Ignore cached unchanged files from saved state and re-review every file from scratch. |
 | `--backend <name>` | `SECONDLOOK_BACKEND`, saved default, or `auto` | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. `auto` checks installed CLIs (`pi`, `claude`, `codex`) then `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` / `OPENAI_BASE_URL`. |
@@ -59,7 +99,7 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 secondlook status [options] [<pr-ref>]
 ```
 
-Inspects saved branch or PR state with zero model calls.
+Inspects saved branch or PR state with zero model calls. PR freshness compares the reviewed head with GitHub. If unavailable, freshness is unknown (`stale: null`), not clean.
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -91,10 +131,10 @@ Posts the last saved review to GitHub without running a model, updating `posted`
 ## `secondlook fix`
 
 ```bash
-secondlook fix [<index>] [options]
+secondlook fix [selector] [options]
 ```
 
-Addresses open findings from the last saved review without running a review model. Pass a 1-based `<index>` to target a single finding; omit it to include all open `logic` findings.
+Addresses open findings from the last saved review without running a review model. Select a number (1-based), comma-separated list, priority (`P1`), finding ID, or `all`. Without a selector the CLI uses all open logic findings. `show`, `findings`, `fix`, `dismiss`, and `again` default to the most recent review of the current branch or a PR reviewed here. Use `--pr owner/repo#42` or `--base main` to target one explicitly.
 
 | Flag | Default | Description |
 | --- | --- | --- |

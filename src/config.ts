@@ -4,7 +4,72 @@ import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
 import { modelSettings, reviewSettings, type ModelSettings } from './backends.js';
 
-export async function readDefaults(path?: string): Promise<ModelSettings> {
+export const REVIEWERS = ['general', 'edge-cases', 'integration', 'verify', 'notes', 'impact'] as const;
+export type Reviewer = (typeof REVIEWERS)[number];
+export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const DEFAULT_THINKING = 'medium';
+
+export type ReviewerOverride = Partial<ModelSettings> & { thinking?: string };
+export type ReviewConfig = ModelSettings & { reviewers?: Partial<Record<Reviewer, ReviewerOverride>> };
+export type Routes = Partial<Record<Reviewer, ModelSettings & { thinking: string }>>;
+
+export function reviewerName(name: string): Reviewer {
+  const role = REVIEWERS.find((r) => r === name);
+  if (!role) throw new Error(`unknown reviewer "${name}" (choose ${REVIEWERS.join(', ')})`);
+  return role;
+}
+
+export function reviewerOverride(input: unknown): ReviewerOverride {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('expected reviewer settings');
+  const raw = input as Record<string, unknown>;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!['backend', 'model', 'thinking'].includes(key) || typeof value !== 'string') {
+      throw new Error(`expected a backend, model or thinking string, got ${key}`);
+    }
+  }
+  const { backend, model, thinking } = raw as { backend?: string; model?: string; thinking?: string };
+  const clean = modelSettings(
+    { backend: 'auto' },
+    { ...(backend !== undefined ? { backend } : {}), ...(model !== undefined ? { model } : {}) },
+    {},
+  );
+  if (thinking !== undefined && !THINKING.includes(thinking))
+    throw new Error(`thinking must be one of ${THINKING.join(', ')}`);
+  return {
+    ...(backend ? { backend: clean.backend } : {}),
+    ...(clean.model ? { model: clean.model } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
+}
+
+/** A one-off backend/model selects a single runner for every reviewer. Thinking can be overridden independently. */
+export function reviewPlan(
+  defaults: ReviewConfig,
+  flags: { backend?: string; model?: string; thinking?: string },
+  resolve: (input: ModelSettings) => ModelSettings = reviewSettings,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const requested = modelSettings(defaults, flags, env);
+  const base = resolve(requested);
+  const forced =
+    flags.backend !== undefined ||
+    flags.model !== undefined ||
+    !!env['SECONDLOOK_BACKEND']?.trim() ||
+    !!env['SECONDLOOK_MODEL']?.trim();
+  const fallback = { ...base, thinking: flags.thinking ?? DEFAULT_THINKING };
+  const routes: Routes = {};
+  for (const role of REVIEWERS) {
+    const override = defaults.reviewers?.[role];
+    if (!override) continue;
+    const route = forced ? base : resolve(modelSettings(requested, override, {}));
+    const thinking = flags.thinking ?? override.thinking ?? DEFAULT_THINKING;
+    if (route.backend !== base.backend || route.model !== base.model || thinking !== fallback.thinking)
+      routes[role] = { ...route, thinking };
+  }
+  return { base, fallback, routes };
+}
+
+export async function readDefaults(path?: string): Promise<ReviewConfig> {
   if (!path) return { backend: 'auto' };
   let raw: string;
   try {
@@ -18,7 +83,16 @@ export async function readDefaults(path?: string): Promise<ModelSettings> {
     if (typeof value?.backend !== 'string' || (value.model !== undefined && typeof value.model !== 'string')) {
       throw new Error('expected a backend and optional model name');
     }
-    return modelSettings({ backend: 'auto' }, value, {});
+    const settings: ReviewConfig = modelSettings({ backend: 'auto' }, value, {});
+    if (value.reviewers !== undefined) {
+      if (!value.reviewers || typeof value.reviewers !== 'object' || Array.isArray(value.reviewers))
+        throw new Error('expected reviewers to be an object');
+      settings.reviewers = {};
+      for (const [role, override] of Object.entries(value.reviewers)) {
+        settings.reviewers[reviewerName(role)] = reviewerOverride(override);
+      }
+    }
+    return settings;
   } catch (error) {
     throw new Error(`invalid settings in ${path}: ${error instanceof Error ? error.message : error}`);
   }
@@ -41,16 +115,27 @@ export async function configCmd(argv: readonly string[], path?: string): Promise
   let defaults = await readDefaults(path);
   if (values.backend !== undefined || values.model !== undefined) {
     if (!path) throw new Error('no configuration path available');
-    defaults = modelSettings(defaults, values, {});
-    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${randomUUID()}.tmp`;
-    try {
-      await writeFile(tmp, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
-      await rename(tmp, path);
-    } finally {
-      await rm(tmp, { force: true });
+    const base = modelSettings(defaults, values, {});
+    if (base.backend !== defaults.backend) {
+      for (const override of Object.values(defaults.reviewers ?? {})) {
+        if (override.model && !override.backend) override.backend = reviewSettings(defaults).backend;
+      }
     }
+    defaults = { ...base, ...(defaults.reviewers ? { reviewers: defaults.reviewers } : {}) };
+    await writeDefaults(path, defaults);
   }
   const effective = reviewSettings(modelSettings(defaults, {}));
-  return `Default: ${describeSettings(defaults)}\nEffective: ${describeSettings(effective)}`;
+  const hint = Object.keys(defaults.reviewers ?? {}).length ? '\nReviewer overrides: sl models --list' : '';
+  return `Default: ${describeSettings(defaults)}\nEffective: ${describeSettings(effective)}${hint}`;
+}
+
+export async function writeDefaults(path: string, defaults: ReviewConfig): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(defaults, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, path);
+  } finally {
+    await rm(tmp, { force: true });
+  }
 }

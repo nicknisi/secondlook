@@ -13,6 +13,7 @@ export interface StageEntry {
 export type TuiMode =
   | { readonly kind: 'browsing' }
   | { readonly kind: 'help' }
+  | { readonly kind: 'search'; readonly query: string }
   | { readonly kind: 'confirmPost'; readonly postMode: PostMode; readonly chosen: readonly Finding[] }
   | {
       readonly kind: 'reviewing';
@@ -21,7 +22,7 @@ export type TuiMode =
       readonly tick: number;
       readonly stages: readonly StageEntry[];
     }
-  | { readonly kind: 'busy'; readonly op: 'post' | 'triage' | 'copy' }
+  | { readonly kind: 'busy'; readonly op: 'post' | 'triage' | 'copy' | 'open' }
   | { readonly kind: 'suspended'; readonly label: string }
   | { readonly kind: 'refreshing'; readonly label: string }
   | { readonly kind: 'closed' };
@@ -29,6 +30,7 @@ export type TuiMode =
 export type TuiEvent =
   | { readonly type: 'quit' }
   | { readonly type: 'openHelp' }
+  | { readonly type: 'search'; readonly query: string }
   | { readonly type: 'closeModal' }
   | { readonly type: 'openConfirmPost'; readonly postMode: PostMode; readonly chosen: readonly Finding[] }
   | { readonly type: 'confirmPost' }
@@ -36,7 +38,7 @@ export type TuiEvent =
   | { readonly type: 'reviewTick' }
   | { readonly type: 'reviewProgress'; readonly event: ProgressEvent; readonly at: number }
   | { readonly type: 'reviewFinished' }
-  | { readonly type: 'startBusy'; readonly op: 'triage' | 'copy' }
+  | { readonly type: 'startBusy'; readonly op: 'triage' | 'copy' | 'open' }
   | { readonly type: 'busyFinished' }
   | { readonly type: 'startExternal'; readonly label: string }
   | { readonly type: 'externalReturned' }
@@ -102,6 +104,7 @@ function applyProgress(stages: readonly StageEntry[], event: ProgressEvent, at: 
 const ALL_IGNORED: { readonly [T in TuiEvent['type']]: Ignore } = {
   quit: IGNORE,
   openHelp: IGNORE,
+  search: IGNORE,
   closeModal: IGNORE,
   openConfirmPost: IGNORE,
   confirmPost: IGNORE,
@@ -128,11 +131,18 @@ export const TUI_STATES: TuiMachineTable = {
     ...ALL_IGNORED,
     quit: CLOSE_CLEAN,
     openHelp: () => ({ kind: 'help' }),
+    search: (_state, { query }) => ({ kind: 'search', query }),
     openConfirmPost: (_state, { postMode, chosen }) => ({ kind: 'confirmPost', postMode, chosen }),
     startReview: (_state, { fresh, startedAt }) =>
       emit({ kind: 'reviewing', fresh, startedAt, tick: 0, stages: [] }, { type: 'runReview', fresh }),
     startBusy: (_state, { op }) => ({ kind: 'busy', op }),
     startExternal: (_state, { label }) => ({ kind: 'suspended', label }),
+  },
+  search: {
+    ...ALL_IGNORED,
+    quit: CLOSE_CLEAN,
+    search: (_state, { query }) => ({ kind: 'search', query }),
+    closeModal: () => ({ kind: 'browsing' }),
   },
   help: {
     ...ALL_IGNORED,

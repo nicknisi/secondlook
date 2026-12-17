@@ -32,6 +32,33 @@ const SCORE_LOOSE = /Confidence Score:?\s*\**\s*(\d)\s*\/\s*5/i;
 const COMMIT = /Last reviewed commit[^\n]*?\b([0-9a-f]{7,40})\b/i;
 
 describe('toText', () => {
+  it('groups reviewer receipts, distinguishes unreported costs and keeps routing out of GitHub comments', () => {
+    const session = {
+      lens: 'general',
+      backend: 'pi',
+      model: 'private/default',
+      thinking: 'high',
+      reportedModel: 'private/actual',
+      reportedThinking: 'medium',
+      tokens: 200,
+      usd: 0.04,
+    };
+    const report = result({
+      sessions: [
+        session,
+        session,
+        { lens: 'verify', backend: 'codex', model: 'model-alias', thinking: 'high', tokens: 100 },
+      ],
+      usage: { ms: 100, runs: 3, tokens: 500, usd: 0.08 },
+    });
+    const text = toText(report, { width: 0 });
+    expect(text).toContain('general · pi · private/actual · medium ×2 · 400 tokens · $0.0800');
+    expect(text).toContain('model-alias (requested)');
+    expect(text).toContain('100 tokens · cost n/a');
+    expect(text).toContain('$0.08 reported (partial)');
+    expect(toComment(report)).not.toContain('private/');
+  });
+
   it('shows a clean review', () => {
     const text = toText(result());
     expect(text).toContain('Confidence  5/5  nothing blocking');
@@ -184,6 +211,17 @@ describe('toComment', () => {
     expect(inline).not.toContain('Second look:');
   });
 
+  it('preserves significant spaces inside examples in findings and suggested fixes', () => {
+    const example = 'Replace "  " with " "';
+    const item = finding({ why: 'Expected "  " here.', fix: example });
+    const sample = result({ findings: [item] });
+    expect(toText(sample)).toContain('Expected "  " here. Fix: ' + example);
+    for (const body of [toInlineBody(item), toComment(sample)]) {
+      expect(body).toContain('Replace " &nbsp;" with " "');
+      expect(body.replace(/ +/g, ' ').replaceAll('&nbsp;', ' ')).toContain(example);
+    }
+  });
+
   it('shows suggested fixes with the same escaping as finding evidence', () => {
     const item = finding({ fix: 'Drain <b>before</b> clearing @all.' });
     const sample = result({ findings: [item] });
@@ -193,6 +231,21 @@ describe('toComment', () => {
       expect(body).not.toContain('<b>');
       expect(body).not.toContain('@all');
     }
+  });
+
+  it('condenses sweep duplicates but never hides uncovered locations', () => {
+    const report = result({
+      sweep: true,
+      dropped: [
+        { finding: finding({ title: 'Same defect' }), reason: 'duplicate finding at the same line' },
+        { finding: finding({ title: 'Other wording' }), reason: 'verifier confirmed the same root cause as finding 1' },
+        { finding: finding({ title: 'Unanchored' }), reason: 'not in the diff' },
+      ],
+    });
+    expect(toText(report)).toContain('2 duplicate reports');
+    expect(toText(report)).toContain('Unanchored');
+    expect(toText(report)).not.toContain('Same defect');
+    expect(toText(report, { verbose: true })).toContain('Same defect');
   });
 
   it('lists failed sessions and what was set aside', () => {

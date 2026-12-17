@@ -59,6 +59,7 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `diff` | `string` | required | Unified diff to review. Throws if no files are present. |
 | `head` | `string` | required | Head commit SHA copied into `Result.head`. |
 | `lenses` | `readonly Lens[]` | built-in | Custom review lenses. Overrides `types` and `quick` when non-empty. |
+| `sweep` | `boolean` | `false` | Thorough, uncached single pass with built-in logic lenses. Incompatible with `quick` or custom lenses. |
 | `quick` | `boolean` | `false` | Run only `general` for logic instead of `general`, `edge-cases`, and `integration`. Notes and blocker verification are unchanged. |
 | `types` | `readonly FindingType[]` | `['logic']` | Built-in finding types (`'logic'`, `'syntax'`, `'style'`). Ignored when `lenses` is supplied. |
 | `prior` | `Result` | none | Previous `Result` for incremental re-review. |
@@ -85,12 +86,15 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `score` | `1 \| 2 \| 3 \| 4 \| 5` | Deterministic confidence score. |
 | `findings` | `Finding[]` | Kept findings (counted `logic` findings plus any requested `syntax`/`style` notes). |
 | `dropped` | `{ finding: Finding; reason: string }[]` | Findings omitted from the score (out of range, duplicate line, resolved prior findings). |
+| `sweep` | `true` (optional) | Marks a sweep; never used to seed incremental reviews. |
+| `delta` | optional | CLI comparison with the previous complete saved review: previous score, added IDs, remaining count and findings not reported again. |
 | `coverage` | `Coverage` | `{ files, reviewed, cached, failed }`. |
 | `files` | `{ path: string; hash: string }[]` | Per-file cache keys for incremental re-review. |
 | `tools` | `Tool[]` | Tools the review sessions had access to. |
 | `impact` | `Impact \| undefined` | Present when `Input.impact` was requested. |
 | `origin` | `string \| undefined` | Set when findings came from an external source such as CodeRabbit threads. |
 | `sources` | `string[]` | Repository rule and guidance files read from the base commit. |
+| `sessions` | `ReviewSession[]` (optional) | CLI hosts record each lens, backend, requested and reported model/effort, optional tokens and cost, and failures. |
 | `usage` | `{ ms: number; runs: number; tokens: number; usd: number }` | Aggregate wall time, session count, token count, and cost. |
 
 ## Additional exports

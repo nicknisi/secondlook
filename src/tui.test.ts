@@ -126,6 +126,18 @@ describe('PR dashboard', () => {
     };
   }
 
+  it('never submits an invisible PR after a resize', async () => {
+    const ui = open();
+    ui.resize(80, 3);
+    ui.press('j');
+    ui.press('\r');
+    expect(ui.frame()).toContain('Resize');
+    ui.resize(88, 18);
+    ui.press('j');
+    ui.press('\r');
+    await expect(ui.done).resolves.toBe(42);
+  });
+
   it('shows the repo, runner, metadata, and bounded selection; cleans up the terminal on Enter', async () => {
     const ui = open();
     expect(ui.frame()).toContain('one/jobs');
@@ -175,6 +187,150 @@ describe('PR dashboard', () => {
 });
 
 describe('runTui', () => {
+  function workflow(initialState = sampleState()) {
+    let send!: (key: string) => void;
+    let frame = '';
+    const copy = vi.fn(async (_findings: readonly Finding[], _prompt: string) => {});
+    const open = vi.fn(async (_finding: Finding, _state: ReviewState) => {});
+    const save = vi.fn(async (_state: ReviewState) => {});
+    const done = runTui({
+      initialState,
+      targetLabel: initialState.target.label,
+      onOpenFinding: open,
+      onCopy: copy,
+      onSaveState: save,
+      onReview: async () => ({ state: initialState }),
+      io: {
+        color: false,
+        truecolor: false,
+        size: () => ({ cols: 132, rows: 32 }),
+        write: (chunk) => {
+          frame = stripAnsi(chunk);
+        },
+        onKey: (handler) => {
+          send = handler;
+          return () => {};
+        },
+      },
+    });
+    return { keys: (...keys: string[]) => keys.forEach(send), frame: () => frame, copy, open, save, done };
+  }
+
+  it('shows changes from the previous review without losing spaces in the inspector', async () => {
+    const state = sampleState();
+    state.result.delta = { previousScore: 2, added: ['abc'], remaining: 1, notReported: ['old'] };
+    for (const item of state.result.findings) item.why = 'Replace "  " with " "';
+    const ui = workflow(state);
+    expect(ui.frame()).toContain('1 new · 1 remaining · 1 not reported again');
+    expect(ui.frame()).toContain('Replace "  " with " "');
+    ui.keys('q');
+    await ui.done;
+  });
+
+  it('searches title, path and why, wraps in both directions and keeps input modal', async () => {
+    const state = sampleState();
+    const [first, second] = state.result.findings;
+    second!.path = 'lib/new.ts';
+    const ui = workflow(state);
+    expect(ui.frame()).toContain(findingFingerprint(first!).slice(0, 8));
+    ui.keys('/', 'q', 'd', 'y', 'o', '?', '\u001b');
+    expect(ui.save).not.toHaveBeenCalled();
+    expect(ui.open).not.toHaveBeenCalled();
+    expect(ui.copy).not.toHaveBeenCalled();
+    ui.keys('/', 'CAMELx', '\u007f', '\r');
+    expect(ui.frame()).toContain('2/2');
+    ui.keys('/', 'payload', '\r');
+    expect(ui.frame()).toContain('1/2');
+    ui.keys('/', 'lib/', '\r');
+    expect(ui.frame()).toContain('2/2');
+    ui.keys('/', '.ts', '\r', 'n');
+    expect(ui.frame()).toContain('2/2');
+    ui.keys('N');
+    expect(ui.frame()).toContain('1/2');
+    ui.keys('N');
+    expect(ui.frame()).toContain('2/2');
+    ui.keys('3', 'n');
+    expect(ui.frame()).toContain('no matches');
+    ui.keys('q');
+    await ui.done;
+  });
+
+  it('jumps only to visible P0/P1 logic blockers, with split or combined keys', async () => {
+    const [logic, note] = sampleResult().findings;
+    const p0: Finding = { ...logic!, priority: 'P0', line: 1 };
+    const ui = workflow(
+      sampleState({
+        result: sampleResult([p0, logic!, { ...logic!, priority: 'P2', line: 2 }, { ...note!, priority: 'P1' }]),
+        triage: { [findingFingerprint(p0)]: 'dismissed' },
+      }),
+    );
+    ui.keys(']', 'b');
+    expect(ui.frame()).toContain('2/4');
+    ui.keys(']b');
+    expect(ui.frame()).toContain('1/4');
+    ui.keys('[', 'b');
+    expect(ui.frame()).toContain('2/4');
+    ui.keys('2', '[b');
+    expect(ui.frame()).toContain('1/3');
+    ui.keys('q');
+    await ui.done;
+  });
+
+  it('distinguishes current and checked copy, preserves c fallback and opens only the current PR finding', async () => {
+    const state = sampleState();
+    const [first, second] = state.result.findings;
+    const ui = workflow(state);
+    ui.keys('j', 'y', 'o'); // busy during copy
+    expect(ui.open).not.toHaveBeenCalled();
+    await flush();
+    expect(ui.copy.mock.calls[0]?.[0]).toEqual([second]);
+    ui.keys('Y');
+    await flush();
+    expect(ui.copy.mock.calls[1]?.[0]).toEqual([first]);
+    ui.keys('o');
+    await flush();
+    expect(ui.open).toHaveBeenCalledWith(second, state);
+    ui.keys('3', 'y', 'o', 'Y');
+    expect(ui.copy).toHaveBeenCalledTimes(2);
+    expect(ui.open).toHaveBeenCalledTimes(1);
+    ui.keys('1', ' ', 'Y');
+    expect(ui.frame()).toContain('no checked findings');
+    ui.keys('c');
+    await flush();
+    expect(ui.copy.mock.calls[2]?.[0]).toEqual([first]);
+    ui.keys('q');
+    await ui.done;
+    const local = sampleState();
+    delete local.target.pr;
+    const branch = workflow(local);
+    branch.keys('o');
+    expect(branch.open).not.toHaveBeenCalled();
+    branch.keys('q');
+    await branch.done;
+  });
+
+  it('persists undo across filter changes, restores the check and forgets undo on re-review', async () => {
+    const state = sampleState();
+    const fp = findingFingerprint(state.result.findings[0]!);
+    const ui = workflow(state);
+    ui.keys('2', 'd');
+    await flush();
+    expect(ui.save.mock.calls[0]?.[0].triage).toEqual({ [fp]: 'dismissed' });
+    ui.keys('u');
+    await flush();
+    expect(ui.save.mock.calls[1]?.[0].triage).toEqual({});
+    expect(ui.frame()).toContain('▸ [x]');
+    ui.keys('m');
+    await flush();
+    ui.keys('r');
+    await flush();
+    ui.keys('u');
+    expect(ui.frame()).toContain('no triage to undo');
+    expect(ui.save).toHaveBeenCalledTimes(3);
+    ui.keys('q');
+    await ui.done;
+  });
+
   it('renders wide split-pane findings, filters, help/confirm modals, inline PR posting, and saves state', async () => {
     const writes: string[] = [];
     let sendKey: ((key: string) => void) | undefined;
@@ -902,6 +1058,7 @@ describe('tuiMachine BFS exploration', () => {
     const events: readonly TuiEvent[] = [
       { type: 'quit' },
       { type: 'openHelp' },
+      { type: 'search', query: 'payload' },
       { type: 'closeModal' },
       { type: 'openConfirmPost', postMode: 'inline', chosen: [sampleFinding] },
       { type: 'confirmPost' },

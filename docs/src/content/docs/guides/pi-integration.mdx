@@ -17,7 +17,17 @@ Pi loads `./src/pi.ts` via the `pi.extensions` entry in `package.json`. Both the
 
 ```text
 /review                                          review this branch against origin/HEAD
+/review models                                   show the effective reviewer lineup
+/review doctor                                   check local backend availability
 /review --quick                                  use one logic reviewer instead of three
+/review --sweep                                  one thorough pass without edits or retries
+/review show                                     display a saved report
+/review history                                  show recent targets
+/review findings                                 list open findings and IDs
+/review fix 1,3                                  ask this Pi agent to fix two findings
+/review fix P1                                   ask this agent to fix open P1s
+/review dismiss 2                                dismiss locally without affecting the score
+/review again                                    re-run with the saved settings
 /review main                                     compare against another base ref
 /review 42                                       review PR #42 in this repo
 /review owner/repo#42                            review a PR in another repo
@@ -36,9 +46,11 @@ The command tokenizer respects single quotes, double quotes, and backslash escap
 | First argument | Interpreted as |
 | --- | --- |
 | PR number, `owner/repo#number`, or GitHub PR URL | `--pr <arg>` |
-| `threads`, `status`, `post`, or `review` | Passed through as a CLI subcommand |
+| `show`, `history`, `findings`, `fix`, `dismiss`, `again`, `threads`, `status`, `post`, or `review` | Passed through as a CLI subcommand |
 | Any flag starting with `-` | Passed directly to CLI |
 | Any other bare word (for example `main`) | `--base <arg>` |
+
+Both the command and agent tool honor the [same reviewer assignments as the CLI](/reference/cli/#reviewer-settings). The expanded card includes backend and usage details. Set `--model` for one review to use a single model across roles. The model in your conversation is not automatically the reviewer.
 
 ### How `/review` behaves inside pi
 
@@ -47,6 +59,12 @@ The command tokenizer respects single quotes, double quotes, and backslash escap
 - **Branded cards + clean transcript handoff:** In pi's TUI, results render as compact, expandable score cards (reactive mascot, score badge, findings, and `ctrl+o` to expand). The underlying message content remains plain ANSI-free text (`triggerTurn: false`) so your next prompt can simply be `"fix the P1"`.
 
 <PiSessionMock />
+
+## Hand off selected findings
+
+`/review fix` requires a selector: a number, comma-separated list, priority, short finding ID, or `all`. It starts a turn in the current Pi session, not a nested coding CLI. It targets the review you selected in that session. List findings again if another review replaced it. A PR must be checked out at the reviewed GitHub head with no tracked edits; a local diff must still match. Use `sl fix --pr 42 --print` instead if you just want the prompt.
+
+`/review --sweep` runs all three reviewers over every eligible batch from scratch, then verifies blockers. It's one review, not one model request. Use it to collect findings before fixing anything. `/review again` repeats the last review options, including sweep, but never repeats a post.
 
 ## Fix local findings with `/high-five`
 
@@ -75,8 +93,9 @@ The extension also registers a typed `secondlook` tool that the pi agent can cal
 | `types` | `string` | `'logic'` | Finding types: `'logic'`, `'all'`, or comma-separated list of `logic`, `syntax`, `style`. |
 | `impact` | `'signals' \| 'model'` | none | Optional impact level (1 to 5). |
 | `context` | `string` | PR title + body | Stated scope for reviewers and impact Alignment. |
-| `model` | `string` | pi's default | Model id passed to review sessions. |
-| `thinking` | `string` | `'medium'` | Thinking level for review sessions. |
+| `model` | `string` | configured lineup | Override all reviewer model IDs for this run. |
+| `thinking` | `string` | configured effort or `'medium'` | Override thinking for each reviewer. |
+| `sweep` | `boolean` | `false` | One fresh thorough review, without a fix loop. Incompatible with quick mode. |
 | `quick` | `boolean` | `false` | Run one general logic reviewer instead of three. Still verifies blockers. |
 | `fresh` | `boolean` | `false` | Ignore cached unchanged files and re-review everything. |
 | `noTools` | `boolean` | `false` | Review from the diff alone without `read`, `grep`, or `find`. |
