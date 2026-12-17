@@ -156,6 +156,27 @@ export function deltaLine(result: Result): string | undefined {
   return `${delta.previousScore}/5 → ${result.score}/5 · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
 }
 
+/** Keep runner names and costs local, not in posted review comments. */
+export function reviewerLines(result: Result): string[] {
+  if (!Array.isArray(result.sessions)) return [];
+  const totals = new Map<string, { runs: number; tokens: number | undefined; usd: number | undefined }>();
+  for (const s of result.sessions) {
+    if (!s || typeof s.lens !== 'string' || typeof s.backend !== 'string') continue;
+    const model = s.reportedModel || (s.model ? s.model + ' (requested)' : 'backend default');
+    const thinking = s.reportedThinking || (s.thinking ? s.thinking + ' (requested)' : 'unknown');
+    const label = oneLine(`${s.lens} · ${s.backend} · ${model} · ${thinking}${s.failed ? ' · failed' : ''}`);
+    const row = totals.get(label) ?? { runs: 0, tokens: 0, usd: 0 };
+    row.runs++;
+    row.tokens = row.tokens !== undefined && typeof s.tokens === 'number' ? row.tokens + s.tokens : undefined;
+    row.usd = row.usd !== undefined && typeof s.usd === 'number' ? row.usd + s.usd : undefined;
+    totals.set(label, row);
+  }
+  return [...totals].map(
+    ([label, { runs, tokens, usd }]) =>
+      `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`,
+  );
+}
+
 /** A Result as plain (or ANSI-colored) text, for a terminal. */
 export function toText(result: Result, options: TextOptions = {}): string {
   const color = options.color ?? false;
@@ -254,13 +275,16 @@ export function toText(result: Result, options: TextOptions = {}): string {
       ),
     );
   }
+  for (const line of reviewerLines(result))
+    lines.push(...wrap(line, width, '  ', '    ').map((row) => style(color, ANSI.dim, row)));
   const { ms, runs, usd } = result.usage;
+  const partial = Array.isArray(result.sessions) && result.sessions.some((s) => s?.usd === undefined);
   if (result.origin === undefined) {
     lines.push(
       style(
         color,
         ANSI.dim,
-        `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}` : ''}`,
+        `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}${partial ? ' reported (partial)' : ''}` : ''}`,
       ),
     );
   }

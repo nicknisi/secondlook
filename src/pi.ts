@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { main, parsePr, realDeps, type Deps, type ReviewSelection } from './cli.js';
-import { deltaLine, findingDetail, findingFingerprint } from './format.js';
+import { deltaLine, findingDetail, findingFingerprint, reviewerLines } from './format.js';
 import type { PostResult } from './post.js';
 import { counts } from './score.js';
 import { formatElapsed } from './spinner.js';
@@ -38,6 +38,8 @@ const DEFAULT_QUIP = 'Taking a closer look';
 type CompletionOption = { label: string; insert: string; description: string };
 
 const SUBCOMMAND_COMPLETIONS: readonly CompletionOption[] = [
+  { label: 'doctor', insert: 'doctor', description: 'Check local backend setup and model assignments' },
+  { label: 'models', insert: 'models', description: 'Show the effective reviewer lineup' },
   { label: 'show', insert: 'show', description: 'Show the saved review' },
   { label: 'findings', insert: 'findings', description: 'List saved findings' },
   { label: 'fix', insert: 'fix ', description: 'Ask this agent to fix selected findings: 1, 1,3, P1 or all' },
@@ -537,6 +539,8 @@ function renderReviewLines(
       lines.push('');
       lines.push(...renderImpactDetail(result.impact, width, theme));
     }
+    for (const session of reviewerLines(result))
+      for (const row of wrapPlain(session, width)) lines.push(fitLine(theme.fg('dim', row), width));
     if (result.sources.length > 0) {
       lines.push(fitLine(theme.fg('dim', `rules: ${result.sources.map(oneLine).join(', ')}`), width));
     }
@@ -548,6 +552,7 @@ function renderReviewLines(
     const hiddenCount = ordered.length - visible.length;
     const hasMoreDetail =
       hiddenCount > 0 ||
+      Boolean(result.sessions?.length) ||
       ordered.length > 0 ||
       Boolean(result.impact) ||
       result.sources.length > 0 ||
@@ -1019,7 +1024,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
 
   pi.registerCommand('review', {
     description:
-      'Review a branch or PR: /review [base | pr | show | findings | fix | dismiss | again | history | status | post | threads] [--sweep]',
+      'Review a branch or PR: /review [base | pr | show | findings | fix | dismiss | again | history | status | post | threads | doctor | models] [--sweep]',
     getArgumentCompletions: completeReviewArgs,
     handler: async (args, ctx) => {
       const out: string[] = [];

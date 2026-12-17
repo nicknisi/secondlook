@@ -17,6 +17,8 @@ Pi loads `./src/pi.ts` via the `pi.extensions` entry in `package.json`. Both the
 
 ```text
 /review                                          review this branch against origin/HEAD
+/review models                                   show the effective reviewer lineup
+/review doctor                                   check local backend availability
 /review --quick                                  use one logic reviewer instead of three
 /review --sweep                                  one thorough pass without edits or retries
 /review show                                     display a saved report
@@ -47,6 +49,8 @@ The command tokenizer respects single quotes, double quotes, and backslash escap
 | `show`, `history`, `findings`, `fix`, `dismiss`, `again`, `threads`, `status`, `post`, or `review` | Passed through as a CLI subcommand |
 | Any flag starting with `-` | Passed directly to CLI |
 | Any other bare word (for example `main`) | `--base <arg>` |
+
+Both the command and agent tool honor the [same reviewer assignments as the CLI](/reference/cli/#reviewer-settings). The expanded card includes backend and usage details. Set `--model` for one review to use a single model across roles. The model in your conversation is not automatically the reviewer.
 
 ### How `/review` behaves inside pi
 
@@ -89,8 +93,8 @@ The extension also registers a typed `secondlook` tool that the pi agent can cal
 | `types` | `string` | `'logic'` | Finding types: `'logic'`, `'all'`, or comma-separated list of `logic`, `syntax`, `style`. |
 | `impact` | `'signals' \| 'model'` | none | Optional impact level (1 to 5). |
 | `context` | `string` | PR title + body | Stated scope for reviewers and impact Alignment. |
-| `model` | `string` | pi's default | Model id passed to review sessions. |
-| `thinking` | `string` | `'medium'` | Thinking level for review sessions. |
+| `model` | `string` | configured lineup | Override all reviewer model IDs for this run. |
+| `thinking` | `string` | configured effort or `'medium'` | Override thinking for each reviewer. |
 | `sweep` | `boolean` | `false` | One fresh thorough review, without a fix loop. Incompatible with quick mode. |
 | `quick` | `boolean` | `false` | Run one general logic reviewer instead of three. Still verifies blockers. |
 | `fresh` | `boolean` | `false` | Ignore cached unchanged files and re-review everything. |

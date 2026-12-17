@@ -19,7 +19,7 @@ Every secondlook run goes through five deterministic stages. Model sessions do t
 
 ## Finding types and lenses
 
-By default, three independent reviewers check each uncached unit of the diff in parallel. The general reviewer checks correctness, the edge-case reviewer traces failure paths and concurrency, and the integration reviewer checks callers and tests. They use the same model and repository rules. secondlook combines their findings before asking one verifier per unit to check the blockers, if any.
+By default, three independent reviewers check each uncached unit of the diff in parallel. The general reviewer checks correctness, the edge-case reviewer traces failure paths and concurrency, and the integration reviewer checks callers and tests. They share the repository rules and use the same model unless you assign [different models per reviewer](/reference/cli/#reviewer-settings). secondlook combines their findings before asking one verifier per unit to check the blockers, if any.
 
 Each built-in logic reviewer adapts its checks to what changed. For example, it checks SDK defaults and serialization against existing callers, looks for the source of generated output, and checks runtime compatibility on dependency updates. It looks for missed paths in bug fixes and behavior changes in refactors. These checks run within the existing sessions. Reviewers suggest a concrete correction in `fix`. Only the evidence (`why`) and finding details go to the verifier, not the proposed repair.
 

@@ -38,6 +38,7 @@ export type {
   Priority,
   ProgressEvent,
   Result,
+  ReviewSession,
   RubricCategory,
   RubricVerdict,
   RunRequest,

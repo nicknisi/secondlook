@@ -6,6 +6,7 @@ import { findingFingerprint, legacyFindingFingerprint, oneLine as cleanLine, sug
 import type { PostMode, PostResult, PrTarget } from './post.js';
 import { counts } from './score.js';
 import type { Finding, FindingType, Result } from './types.js';
+import type { Routes } from './config.js';
 
 export type FindingStatus = 'open' | 'dismissed' | 'addressed';
 
@@ -37,6 +38,9 @@ export interface ReviewSavedOptions {
   customContext?: boolean;
   backend?: string;
   model?: string;
+  reviewers?: Routes;
+  endpointHash?: string;
+  explicitRunner?: boolean;
   thinking?: string;
   noTools?: boolean;
 }

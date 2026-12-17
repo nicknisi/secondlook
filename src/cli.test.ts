@@ -104,6 +104,162 @@ describe('main', () => {
     expect(out[0]).toContain('$0.03');
   });
 
+  it('uses the configured reviewer for each stage, including notes, impact and verification', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-reviewers-'));
+    const configPath = join(dir, 'config.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        backend: 'pi',
+        model: 'gateway/general',
+        reviewers: {
+          'edge-cases': { model: 'gateway/opus' },
+          integration: { backend: 'codex', model: 'integration' },
+          notes: { backend: 'claude' },
+          impact: { model: 'gateway/impact' },
+          verify: { thinking: 'xhigh' },
+        },
+      }),
+    );
+    const run = fake({ reply: (s) => (s.prompt.startsWith('You are judging') ? '{}' : blocker(s)) });
+    await main(['review', '--sweep', '--types', 'all', '--impact', 'model'], { ...run.deps, configPath });
+    expect(run.sessions.map((s) => [s.backend, s.model, s.thinking])).toEqual([
+      ['pi', 'gateway/impact', 'medium'],
+      ['pi', 'gateway/general', 'medium'],
+      ['pi', 'gateway/opus', 'medium'],
+      ['codex', 'integration', 'medium'],
+      ['claude', undefined, 'medium'],
+      ['pi', 'gateway/general', 'xhigh'],
+    ]);
+    const single = fake({ reply: blocker });
+    await main(['review', '--backend', 'codex', '--model', 'one', '--thinking', 'high'], {
+      ...single.deps,
+      configPath,
+    });
+    expect(single.sessions).toHaveLength(4);
+    for (const s of single.sessions) expect(s).toMatchObject({ backend: 'codex', model: 'one', thinking: 'high' });
+  });
+
+  it.each([false, true])(
+    'isolates saved and explicit caches when only the verifier changes (explicit=%s)',
+    async (explicit) => {
+      dir = await mkdtemp(join(tmpdir(), 'sl-model-cache-'));
+      const configPath = join(dir, 'config.json');
+      const store = fileStateStore(dir);
+      const reviewArgs = explicit ? ['review', '--state', join(dir, 'raw.json')] : ['review'];
+      const run = fake({ reply: blocker });
+      const deps = { ...run.deps, configPath, stateStore: async () => store };
+      const configure = async (thinking: string) =>
+        writeFile(
+          configPath,
+          JSON.stringify({
+            backend: 'pi',
+            model: 'gateway/general',
+            reviewers: { verify: { thinking }, 'edge-cases': { model: 'gateway/opus' } },
+          }),
+        );
+      await configure('high');
+      await main(reviewArgs, deps);
+      expect(run.sessions).toHaveLength(4);
+      expect(run.sessions[3]?.thinking).toBe('high');
+      await main(reviewArgs, deps);
+      expect(run.sessions).toHaveLength(4);
+      await configure('xhigh');
+      await main(explicit ? reviewArgs : ['again'], deps);
+      expect(run.sessions).toHaveLength(8);
+      expect(run.sessions[5]?.model).toBe('gateway/opus');
+      expect(run.sessions[7]?.thinking).toBe('xhigh');
+    },
+  );
+
+  it('records effective and backend-reported models and usage in saved results, not a charge on cache hits', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-usage-'));
+    const store = fileStateStore(dir);
+    const run = fake();
+    const deps: Deps = {
+      ...run.deps,
+      stateStore: async () => store,
+      session: async (s) => ({
+        text: blocker(s),
+        reportedModel: 'vendor/snapshot',
+        reportedThinking: 'medium',
+        usage: { tokens: 111, usd: 0.5 },
+      }),
+    };
+    await main(['review', '--quick', '--model', 'vendor/latest', '--backend', 'pi', '--json'], deps);
+    const report = JSON.parse(run.out[0]!);
+    expect(report.sessions.map((s: { lens: string }) => s.lens)).toEqual(['general', 'verify']);
+    expect(report.sessions[0]).toMatchObject({
+      backend: 'pi',
+      model: 'vendor/latest',
+      thinking: 'medium',
+      reportedModel: 'vendor/snapshot',
+      reportedThinking: 'medium',
+      tokens: 111,
+      usd: 0.5,
+    });
+    await main(['show'], deps);
+    expect(run.out.at(-1)).toContain('vendor/snapshot');
+    await main(['again', '--json'], deps);
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ sessions: [], usage: { runs: 0, tokens: 0, usd: 0 } });
+  });
+
+  it('rejects an unconfigured interactive Pi reviewer before running any paid sessions', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-missing-'));
+    const configPath = join(dir, 'config.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({ backend: 'codex', model: 'test', reviewers: { 'edge-cases': { backend: 'pi' } } }),
+    );
+    const run = fake();
+    const deps: Deps = {
+      ...run.deps,
+      configPath,
+      tui: async (opts) => opts.onReview!({ fresh: false, onProgress: () => {} }),
+    };
+    await expect(main(['review'], deps)).rejects.toThrow('choose a Pi model');
+    expect(run.sessions).toHaveLength(0);
+    await main(['review', '--quick'], deps);
+    expect(run.sessions).toHaveLength(1);
+  });
+
+  it('keeps usage and marks a session failed when its result is not valid review JSON', async () => {
+    const run = fake({ reply: (s) => (s.prompt.includes('Walk each exit') ? 'unusable' : clean()) });
+    await main(['review', '--sweep', '--json'], run.deps);
+    const review = JSON.parse(run.out[0]!);
+    expect(review.coverage.failed).toHaveLength(1);
+    expect(review.sessions.filter((s: { failed?: boolean }) => s.failed)).toEqual([
+      expect.objectContaining({ lens: 'edge-cases', tokens: 10, usd: 0.01 }),
+    ]);
+  });
+
+  it.each([false, true])('does not reuse cached model aliases across API endpoints (explicit=%s)', async (explicit) => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-endpoint-'));
+    const store = fileStateStore(dir);
+    const run = fake();
+    const deps = { ...run.deps, stateStore: async () => store };
+    const args = [
+      'review',
+      '--backend',
+      'openai',
+      '--model',
+      'alias',
+      ...(explicit ? ['--state', join(dir, 'raw.json')] : []),
+    ];
+    try {
+      vi.stubEnv('OPENAI_BASE_URL', 'https://first.example/secret-part');
+      await main(args, deps);
+      await main(args, deps);
+      expect(run.sessions).toHaveLength(3);
+      vi.stubEnv('OPENAI_BASE_URL', 'https://second.example/secret-part');
+      await main(args, deps);
+      expect(run.sessions).toHaveLength(6);
+      expect(JSON.stringify(await store.load(branchStateKey('HEAD', 'origin/HEAD')))).not.toContain('secret-part');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('runs one fresh sweep even for a previously clean diff and never posts or edits', async () => {
     dir = await mkdtemp(join(tmpdir(), 'sl-sweep-'));
     const store = fileStateStore(dir);
@@ -394,6 +550,10 @@ describe('piReply', () => {
     const stream = (...messages: object[]): string =>
       messages.map((message) => JSON.stringify({ type: 'message_end', message })).join('\n');
     expect(piReply(stream(failed, fine)).text).toBe('{"findings":[]}');
+    expect(piReply(stream({ ...failed, usage: usage(100, 0.01) }, { ...fine, usage: usage(50, 0.02) })).usage).toEqual({
+      tokens: 150,
+      usd: 0.03,
+    });
     // An error with nothing after it is still the outcome, whatever was said before it.
     expect(() => piReply(stream(fine, failed))).toThrow('overloaded');
   });

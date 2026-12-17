@@ -94,6 +94,7 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `impact` | `Impact \| undefined` | Present when `Input.impact` was requested. |
 | `origin` | `string \| undefined` | Set when findings came from an external source such as CodeRabbit threads. |
 | `sources` | `string[]` | Repository rule and guidance files read from the base commit. |
+| `sessions` | `ReviewSession[]` (optional) | CLI hosts record each lens, backend, requested and reported model/effort, optional tokens and cost, and failures. |
 | `usage` | `{ ms: number; runs: number; tokens: number; usd: number }` | Aggregate wall time, session count, token count, and cost. |
 
 ## Additional exports

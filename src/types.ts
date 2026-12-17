@@ -35,7 +35,7 @@ export interface ProgressEvent {
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
   /** Run one read-only model session and return its final text. The core starts every session at once, so a host that needs a limit queues here. */
-  run(request: RunRequest): Promise<{ text: string; usage?: Usage }>;
+  run(request: RunRequest): Promise<{ text: string; usage?: Usage; onInvalid?: () => void }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
   /** Read-only tools this host grants its review sessions. May be empty. */
@@ -110,8 +110,21 @@ export interface Coverage {
   failed: { lens: string; error: string }[];
 }
 
+/** One CLI reviewer invocation. Backend-reported values are distinct from requested settings. */
+export interface ReviewSession extends Usage {
+  lens: string;
+  backend: string;
+  model?: string;
+  thinking: string;
+  reportedModel?: string;
+  reportedThinking?: string;
+  failed?: boolean;
+}
+
 export interface Result {
   version: 1;
+  /** Absent on legacy results and hosts that don't record session metadata. */
+  sessions?: ReviewSession[];
   /** Fresh sweep results must not seed incremental reviews. */
   sweep?: true;
   /** Local comparison with the last complete review of the same target and scope. */

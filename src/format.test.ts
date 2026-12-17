@@ -32,6 +32,33 @@ const SCORE_LOOSE = /Confidence Score:?\s*\**\s*(\d)\s*\/\s*5/i;
 const COMMIT = /Last reviewed commit[^\n]*?\b([0-9a-f]{7,40})\b/i;
 
 describe('toText', () => {
+  it('groups reviewer receipts, distinguishes unreported costs and keeps routing out of GitHub comments', () => {
+    const session = {
+      lens: 'general',
+      backend: 'pi',
+      model: 'private/default',
+      thinking: 'high',
+      reportedModel: 'private/actual',
+      reportedThinking: 'medium',
+      tokens: 200,
+      usd: 0.04,
+    };
+    const report = result({
+      sessions: [
+        session,
+        session,
+        { lens: 'verify', backend: 'codex', model: 'model-alias', thinking: 'high', tokens: 100 },
+      ],
+      usage: { ms: 100, runs: 3, tokens: 500, usd: 0.08 },
+    });
+    const text = toText(report, { width: 0 });
+    expect(text).toContain('general · pi · private/actual · medium ×2 · 400 tokens · $0.0800');
+    expect(text).toContain('model-alias (requested)');
+    expect(text).toContain('100 tokens · cost n/a');
+    expect(text).toContain('$0.08 reported (partial)');
+    expect(toComment(report)).not.toContain('private/');
+  });
+
   it('shows a clean review', () => {
     const text = toText(result());
     expect(text).toContain('Confidence  5/5  nothing blocking');

@@ -8,13 +8,15 @@ import { copyToClipboard, fixWithPi, openInEditor } from './actions.js';
 import {
   modelSettings,
   piReply,
+  resolveBackend,
   reviewSettings,
   runBackendSession,
   type Backend,
   type BackendChoice,
+  type BackendReply,
 } from './backends.js';
 import { findingFingerprint, oneLine } from './format.js';
-import { configCmd, describeSettings, readDefaults } from './config.js';
+import { configCmd, describeSettings, readDefaults, reviewPlan, DEFAULT_THINKING, type Reviewer } from './config.js';
 import {
   fromThreads,
   parseDiff,
@@ -28,9 +30,10 @@ import {
   type Result,
   type TextOptions,
   type Tool,
-  type Usage,
+  type ReviewSession,
 } from './core.js';
 import { postInline, postSummary, type PostMode, type PostResult, type PrTarget } from './post.js';
+import { doctorCmd, modelsCmd } from './models.js';
 import { counts } from './score.js';
 import { stderrSpinner, type ProgressReporter } from './spinner.js';
 import {
@@ -70,6 +73,8 @@ q or Esc quits. A PR reference skips the dashboard. Without a TTY, the default i
 Subcommands:
   secondlook [options] [pr]         Browse open PRs or review a specific PR
   secondlook config [options]       Show defaults or save --backend and/or --model
+  secondlook models [reviewer]      Inspect or change reviewer assignments (--list, --json)
+  secondlook doctor                 Check local backends, keys, and model selection (--json)
   secondlook review [options] [pr]  Run or incrementally re-run a review now (--fresh skips cache)
   secondlook show [pr]              Read the last saved review here without running a model
   secondlook findings [pr]          List open findings with numbers and IDs (--json, --all)
@@ -187,7 +192,6 @@ the head commit. Needs the gh CLI. Without a PR argument, uses the current branc
 const TOOLS: readonly Tool[] = ['read', 'grep', 'find'];
 const TYPES: readonly FindingType[] = ['logic', 'syntax', 'style'];
 const DEFAULT_TYPES: readonly FindingType[] = ['logic'];
-const DEFAULT_THINKING = 'medium';
 // Flags that undo what a user's git config can change about a diff: its colors, its scope, its path prefixes,
 // and filters (external diff, textconv) that can show a changed file as unchanged.
 const DIFF_FLAGS = [
@@ -230,10 +234,11 @@ export interface Deps {
   gh(args: readonly string[], stdin?: string, cwd?: string): Promise<string>;
   configPath?: string;
   resolveSettings?: typeof reviewSettings;
+  requireBackend?: (backend: BackendChoice) => void;
   ghRepo?: string;
   dashboard?: typeof ttyDashboard;
   /** One model session: the prompt in, the final text out. */
-  session(session: Session): Promise<{ text: string; usage?: Usage }>;
+  session(session: Session): Promise<BackendReply>;
   write(text: string): void;
   /** Animated live progress reporter while a review runs (stderr spinner on an interactive TTY). */
   progress?: ProgressReporter;
@@ -315,6 +320,7 @@ export function realDeps(cwd: string = process.cwd()): Deps {
     ...(process.env['GH_REPO'] ? { ghRepo: process.env['GH_REPO'] } : {}),
     configPath: join(process.env['XDG_CONFIG_HOME'] || join(homedir(), '.config'), 'secondlook', 'config.json'),
     resolveSettings: reviewSettings,
+    requireBackend: resolveBackend,
     session: (session) => runBackendSession(session),
     write: (text) => process.stdout.write(`${text}\n`),
     ...(progress ? { progress } : {}),
@@ -1041,9 +1047,13 @@ async function savedCmd(
     if (options?.noTools) args.push('--no-tools');
     if (options?.types?.length) args.push('--types=' + options.types.join(','));
     if (options?.context && (!id.pr || options.customContext)) args.push('--context=' + options.context);
-    for (const flag of ['backend', 'model', 'thinking', 'impact'] as const) {
-      if (options?.[flag]) args.push(`--${flag}=${options[flag]}`);
+    // Don't turn an inherited default into a global override on replay.
+    if (options?.explicitRunner) {
+      if (options.backend) args.push('--backend=' + options.backend);
+      if (options.model) args.push('--model=' + options.model);
     }
+    if (options?.thinking) args.push('--thinking=' + options.thinking);
+    if (options?.impact) args.push('--impact=' + options.impact);
     for (const flag of ['fresh', 'verbose', 'plain', 'json'] as const) if (values[flag]) args.push('--' + flag);
     return reviewCmd(args, deps, { forceRun: true });
   }
@@ -1553,8 +1563,11 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
-  const requested = modelSettings(await readDefaults(deps.configPath), values);
-  const settings = deps.resolveSettings?.(requested) ?? requested;
+  const {
+    base: settings,
+    fallback,
+    routes,
+  } = reviewPlan(await readDefaults(deps.configPath), values, deps.resolveSettings ?? ((s) => s));
   const { backend, model } = settings;
   if (values.cwd !== undefined) deps = inDirectory(deps, values.cwd);
   const baseRef = parsed.baseRef;
@@ -1585,7 +1598,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       const number = await deps.dashboard({
         repo: selectedRepo,
         prs,
-        settings: describeSettings(settings),
+        settings: describeSettings(settings) + (Object.keys(routes).length ? ' · reviewer overrides' : ''),
         color: Boolean(tty?.color),
         ...(deps.signal ? { signal: deps.signal } : {}),
       });
@@ -1601,10 +1614,25 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   const loadedSaved = await loadSavedState(id);
   let saved = loadedSaved.state;
   const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
+  const roles: Reviewer[] = [];
+  if (types.includes('logic')) {
+    roles.push('general', 'verify');
+    if (!values.quick) roles.push('edge-cases', 'integration');
+  }
+  if (types.some((t) => t !== 'logic')) roles.push('notes');
+  if (impact === 'model') roles.push('impact');
+  const runners = roles.map((role) => routes[role] ?? fallback);
+  const endpoints = ['openai', 'anthropic'].flatMap((name) => {
+    const endpoint = process.env[name.toUpperCase() + '_BASE_URL']?.trim().replace(/\/+$/, '');
+    return endpoint && runners.some((r) => r.backend === name) ? [[name, endpoint]] : [];
+  });
+  const endpointHash = endpoints.length ? diffHashOf(JSON.stringify(endpoints)) : undefined;
   const matchesSettings = (state: ReviewState): boolean =>
     state.options?.backend === backend &&
     state.options?.model === model &&
-    (state.options?.thinking ?? DEFAULT_THINKING) === (values.thinking ?? DEFAULT_THINKING);
+    state.options?.endpointHash === endpointHash &&
+    JSON.stringify(state.options?.reviewers ?? {}) === JSON.stringify(routes) &&
+    (state.options?.thinking ?? DEFAULT_THINKING) === fallback.thinking;
   const staleWarning = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
   const executeReviewPass = async (opts: {
@@ -1661,26 +1689,52 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       }
 
       const slot = limited(SESSIONS_AT_ONCE);
+      const sessions: ReviewSession[] = [];
+      let checked = false;
       const host: Host = {
         tools: values['no-tools'] ? [] : TOOLS,
         ...(progress ? { progress: (event) => progress.emit(event) } : {}),
         run: (request) =>
           slot(async () => {
             if (signal?.aborted) throw new Error('review cancelled');
-            if (useTui && backend === 'pi' && !model) {
-              throw new Error(
-                'choose a Pi model with sl config --backend pi --model provider/id or --model provider/id',
-              );
+            // Wait for a real cache miss, but check the entire lineup before paying for any lens.
+            if (!checked) {
+              for (const candidate of runners) {
+                if (useTui && candidate.backend === 'pi' && !candidate.model)
+                  throw new Error(
+                    'choose a Pi model with sl config --backend pi --model provider/id or --model provider/id',
+                  );
+                deps.requireBackend?.(candidate.backend);
+              }
+              checked = true;
             }
-            return deps.session({
-              prompt: request.prompt,
-              tools: request.tools,
-              cwd: target.cwd,
-              model,
-              thinking: values.thinking ?? DEFAULT_THINKING,
-              backend,
-              ...(signal ? { signal } : {}),
-            });
+            const runner = routes[request.lens as Reviewer] ?? fallback;
+            const session: ReviewSession = { lens: request.lens, ...runner };
+            sessions.push(session);
+            try {
+              const reply = await deps.session({
+                prompt: request.prompt,
+                tools: request.tools,
+                cwd: target.cwd,
+                model: runner.model,
+                thinking: runner.thinking,
+                backend: runner.backend,
+                ...(signal ? { signal } : {}),
+              });
+              if (reply.reportedModel) session.reportedModel = reply.reportedModel;
+              if (reply.reportedThinking) session.reportedThinking = reply.reportedThinking;
+              if (reply.usage?.tokens !== undefined) session.tokens = reply.usage.tokens;
+              if (reply.usage?.usd !== undefined) session.usd = reply.usage.usd;
+              return {
+                ...reply,
+                onInvalid: () => {
+                  session.failed = true;
+                },
+              };
+            } catch (error) {
+              session.failed = true;
+              throw error;
+            }
           }),
         readBase: async (path) => {
           try {
@@ -1708,7 +1762,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
               JSON.stringify([
                 id.pr ? [id.key, target.base, target.head] : target.cwd,
                 settings,
-                values.thinking ?? DEFAULT_THINKING,
+                routes,
+                endpointHash,
+                fallback.thinking,
                 context,
               ]),
             );
@@ -1739,6 +1795,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         host,
       );
       if (signal?.aborted) throw new Error('review cancelled');
+      result.sessions = sessions;
       const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
       if (result.usage.runs > 0 && broke >= result.usage.runs) {
         throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
@@ -1793,6 +1850,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           ...(context ? { context } : {}),
           ...(values.context !== undefined ? { customContext: true } : {}),
           ...settings,
+          ...(Object.keys(routes).length ? { reviewers: routes } : {}),
+          ...(endpointHash ? { endpointHash } : {}),
+          ...(values.model !== undefined || values.backend !== undefined ? { explicitRunner: true } : {}),
           ...(values.thinking ? { thinking: values.thinking } : {}),
           ...(values['no-tools'] ? { noTools: true } : {}),
         },
@@ -2099,6 +2159,15 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
 /** The CLI. Returns the exit code: 0, or 1 when the score is under --min-score. Throws on anything that stopped the review. */
 export async function main(argv: readonly string[], deps: Deps = realDeps()): Promise<number> {
   const cmd = argv[0];
+  if (cmd === 'doctor') {
+    const result = await doctorCmd(argv.slice(1), deps.configPath);
+    deps.write(result.text);
+    return result.ok ? 0 : 1;
+  }
+  if (cmd === 'models') {
+    deps.write(await modelsCmd(argv.slice(1), deps.configPath, Boolean(deps.tui)));
+    return 0;
+  }
   if (cmd === 'config') {
     deps.write(await configCmd(argv.slice(1), deps.configPath));
     return 0;

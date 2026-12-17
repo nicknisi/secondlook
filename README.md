@@ -43,8 +43,10 @@ PR workflows (including the dashboard, `--pr`, `--post`, `--inline`, `sl threads
 ## Quickstart
 
 ```bash
+sl doctor                       # local backend and key checks; no model calls
 sl config                       # show saved and effective backend / model
-sl config --backend codex --model gpt-5.4
+sl models --list                # show the effective reviewer lineup
+sl models                       # edit one reviewer interactively on a TTY
 
 # Browse open PRs on a TTY. Move with j/k or arrows, Enter to review, q/Esc to quit.
 sl
@@ -75,6 +77,19 @@ sl threads --pr 42
 ```
 
 Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Without a TTY, bare `sl` still reviews the branch. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
+
+## Choose a model per reviewer
+
+By default, every reviewer uses the same auto-detected backend. To specialize a reviewer, set a default, then override just that role:
+
+```bash
+sl config --backend claude --model sonnet
+sl models edge-cases --backend claude --model claude-opus-5-5
+sl models verify --thinking high
+sl models edge-cases --reset   # inherit the default again
+```
+
+`general`, `edge-cases`, `integration`, `verify`, `notes`, and `impact` can each set a backend, model, or thinking level. A one-off `--backend` or `--model` replaces model routing for that run; `--thinking` overrides effort for all roles. Local reports distinguish requested settings from backend-reported values. GitHub comments exclude routing and cost. [Configuration and diagnostics](https://secondlook.nisi.sh/reference/cli/#reviewer-settings)
 
 ## One thorough review, not a fix loop
 

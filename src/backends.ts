@@ -263,6 +263,60 @@ function spawnCli(
   });
 }
 
+export interface BackendReply {
+  text: string;
+  usage?: Usage;
+  reportedModel?: string;
+  reportedThinking?: string;
+}
+
+// A missing turn or component makes the whole token total unknown.
+function tokenSum(...counts: unknown[]): number | undefined {
+  let total = 0;
+  for (const count of counts) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return undefined;
+    total += count;
+  }
+  return Number.isSafeInteger(total) ? total : undefined;
+}
+
+function anthropicTokens(usage: unknown): number | undefined {
+  if (!isRecord(usage)) return undefined;
+  return tokenSum(
+    usage['input_tokens'],
+    usage['output_tokens'],
+    usage['cache_creation_input_tokens'] ?? 0,
+    usage['cache_read_input_tokens'] ?? 0,
+  );
+}
+
+function validCost(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+// Backend identifiers go directly to the terminal, never accept arbitrary response text.
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/@+[\]-]{0,255}$/.test(value);
+}
+
+function backendReply(
+  text: string,
+  tokens: number | undefined,
+  model: unknown,
+  thinking: unknown,
+  usd?: unknown,
+): BackendReply {
+  const usage: Usage = {};
+  if (tokens !== undefined) usage.tokens = tokens;
+  if (validCost(usd)) usage.usd = usd;
+  return {
+    text,
+    ...(tokens !== undefined || usage.usd !== undefined ? { usage } : {}),
+    ...(validId(model) ? { reportedModel: model } : {}),
+    ...(validId(thinking) ? { reportedThinking: thinking } : {}),
+  };
+}
+
 // ---------- Pi backend ----------
 
 interface PiEvent {
@@ -270,6 +324,9 @@ interface PiEvent {
   message?: {
     role?: string;
     content?: unknown;
+    provider?: string;
+    model?: string;
+    thinkingLevel?: string;
     stopReason?: string;
     errorMessage?: string;
     usage?: { totalTokens?: number; cost?: { total?: number } };
@@ -302,10 +359,12 @@ export function piArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinki
 }
 
 /** The last assistant text of a `pi --mode json` run, and what the whole run used. */
-export function piReply(stdout: string): { text: string; usage: Usage } {
+export function piReply(stdout: string): BackendReply {
   let text: string | undefined;
-  let tokens = 0;
-  let usd = 0;
+  let model: string | undefined;
+  let thinking: string | undefined;
+  let tokens: number | undefined = 0;
+  let usd: number | undefined = 0;
   let failure: string | undefined;
   for (const line of stdout.split('\n')) {
     if (!line.startsWith('{')) continue;
@@ -319,19 +378,29 @@ export function piReply(stdout: string): { text: string; usage: Usage } {
     if (event.type !== 'message_end' || message?.role !== 'assistant') continue;
     // pi retries a failed model call itself, so an error counts only when no reply came after it.
     failure = message.stopReason === 'error' ? (message.errorMessage ?? 'pi stopped with an error') : undefined;
+    if (!failure || message.usage) {
+      tokens = tokenSum(tokens, message.usage?.totalTokens);
+      const cost = message.usage?.cost?.total;
+      usd = usd !== undefined && validCost(cost) ? usd + cost : undefined;
+    }
     if (failure !== undefined) continue;
-    tokens += message.usage?.totalTokens ?? 0;
-    usd += message.usage?.cost?.total ?? 0;
     if (!Array.isArray(message.content)) continue;
     const parts = (message.content as { type?: string; text?: string }[])
       .filter((part) => part.type === 'text')
       .map((part) => part.text ?? '');
     // A turn that only calls tools has no text. Keep the last one that says something.
-    if (parts.join('').trim()) text = parts.join('');
+    if (parts.join('').trim()) {
+      text = parts.join('');
+      model = message.model;
+      if (message.provider !== undefined) {
+        model = validId(message.provider) && validId(model) ? `${message.provider}/${model}` : undefined;
+      }
+      thinking = message.thinkingLevel;
+    }
   }
   if (failure !== undefined) throw new Error(failure);
   if (text === undefined) throw new Error('pi gave no reply');
-  return { text, usage: { tokens, usd } };
+  return backendReply(text, tokens, model, thinking, usd);
 }
 
 // ---------- Claude Code CLI backend ----------
@@ -376,16 +445,14 @@ interface ClaudeJson {
   is_error?: unknown;
   subtype?: unknown;
   total_cost_usd?: unknown;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_creation_input_tokens?: number;
-    cache_read_input_tokens?: number;
-  };
+  modelUsage?: unknown;
+  model?: unknown;
+  effort?: unknown;
+  usage?: unknown;
 }
 
 /** Parse a `claude -p --output-format json` response and extract reply text and usage. */
-export function claudeReply(stdout: string): { text: string; usage: Usage } {
+export function claudeReply(stdout: string): BackendReply {
   const trimmed = stdout.trim();
   let parsed: ClaudeJson | undefined;
   try {
@@ -423,14 +490,9 @@ export function claudeReply(stdout: string): { text: string; usage: Usage } {
         ? JSON.stringify(parsed.structured_output)
         : undefined;
   if (text === undefined) throw new Error('claude gave no reply');
-  const u = parsed.usage;
-  const tokens =
-    (u?.input_tokens ?? 0) +
-    (u?.output_tokens ?? 0) +
-    (u?.cache_creation_input_tokens ?? 0) +
-    (u?.cache_read_input_tokens ?? 0);
-  const usd = typeof parsed.total_cost_usd === 'number' ? parsed.total_cost_usd : 0;
-  return { text, usage: { tokens, usd } };
+  const models = isRecord(parsed.modelUsage) ? Object.keys(parsed.modelUsage) : [];
+  const model = models.length > 1 ? undefined : (models[0] ?? parsed.model);
+  return backendReply(text, anthropicTokens(parsed.usage), model, parsed.effort, parsed.total_cost_usd);
 }
 
 // ---------- Codex CLI backend ----------
@@ -473,14 +535,19 @@ interface CodexEvent {
   type?: string;
   message?: string;
   error?: { message?: string };
-  item?: { type?: string; item_type?: string; text?: string };
+  model?: string;
+  reasoning_effort?: string;
+  model_reasoning_effort?: string;
+  item?: { type?: string; item_type?: string; text?: string; model?: string };
   usage?: { input_tokens?: number; output_tokens?: number };
 }
 
 /** Parse a `codex exec --json` JSONL stream and extract the final agent message and cumulative token usage. */
-export function codexReply(stdout: string): { text: string; usage: Usage } {
+export function codexReply(stdout: string): BackendReply {
   let text: string | undefined;
-  let tokens = 0;
+  let model: string | undefined;
+  let thinking: string | undefined;
+  let tokens: number | undefined;
   let failure: string | undefined;
   for (const line of stdout.split('\n')) {
     const trimmed = line.trim();
@@ -499,22 +566,25 @@ export function codexReply(stdout: string): { text: string; usage: Usage } {
       failure = event.error?.message ?? event.message ?? 'codex turn failed';
       continue;
     }
+    model = event.model ?? model;
+    thinking = event.reasoning_effort ?? event.model_reasoning_effort ?? thinking;
     if (event.type === 'item.completed') {
       const itemType = event.item?.type ?? event.item?.item_type;
       if ((itemType === 'agent_message' || itemType === 'assistant_message') && typeof event.item?.text === 'string') {
         text = event.item.text;
+        model = event.item.model ?? model;
         failure = undefined;
       }
       continue;
     }
-    if (event.type === 'turn.completed' && event.usage) {
+    if (event.type === 'turn.completed') {
       // Codex turn.completed usage is cumulative across the thread; keep the latest total.
-      tokens = (event.usage.input_tokens ?? 0) + (event.usage.output_tokens ?? 0);
+      tokens = tokenSum(event.usage?.input_tokens, event.usage?.output_tokens);
     }
   }
   if (failure !== undefined) throw new Error(failure);
   if (text === undefined) throw new Error('codex gave no reply');
-  return { text, usage: { tokens, usd: 0 } };
+  return backendReply(text, tokens, model, thinking);
 }
 
 // ---------- Repo-confined read-only tools for direct API backends ----------
@@ -846,10 +916,7 @@ interface AnthropicBlock {
 }
 
 /** Run one isolated review session directly against the Anthropic Messages API. */
-export async function anthropicSession(
-  session: BackendSession,
-  runtime: BackendRuntime = {},
-): Promise<{ text: string; usage: Usage }> {
+export async function anthropicSession(session: BackendSession, runtime: BackendRuntime = {}): Promise<BackendReply> {
   const env = runtime.env ?? process.env;
   const fetchImpl = runtime.fetch ?? fetch;
   const apiKey = env['ANTHROPIC_API_KEY']?.trim();
@@ -866,7 +933,7 @@ export async function anthropicSession(
   }));
 
   const messages: { role: 'user' | 'assistant'; content: unknown }[] = [{ role: 'user', content: session.prompt }];
-  let totalTokens = 0;
+  let totalTokens: number | undefined = 0;
 
   for (let turn = 0; turn < MAX_API_TURNS; turn++) {
     const finalTurn = turn === MAX_API_TURNS - 1;
@@ -895,14 +962,7 @@ export async function anthropicSession(
       session.signal,
     );
 
-    if (isRecord(reply['usage'])) {
-      const u = reply['usage'];
-      totalTokens +=
-        (typeof u['input_tokens'] === 'number' ? u['input_tokens'] : 0) +
-        (typeof u['output_tokens'] === 'number' ? u['output_tokens'] : 0) +
-        (typeof u['cache_creation_input_tokens'] === 'number' ? u['cache_creation_input_tokens'] : 0) +
-        (typeof u['cache_read_input_tokens'] === 'number' ? u['cache_read_input_tokens'] : 0);
-    }
+    totalTokens = tokenSum(totalTokens, anthropicTokens(reply['usage']));
 
     const blocks = Array.isArray(reply['content']) ? (reply['content'] as AnthropicBlock[]) : [];
     const toolUses = blocks.filter(
@@ -940,7 +1000,8 @@ export async function anthropicSession(
       .join('\n')
       .trim();
     if (!text) throw new Error('anthropic API gave no reply');
-    return { text, usage: { tokens: totalTokens, usd: 0 } };
+    const output = reply['output_config'];
+    return backendReply(text, totalTokens, reply['model'], isRecord(output) ? output['effort'] : undefined);
   }
 
   throw new Error('anthropic API exceeded maximum tool turns without a final reply');
@@ -989,10 +1050,7 @@ function extractOpenAiText(content: unknown): string {
 }
 
 /** Run one isolated review session directly against the OpenAI (or OpenAI-compatible) Chat Completions API. */
-export async function openaiSession(
-  session: BackendSession,
-  runtime: BackendRuntime = {},
-): Promise<{ text: string; usage: Usage }> {
+export async function openaiSession(session: BackendSession, runtime: BackendRuntime = {}): Promise<BackendReply> {
   const env = runtime.env ?? process.env;
   const fetchImpl = runtime.fetch ?? fetch;
   const apiKey = env['OPENAI_API_KEY']?.trim() ?? '';
@@ -1013,7 +1071,7 @@ export async function openaiSession(
     { role: 'system', content: DIRECT_SYSTEM_PROMPT },
     { role: 'user', content: session.prompt },
   ];
-  let totalTokens = 0;
+  let totalTokens: number | undefined = 0;
 
   for (let turn = 0; turn < MAX_API_TURNS; turn++) {
     const finalTurn = turn === MAX_API_TURNS - 1;
@@ -1038,16 +1096,11 @@ export async function openaiSession(
       session.signal,
     );
 
-    if (isRecord(reply['usage'])) {
-      const u = reply['usage'];
-      if (typeof u['total_tokens'] === 'number') {
-        totalTokens += u['total_tokens'];
-      } else {
-        totalTokens +=
-          (typeof u['prompt_tokens'] === 'number' ? u['prompt_tokens'] : 0) +
-          (typeof u['completion_tokens'] === 'number' ? u['completion_tokens'] : 0);
-      }
-    }
+    const usage = reply['usage'];
+    const tokens = isRecord(usage)
+      ? (usage['total_tokens'] ?? tokenSum(usage['prompt_tokens'], usage['completion_tokens']))
+      : undefined;
+    totalTokens = tokenSum(totalTokens, tokens);
 
     const choices = Array.isArray(reply['choices']) ? reply['choices'] : [];
     const first = choices[0];
@@ -1096,7 +1149,7 @@ export async function openaiSession(
 
     const text = extractOpenAiText(message['content']);
     if (!text) throw new Error('openai API gave no reply');
-    return { text, usage: { tokens: totalTokens, usd: 0 } };
+    return backendReply(text, totalTokens, reply['model'], reply['reasoning_effort']);
   }
 
   throw new Error('openai API exceeded maximum tool turns without a final reply');
@@ -1105,10 +1158,7 @@ export async function openaiSession(
 // ---------- Unified dispatcher ----------
 
 /** Run one isolated review session using the selected (or auto-detected) backend. */
-export async function runBackendSession(
-  session: BackendSession,
-  runtime: BackendRuntime = {},
-): Promise<{ text: string; usage?: Usage }> {
+export async function runBackendSession(session: BackendSession, runtime: BackendRuntime = {}): Promise<BackendReply> {
   const env = runtime.env ?? process.env;
   const backend = resolveBackend(session.backend ?? 'auto', runtime);
 

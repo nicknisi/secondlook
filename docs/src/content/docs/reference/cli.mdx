@@ -10,6 +10,8 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 | Command | Model calls | What it does |
 | --- | --- | --- |
 | `secondlook [options] [pr]` | None until selection on a TTY | Browse open PRs, or pass a PR to review it directly. Non-interactive runs default to a branch review. |
+| `secondlook doctor [--json]` | None | Check installed CLIs, key presence, and active reviewer assignments without contacting providers. |
+| `secondlook models [reviewer]` | None | Edit an assignment interactively or pass flags. Use `--list` or `--json` to print the lineup. |
 | `secondlook config [--backend name] [--model id]` | None | Show saved and effective settings or update defaults in `$XDG_CONFIG_HOME/secondlook/config.json` (default `~/.config/secondlook/config.json`). |
 | `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. Uses cached unchanged files by default; pass `--fresh` to ignore cache. |
 | `secondlook show [pr]` | None | Render a saved result. Use `--json` for the full result. |
@@ -21,6 +23,38 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 | `secondlook post [summary\|inline] [options] [pr]` | None | Posts the last saved review (or a raw `--state` Result JSON file) to GitHub. |
 | `secondlook fix [selector] [options]` | None (interactive CLI optional) | Addresses open saved findings via interactive `pi`, `claude`, or `codex` (default), `--copy`, `--print`, or `--editor`. |
 | `secondlook threads [options] [pr]` | None | Scores unresolved CodeRabbit review threads on a PR. |
+
+## Reviewer settings
+
+The public default is `auto`. The optional `reviewers` object in the user config (`~/.config/secondlook/config.json` or `$XDG_CONFIG_HOME/secondlook/config.json`) maps reviewer names to overrides. There is no project config for model selection. For example:
+
+```json
+{
+  "backend": "claude",
+  "model": "sonnet",
+  "reviewers": {
+    "edge-cases": { "model": "claude-opus-5-5" },
+    "integration": { "backend": "codex" },
+    "verify": { "thinking": "high" }
+  }
+}
+```
+
+The roles are `general`, `edge-cases`, `integration`, `verify` (blockers), `notes` (syntax/style), and `impact` (only with `--impact model`). Omitted settings inherit the default. A different backend does not inherit the default model. A Pi model uses the full `provider/id` syntax. Thinking defaults to `medium`; backends may map levels or omit unsupported settings.
+
+```bash
+sl doctor
+sl models --list
+sl models                           # interactive edit with confirmation
+sl models integration --backend codex --model my-model
+sl models verify --thinking xhigh
+sl models verify --thinking -       # inherit one field
+sl models verify --reset            # inherit every field
+```
+
+`--backend` or `--model` on a review, or either Secondlook backend/model environment variable, selects a single runner for all roles. `--thinking` overrides per-role thinking independently. `sl again` replays explicit runner flags; otherwise it uses your current lineup. Changing the lineup invalidates cached results. `sl doctor` reports local availability only. It does not test authentication, permissions, or billing.
+
+Local reports show reviewer, backend, model, thinking, tokens, and reported USD when available. A requested setting is not a confirmation from the backend. Missing values are labeled, and partially reported totals are not full cost estimates. The JSON `sessions` array describes actual invocations on this run; a cache hit adds no model calls. Posted comments do not include these details.
 
 ## `secondlook` and `secondlook review`
 

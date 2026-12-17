@@ -411,13 +411,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const failed: Result['coverage']['failed'] = [];
   const dropped: Result['dropped'] = [];
 
-  const ask = async (lens: string, prompt: string, schema: object): Promise<string | undefined> => {
+  const ask = async (lens: string, prompt: string, schema: object) => {
     usage.runs += 1;
     try {
       const reply = await host.run({ lens, prompt, tools: host.tools, schema });
       usage.tokens += reply.usage?.tokens ?? 0;
       usage.usd += reply.usage?.usd ?? 0;
-      return reply.text;
+      return reply;
     } catch (error) {
       failed.push({ lens, error: error instanceof Error ? error.message : String(error) });
       return undefined;
@@ -474,6 +474,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
         return { ...evaluated, basis: impactBasis };
       }
       host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
+      reply.onInvalid?.();
       return { ...floor, error: 'the reply was not the JSON asked for' };
     } catch (error) {
       host.progress?.({ stage: 'impact', label: 'impact rubric failed; using diff signals', state: 'fail' });
@@ -511,14 +512,17 @@ export async function review(input: Input, host: Host): Promise<Result> {
         lenses.map(async (lens) => {
           // Each lens checks its own earlier findings again: a bug shown to the notes lens would come back as a note.
           const mine = earlier.filter((finding) => finding.lens === lens.name);
-          const text = await ask(
+          const reply = await ask(
             lens.name,
             lensPrompt(lens, unit, rules, host.tools, mine, input.context),
             FINDINGS_SCHEMA,
           );
-          if (text === undefined) return undefined;
-          const found = findingsOf(text, lens);
-          if (!found) failed.push({ lens: lens.name, error: 'the reply was not the JSON asked for' });
+          if (!reply) return undefined;
+          const found = findingsOf(reply.text, lens);
+          if (!found) {
+            reply.onInvalid?.();
+            failed.push({ lens: lens.name, error: 'the reply was not the JSON asked for' });
+          }
           return found;
         }),
       );
@@ -611,12 +615,12 @@ export async function review(input: Input, host: Host): Promise<Result> {
         const verifyStage = units.length > 1 ? `verify-${unitIndex + 1}` : 'verify';
         const blockerWord = blockers.length === 1 ? 'blocking finding' : 'blocking findings';
         host.progress?.({ stage: verifyStage, label: `verifying ${blockers.length} ${blockerWord}`, state: 'start' });
-        const text = await ask(
+        const reply = await ask(
           'verify',
           verifyPrompt(blockers, unit, host.tools, input.context, input.sweep),
           VERDICTS_SCHEMA,
         );
-        const verdicts = text === undefined ? undefined : jsonObject(text)?.['verdicts'];
+        const verdicts = reply && jsonObject(reply.text)?.['verdicts'];
         const answers = Array.isArray(verdicts) ? verdicts.filter(isRecord) : undefined;
         const verified = answers && blockers.map((_, i) => answers.find((item) => Number(item['n']) === i + 1));
         if (verified && (!input.sweep || verified.every((item) => typeof item?.['keep'] === 'boolean'))) {
@@ -647,7 +651,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
           });
         } else {
           // The second look itself broke, so the blockers stand unchecked and the unit is reviewed again next time.
-          if (text !== undefined)
+          reply?.onInvalid?.();
+          if (reply)
             failed.push({
               lens: 'verify',
               error: verified ? 'missing a verdict for a blocker' : 'the reply was not the JSON asked for',

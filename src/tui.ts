@@ -1,5 +1,5 @@
 import { diffSnippet, parseDiff, type ChangedFile } from './diff.js';
-import { deltaLine, findingDetail, findingFingerprint } from './format.js';
+import { deltaLine, findingDetail, findingFingerprint, reviewerLines } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { counts } from './score.js';
 import {
@@ -695,6 +695,8 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         lines.push('');
         lines.push(...renderImpactLines(state.result.impact, innerW));
       }
+      for (const session of reviewerLines(state.result))
+        for (const row of wrapPlain(session, innerW - 4)) lines.push(`  ${fg(C.muted, row, false, '2')}`);
       if (state.lastPost) {
         lines.push('');
         lines.push(
@@ -811,6 +813,10 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       out.push(`  ${frame(`╰${'─'.repeat(boxW - 2)}╯`)}`);
     }
 
+    if (state) {
+      for (const session of reviewerLines(state.result))
+        for (const row of wrapPlain(session, contentW)) out.push(`  ${fg(C.muted, row, false, '2')}`);
+    }
     if (state?.result.impact) {
       out.push('');
       out.push(...renderImpactLines(state.result.impact, contentW));
@@ -1066,7 +1072,10 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       metaParts.push(shortSha(state.result.head));
       const age = formatRelativeAge(state.reviewedAt, now());
       if (age) metaParts.push(age);
-      if (state.result.usage.usd > 0) metaParts.push(`$${state.result.usage.usd.toFixed(2)}`);
+      if (state.result.usage.usd > 0)
+        metaParts.push(
+          `$${state.result.usage.usd.toFixed(2)}${Array.isArray(state.result.sessions) && state.result.sessions.some((s) => s?.usd === undefined) ? ' partial' : ''}`,
+        );
     }
     const rightRow2 = `${fg(C.muted, clip(metaParts.join(' · '), Math.max(12, cols - visibleWidth(leftRow2) - 4)), false, '2')}  `;
     const headerRow2 = joinRow(leftRow2, rightRow2, cols);
