@@ -92,6 +92,21 @@ Check out the PR head commit (`ref: ${{ github.event.pull_request.head.sha }}`) 
 
 <PrCommentMock mode="summary" author="github-actions[bot]" />
 
+### Review without model tools
+
+Set `no-tools: true` to give the model the diff, PR context, and base-commit guidance without file or search tools. For example:
+
+```yaml
+- uses: nicknisi/secondlook@main
+  with:
+    backend: pi
+    no-tools: true
+    post: inline
+    min-score: 4
+```
+
+Choose `pi`, `claude`, `anthropic`, or `openai` explicitly. Codex's read-only sandbox still allows tools, so the Action rejects Codex and automatic selection in this mode. Tool-free reviews use separate cached results. The Action still needs a checkout and GitHub permissions to read the diff and post the review.
+
 ## CodeRabbit mode (`ubuntu-latest`, no model)
 
 No model sessions run and no PR files are read, so this runs on `ubuntu-latest` with zero API keys:
@@ -129,6 +144,7 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 | `model` | Backend default | Model id for the review sessions (for example `claude-sonnet-4-6` or `gpt-5.4`). |
 | `thinking` | CLI default (`medium`) | Thinking level for the review sessions. |
 | `quick` | `false` | Run one general logic reviewer instead of three per batch. Still verifies blockers. Applies only to `source: review`. |
+| `no-tools` | `false` | Disable model tools for reviews. Requires an explicit supported backend. |
 | `types` | CLI default (`logic`) | Finding types (`logic`, `syntax`, `style`, or `all`). |
 | `min-score` | none | Fail the job when the score is below this (1 to 5). The comment/review is still posted either way. |
 | `impact` | none | `signals` or `model`, to include the impact level in the PR comment. |

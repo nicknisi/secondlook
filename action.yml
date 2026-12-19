@@ -25,6 +25,9 @@ inputs:
   quick:
     description: Use one general logic reviewer instead of three. Blocking findings still get verified
     default: 'false'
+  no-tools:
+    description: Review from the diff without model tools. Requires backend pi, claude, anthropic, or openai
+    default: 'false'
   types:
     description: Finding types to look for (logic, syntax, style, or all; default in CLI is logic)
     default: ''
@@ -58,6 +61,7 @@ runs:
         MODEL: ${{ inputs.model }}
         THINKING: ${{ inputs.thinking }}
         QUICK: ${{ inputs.quick }}
+        NO_TOOLS: ${{ inputs.no-tools }}
         TYPES: ${{ inputs.types }}
         MIN_SCORE: ${{ inputs.min-score }}
         IMPACT: ${{ inputs.impact }}

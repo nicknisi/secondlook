@@ -84,6 +84,7 @@ exit "\${FAKE_STATUS:-0}"
     const body = await posted;
     expect(body.startsWith('<!-- secondlook -->\n## Confidence Score: 3/5')).toBe(true);
     expect(body).not.toContain('--quick');
+    expect(body).not.toContain('--no-tools');
     expect(body).toContain(`args: --base abc123 --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
   });
 
@@ -182,6 +183,32 @@ exit "\${FAKE_STATUS:-0}"
       `post inline --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --base abc123 --pr someone/repo#7`,
     );
     expect(cmdCalls[1]).toContain('token=ghs_workflowtoken');
+  });
+
+  it('forwards no-tools only to the review and isolates its state from tool-enabled runs', () => {
+    const { status, cmdCalls } = run({ BACKEND: 'pi', NO_TOOLS: 'true', POST: 'inline', FAKE_STATUS: '1' });
+    expect(status).toBe(1);
+    expect(cmdCalls).toHaveLength(2);
+    expect(cmdCalls[0]).toContain('--no-tools');
+    expect(cmdCalls[0]).toContain('token=none gh_token=none');
+    for (const call of cmdCalls)
+      expect(call).toContain(`--state ${dir}/.cache/secondlook/someone/repo/no-tools/pr-7.json`);
+    expect(cmdCalls[1]).toContain('post inline');
+    expect(cmdCalls[1]).not.toContain('--no-tools');
+  });
+
+  it.each(['claude', 'anthropic', 'openai'])('accepts a tool-free %s summary', async (backend) => {
+    const { status, posted } = run({ BACKEND: backend, NO_TOOLS: 'true' });
+    expect(status).toBe(0);
+    expect(await posted).toContain('--no-tools');
+  });
+
+  it.each(['', 'auto', 'codex'])('refuses no-tools with backend "%s" before running or posting', (backend) => {
+    expect(run({ BACKEND: backend, NO_TOOLS: 'true' })).toMatchObject({ status: 2, calls: [], cmdCalls: [] });
+  });
+
+  it('rejects a misspelled no-tools value rather than enabling tools', () => {
+    expect(run({ BACKEND: 'pi', NO_TOOLS: 'ture' })).toMatchObject({ status: 2, calls: [], cmdCalls: [] });
   });
 
   it('skips post=inline when the review fails with status 2', () => {
