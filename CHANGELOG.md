@@ -1,5 +1,15 @@
 # @nicknisi/secondlook
 
+## 0.11.0
+
+### Minor Changes
+
+- 99f32b0: Add a `no-tools` GitHub Action input for diff-only reviews with Pi, Claude, Anthropic, or OpenAI.
+
+### Patch Changes
+
+- 372adc6: Check contrasting inputs and restored paths, group likely duplicate nonblocking reports, and mark incomplete blocker verification as a failed review session instead of silently downgrading missing verdicts.
+
 ## 0.10.0
 
 ### Minor Changes
