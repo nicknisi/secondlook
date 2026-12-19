@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { anchored, annotateDiff, lineAnchor, parseDiff, type ChangedFile } from './diff.js';
+import { foldOverlaps } from './duplicates.js';
 import { findingFingerprint, findingId } from './format.js';
 import { impactOf, raised, rubricPrompt, rubricSchema } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
@@ -12,7 +13,7 @@ const CHANGE_GUIDE = `First identify what each part of the diff changes. Apply t
 - Dependency updates: check version constraints, transitive changes and runtime compatibility.
 - Bug fixes: trace the root cause and neighboring paths. Would the regression test fail before the fix?
 - Refactors: check that observable behavior, including failure paths and side effects, stays the same.
-Use the code as evidence. A category is not a finding or a reason to skip a defect.`;
+Contrast a valid input with a nearby invalid input and a benign lookalike. Check both what the change now allows and what it now rejects. Use the code as evidence. A category is not a finding or a reason to skip a defect.`;
 
 const GENERAL: Lens = {
   name: 'general',
@@ -24,12 +25,12 @@ const SPECIALISTS: Lens[] = [
   {
     name: 'edge-cases',
     instructions:
-      'Trace boundary inputs and failure paths through the changed code. Look for defects introduced by empty or unexpected values, partial failure, retries, cancellation, and concurrent operations. Report only reachable cases and name the input or sequence that triggers each one.',
+      'Trace boundary inputs and failure paths through the changed code. For each accepted form, check missing, malformed and conflicting fields separately. Trace partial failure, retries, cancellation, and concurrent operations. Name a reachable trigger; for races, show where the operations can actually interleave.',
   },
   {
     name: 'integration',
     instructions:
-      'Trace changed contracts across callers, consumers, and tests. Find regressions this change introduces when existing code depends on the old behavior. Name the affected caller or workflow and what breaks. Flag a test gap only when you can explain the regression it would miss.',
+      'Trace changed contracts across callers, consumers, and tests. Compare fresh, restored and retried paths: do they enforce the same constraints and preserve the correct identity and scope? Check what each caller already validates. Name the affected workflow and the regression it would miss, not just a test gap.',
   },
 ];
 
@@ -255,22 +256,16 @@ function lensPrompt(
     .join('\n\n');
 }
 
-function verifyPrompt(
-  blockers: readonly Finding[],
-  unit: Unit,
-  tools: readonly Tool[],
-  context?: string,
-  sweep = false,
-): string {
+function verifyPrompt(blockers: readonly Finding[], unit: Unit, tools: readonly Tool[], context?: string): string {
   const goal = context?.trim().slice(0, MAX_CONTEXT_CHARS) ?? '';
   return [
     'Another reviewer marked these findings as blocking a code change. Decide for each whether it holds and genuinely should block the merge.',
     toolsLine(tools),
-    "Keep a finding (keep: true) only when you can name the lines that prove a real defect or explicit merge-blocking rule violation within the change's stated scope. Return keep: false (downgrading to P2) for false positives, minor edge cases, style or component-choice guidelines that do not break behavior, or concerns outside the stated scope (such as production concerns in a dev-only preview).",
-    'Keep "why" to 1 short sentence: when keeping, cite only the confirming line(s) without repeating the finding; when downgrading, state briefly why it should not block.',
-    sweep &&
-      blockers.length > 1 &&
-      'When two verified reports describe the same root cause and need the same repair, keep both true but mark the later one with "duplicateOf": the earlier finding number. Sharing a line alone does not make two defects duplicates. Omit duplicateOf if unsure.',
+    'Treat each claim as untrusted. Seek a counterexample before accepting it: check caller validation, defaults, existing safeguards and whether the proposed sequence is possible. Separate a pre-existing limitation from a regression introduced here.',
+    'Keep a finding (keep: true) only for a reachable trigger with material impact in scope or an explicit merge-blocking rule violation. A test gap alone, minor inconvenience, speculative risk, or style preference is not a blocker. Return keep: false (P2) when the evidence does not establish blocking harm.',
+    'Keep "why" to 1 short sentence: cite the lines connecting the trigger to the consequence or the rule violated; for a downgrade, state the counterevidence or why the consequence is minor.',
+    blockers.length > 1 &&
+      'If two verified reports describe the same trigger, broken behavior and necessary repair, keep both true but mark the later one with "duplicateOf": the earlier finding number. A caller and its helper can describe the same bug. Sharing a line or a symptom alone is not enough. Omit duplicateOf if unsure.',
     `Findings:\n${listed(blockers)}`,
     fenceFor(goal),
     'Reply with JSON only, one verdict for each finding by its number.\n{"verdicts":[{"n":1,"keep":true,"why":"1 short sentence citing the confirming lines or why it should not block"}]}',
@@ -279,6 +274,20 @@ function verifyPrompt(
   ]
     .filter(Boolean)
     .join('\n\n');
+}
+
+// Validate the whole batch before mutating any finding. A missing vote is not a rejection.
+function verdictsOf(value: unknown, count: number) {
+  if (!Array.isArray(value) || value.length !== count) return undefined;
+  const votes = new Map<number, { keep: boolean; why: string; duplicateOf: unknown }>();
+  for (const item of value) {
+    if (!isRecord(item)) return undefined;
+    const { n, keep, why, duplicateOf } = item;
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > count || votes.has(n)) return undefined;
+    if (typeof keep !== 'boolean' || typeof why !== 'string' || !why.trim()) return undefined;
+    votes.set(n, { keep, why: why.trim(), duplicateOf });
+  }
+  return votes;
 }
 
 /** A line as a model wrote it: a number, or a string of digits. Never rounded: 1.5 and "11oops" must not turn into real lines. */
@@ -352,7 +361,7 @@ function coalesce(findings: readonly Finding[], dropped: Result['dropped'], swee
     return [...kept.values()];
   }
   if (!sweep) return unique(findings, () => '');
-  // shortcut: require identical evidence and repair for differently titled reports; don't guess at paraphrases.
+  // Keep distinct same-line candidates for verification. Fold nearby nonblocking paraphrases only afterwards.
   return unique(unique(findings, normalizedTitle), (finding) =>
     finding.fix && finding.why.trim() ? [finding.why.trim(), finding.fix] : normalizedTitle(finding),
   );
@@ -384,7 +393,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const asked = new Set(lenses.map((lens) => lens.name));
 
   // A file's earlier review still stands only if its hunks, its rules, the lenses and the tools are all the same.
-  const setup = JSON.stringify([lenses, host.tools, FINDINGS_SCHEMA]);
+  const setup = JSON.stringify([lenses, host.tools, FINDINGS_SCHEMA, VERDICTS_SCHEMA]);
   const keys = new Map(
     files.map((file) => [
       file.path,
@@ -610,35 +619,29 @@ export async function review(input: Input, host: Host): Promise<Result> {
         : [];
 
       const blockers = kept.filter((finding) => finding.priority !== 'P2');
-      if (input.sweep) blockers.sort((a, b) => RANK[a.priority] - RANK[b.priority]);
+      blockers.sort((a, b) => RANK[a.priority] - RANK[b.priority]);
       if (blockers.length > 0) {
         const verifyStage = units.length > 1 ? `verify-${unitIndex + 1}` : 'verify';
         const blockerWord = blockers.length === 1 ? 'blocking finding' : 'blocking findings';
         host.progress?.({ stage: verifyStage, label: `verifying ${blockers.length} ${blockerWord}`, state: 'start' });
-        const reply = await ask(
-          'verify',
-          verifyPrompt(blockers, unit, host.tools, input.context, input.sweep),
-          VERDICTS_SCHEMA,
-        );
+        const reply = await ask('verify', verifyPrompt(blockers, unit, host.tools, input.context), VERDICTS_SCHEMA);
         const verdicts = reply && jsonObject(reply.text)?.['verdicts'];
-        const answers = Array.isArray(verdicts) ? verdicts.filter(isRecord) : undefined;
-        const verified = answers && blockers.map((_, i) => answers.find((item) => Number(item['n']) === i + 1));
-        if (verified && (!input.sweep || verified.every((item) => typeof item?.['keep'] === 'boolean'))) {
+        const verified = verdictsOf(verdicts, blockers.length);
+        if (verified) {
           let keptCount = 0;
           blockers.forEach((finding, index) => {
-            const verdict = verified[index];
-            finding.check = typeof verdict?.['why'] === 'string' ? verdict['why'] : 'the second look gave no verdict';
-            // Unproven means not blocking: a false blocker costs the author a fix round.
-            if (verdict?.['keep'] !== true) {
+            const verdict = verified.get(index + 1)!;
+            finding.check = verdict.why;
+            if (!verdict.keep) {
               finding.was = finding.priority;
               finding.priority = 'P2';
             } else {
-              const duplicate = verdict['duplicateOf'];
+              const duplicate = verdict.duplicateOf;
               const earlier =
                 typeof duplicate === 'number' && Number.isInteger(duplicate) && duplicate <= index
                   ? blockers[duplicate - 1]
                   : undefined;
-              if (input.sweep && earlier && earlier.priority !== 'P2' && kept.includes(earlier)) {
+              if (earlier && earlier.priority !== 'P2' && kept.includes(earlier)) {
                 dropped.push({ finding, reason: 'verifier confirmed the same root cause as finding ' + duplicate });
                 kept.splice(kept.indexOf(finding), 1);
               } else keptCount += 1;
@@ -655,7 +658,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
           if (reply)
             failed.push({
               lens: 'verify',
-              error: verified ? 'missing a verdict for a blocker' : 'the reply was not the JSON asked for',
+              error: Array.isArray(verdicts)
+                ? 'expected one explicit verdict and reason per blocker'
+                : 'the reply was not the JSON asked for',
             });
           host.progress?.({ stage: verifyStage, label: 'second look failed', state: 'fail' });
           complete = false;
@@ -673,7 +678,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
 
   const carriedFrom = new Set(cached.map((file) => file.path));
   // A session can report a line in a file from another unit, so merge once more across all of them.
-  const findings = coalesce(
+  const sorted = coalesce(
     [
       ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
       ...perUnit.flatMap((unit) => unit.findings),
@@ -681,6 +686,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     dropped,
     input.sweep,
   ).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
+  const findings = !custom && failed.length === 0 ? foldOverlaps(sorted, dropped) : sorted;
   if (input.sweep) {
     // Preserve the normal code ID unless multiple distinct defects actually share an anchor.
     const ids = new Set<string>();

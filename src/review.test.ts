@@ -22,7 +22,7 @@ index 3333333..4444444 100644
 +export const y = 2;
 `;
 
-const p1 = (path: string, line: number, title = 'Breaks the caller'): object => ({
+const p1 = (path: string, line: number, title = 'Breaks the caller') => ({
   priority: 'P1',
   path,
   line,
@@ -86,6 +86,22 @@ describe('review', () => {
     expect(calls[3]?.prompt).not.toContain('Generated output:');
     expect(calls[4]?.prompt).not.toContain('Generated output:');
     expect(calls[4]?.prompt).toContain('Check my rule.');
+  });
+
+  it('compares accepted, missing, and malformed inputs and checks fresh and restored callers', async () => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 11)] },
+      verify: { verdicts: [{ n: 1, keep: true, why: 'line 11' }] },
+    });
+    await review({ diff: A, head: 'abc' }, host);
+    expect(calls.map((c) => c.lens)).toEqual(['general', 'edge-cases', 'integration', 'verify']);
+    expect(calls[0]?.prompt).toContain('valid input');
+    expect(calls[1]?.prompt).toContain('missing, malformed');
+    expect(calls[2]?.prompt).toContain('restored');
+    expect(calls[2]?.prompt).toContain('caller');
+    expect(calls[3]?.prompt).toContain('counterexample');
+    expect(calls[3]?.prompt).toContain('material impact');
+    expect(calls[3]?.prompt).toContain('test gap alone');
   });
 
   describe('sweep', () => {
@@ -172,14 +188,86 @@ describe('review', () => {
       expect(result.dropped[0]?.reason).toContain('same root cause');
       const other = await review(
         input,
-        fake({ general: { findings: [second] }, verify: { verdicts: [{ n: 1, keep: true }] } }).host,
+        fake({ general: { findings: [second] }, verify: { verdicts: [{ n: 1, keep: true, why: 'line 11' }] } }).host,
       );
       const normal = await bugs(
         { diff: A + B, head: 'other' },
-        fake({ general: { findings: [first] }, verify: { verdicts: [{ n: 1, keep: true }] } }).host,
+        fake({ general: { findings: [first] }, verify: { verdicts: [{ n: 1, keep: true, why: 'line 11' }] } }).host,
       );
       expect(other.findings[0]?.id).toBe(result.findings[0]?.id);
       expect(other.findings[0]?.id).toBe(normal.findings[0]?.id);
+    });
+
+    it('combines cross-reviewer nonblocking paraphrases without an additional session', async () => {
+      const first = {
+        ...p1('src/a.ts', 11, 'Refresh test ignores the second response'),
+        priority: 'P2',
+        why: 'The refresh test ignores the second response and would pass even when the server refuses the request.',
+        fix: 'Assert the second refresh response succeeds before checking the cached value.',
+      };
+      const other = {
+        ...first,
+        line: 12,
+        title: 'Check the second refresh response in the test',
+        why: 'Even if the server refuses the request the refresh test would pass because the second response is ignored.',
+        fix: 'Before checking the cached value, assert that the second refresh response succeeds.',
+      };
+      const { host, calls } = fake({ general: { findings: [first] }, integration: { findings: [other] } });
+      const result = await review(input, host);
+      expect(calls).toHaveLength(3);
+      expect(result.findings).toMatchObject([{ title: first.title }]);
+      expect(result.dropped).toMatchObject([
+        { finding: { title: other.title }, reason: expect.stringContaining('overlapping') },
+      ]);
+      const check = fake({
+        general: { findings: [first] },
+        integration: { findings: [{ ...other, priority: 'P1' }] },
+        verify: { verdicts: [{ n: 1, keep: true, why: 'line 12 proves the regression' }] },
+      });
+      const mixed = await review(input, check.host);
+      expect(mixed.findings).toMatchObject([{ priority: 'P1', title: other.title }]);
+      expect(mixed.dropped[0]?.finding.priority).toBe('P2');
+      expect(check.calls).toHaveLength(4);
+    });
+
+    it('does not conflate distinct repairs, identifiers, lines or independent blockers', async () => {
+      const issue = {
+        ...p1('src/a.ts', 11, 'Reset the pending operation after cancellation'),
+        priority: 'P2',
+        why: 'The pending operation keeps running after cancellation when the export finishes in another process.',
+        fix: 'Clear the pending operation on cancellation before restarting the export.',
+      };
+      const other = { ...issue, line: 12, title: 'Cancellation leaves a pending operation running' };
+      for (const changed of [
+        { ...other, fix: 'Persist the upload checksum on disk and resume from the correct byte.' },
+        { ...other, why: 'The error handler never publishes the partially written file.' },
+        { ...other, line: 20 },
+        { ...other, path: 'src/b.ts', line: 2 },
+        { ...other, fix: undefined },
+      ]) {
+        const { host } = fake({ general: { findings: [issue] }, integration: { findings: [changed] } });
+        expect((await review(input, host)).findings).toHaveLength(2);
+      }
+      const { host } = fake({
+        general: { findings: [{ ...issue, why: issue.why + ' See `saveDraft`.' }] },
+        integration: { findings: [{ ...other, why: other.why + ' See `sendEmail`.' }] },
+      });
+      expect((await review(input, host)).findings).toHaveLength(2);
+      const statuses = fake({
+        general: {
+          findings: [{ ...issue, title: 'Reset pending operation on status 404', fix: 'For status 404, ' + issue.fix }],
+        },
+        integration: {
+          findings: [{ ...other, title: 'Reset pending operation on status 409', fix: 'For status 409, ' + other.fix }],
+        },
+      });
+      expect((await review(input, statuses.host)).findings).toHaveLength(2);
+      const both = fake({
+        general: { findings: [{ ...issue, priority: 'P1' }] },
+        integration: { findings: [{ ...other, priority: 'P1' }] },
+        verify: { verdicts: [1, 2].map((n) => ({ n, keep: true, why: 'separate failing calls' })) },
+      });
+      expect((await review(input, both.host)).findings).toHaveLength(2);
     });
 
     it('does not infer identity from a reused line after the code changes', async () => {
@@ -187,14 +275,14 @@ describe('review', () => {
         { diff: A, head: 'a' },
         fake({
           general: { findings: [p1('src/a.ts', 11, 'Missing null check')] },
-          verify: { verdicts: [{ n: 1, keep: true }] },
+          verify: { verdicts: [{ n: 1, keep: true, why: 'Missing value at line 11' }] },
         }).host,
       );
       const result = await bugs(
         { diff: A.replace('const b = 2;', 'if (admin) deny();'), head: 'b', prior },
         fake({
           general: { findings: [p1('src/a.ts', 11, 'Incorrect role check')] },
-          verify: { verdicts: [{ n: 1, keep: true }] },
+          verify: { verdicts: [{ n: 1, keep: true, why: 'Role guard at line 11' }] },
         }).host,
       );
       expect(result.findings[0]?.id).not.toBe(prior.findings[0]?.id);
@@ -326,17 +414,75 @@ describe('review', () => {
     ]);
   });
 
-  it('downgrades a blocker the second look rejects, and one it gives no verdict on', async () => {
+  it('leaves the batch unchecked instead of downgrading a blocker the verifier skipped', async () => {
     const { host } = fake({
       general: '```json\n' + JSON.stringify({ findings: [p1('src/a.ts', 11), p1('src/b.ts', 2)] }) + '\n```',
       verify: { verdicts: [{ n: 1, keep: false, why: 'a matter of taste' }] },
     });
     const result = await bugs({ diff: A + B, head: 'abc' }, host);
     expect(result.findings).toMatchObject([
-      { priority: 'P2', was: 'P1', path: 'src/a.ts', check: 'a matter of taste' },
-      { priority: 'P2', was: 'P1', path: 'src/b.ts', check: 'the second look gave no verdict' },
+      { priority: 'P1', path: 'src/a.ts' },
+      { priority: 'P1', path: 'src/b.ts' },
     ]);
-    expect(result.score).toBe(4);
+    expect(result.findings.every((f) => !f.was && !f.check)).toBe(true);
+    expect(result.coverage.failed).toMatchObject([{ lens: 'verify' }]);
+    expect(result.files).toEqual([]);
+    expect(result.score).toBe(2);
+  });
+
+  it.each([false, true])('requires one explicit verdict per blocker (sweep=%s)', async (sweep) => {
+    const good = { n: 1, keep: false, why: 'unreachable' };
+    for (const verdicts of [
+      [],
+      [good, good],
+      [{ ...good, keep: 'false' }],
+      [{ ...good, n: true }],
+      [{ ...good, n: 2 }],
+      [{ ...good, why: ' ' }],
+    ]) {
+      const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] }, verify: { verdicts } });
+      const result = await review({ diff: A, head: 'abc', sweep }, host);
+      expect(result.coverage).toMatchObject({ failed: [{ lens: 'verify' }], reviewed: 0 });
+      expect(result.findings[0]).toMatchObject({ priority: 'P1' });
+      expect(result.findings[0]?.check).toBeUndefined();
+      expect(result.score).toBe(3);
+    }
+  });
+
+  it('combines verified cross-file reports in normal mode without losing the more serious blocker', async () => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 11, 'Caller misses write')] },
+      integration: { findings: [{ ...p1('src/b.ts', 2, 'Helper loses write'), priority: 'P0' }] },
+      verify: {
+        verdicts: [
+          { n: 2, keep: true, duplicateOf: 1, why: 'Same failed write.' },
+          { n: 1, keep: true, why: 'Line 2 loses the write.' },
+        ],
+      },
+    });
+    const result = await review({ diff: A + B, head: 'one' }, host);
+    expect(calls.at(-1)?.prompt).toContain('duplicateOf');
+    expect(result.findings).toMatchObject([{ priority: 'P0', path: 'src/b.ts' }]);
+    expect(result.dropped[0]?.reason).toContain('same root cause');
+    expect(result.coverage.failed).toEqual([]);
+  });
+
+  it('keeps a verified blocker if the proposed duplicate was itself downgraded', async () => {
+    const { host } = fake({
+      general: { findings: [p1('src/a.ts', 11, 'Minor issue'), p1('src/b.ts', 2, 'Independent outage')] },
+      verify: {
+        verdicts: [
+          { n: 1, keep: false, why: 'cosmetic only' },
+          { n: 2, keep: true, why: 'line 2 throws', duplicateOf: 1 },
+        ],
+      },
+    });
+    const result = await review({ diff: A + B, head: 'abc' }, host);
+    expect(result.findings).toMatchObject([
+      { title: 'Independent outage', priority: 'P1' },
+      { title: 'Minor issue', priority: 'P2' },
+    ]);
+    expect(result.dropped).toEqual([]);
   });
 
   it('sets aside findings that do not point at a changed line, without asking for a second look', async () => {

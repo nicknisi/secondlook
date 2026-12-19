@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { OVERLAP } from './duplicates.js';
 import { counts } from './score.js';
 import type { Finding, Impact, Result } from './types.js';
 
@@ -251,9 +252,10 @@ export function toText(result: Result, options: TextOptions = {}): string {
   let duplicates = 0;
   for (const { finding, reason: why } of result.dropped) {
     if (
-      result.sweep &&
       !verbose &&
-      (why === 'duplicate finding at the same line' || why.startsWith('verifier confirmed the same root cause'))
+      (why === OVERLAP ||
+        why === 'duplicate finding at the same line' ||
+        why.startsWith('verifier confirmed the same root cause'))
     ) {
       duplicates++;
       continue;

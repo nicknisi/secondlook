@@ -248,6 +248,15 @@ describe('toComment', () => {
     expect(toText(report, { verbose: true })).toContain('Same defect');
   });
 
+  it('keeps likely overlaps available in verbose mode for normal reviews', () => {
+    const report = result({
+      dropped: [{ finding: finding({ title: 'Other wording' }), reason: 'overlapping evidence and suggested repair' }],
+    });
+    expect(toText(report)).toContain('1 duplicate report combined');
+    expect(toText(report)).not.toContain('Other wording');
+    expect(toText(report, { verbose: true })).toContain('Other wording');
+  });
+
   it('lists failed sessions and what was set aside', () => {
     const body = toComment(
       result({
