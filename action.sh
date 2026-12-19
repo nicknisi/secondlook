@@ -5,7 +5,6 @@ set -euo pipefail
 : "${PR:?no pull request number: this action runs on pull_request events, or takes one as the pr input}"
 
 state="${STATE_DIR:-$HOME/.cache/secondlook}/$GITHUB_REPOSITORY"
-mkdir -p "$state"
 body="$(mktemp)"
 trap 'rm -f "$body"' EXIT
 # Marks the comment as this action's, so the next run updates it instead of adding another.
@@ -25,7 +24,21 @@ status=0
 case "${SOURCE:-review}" in
   review)
     : "${BASE:?no base to compare against}"
+    case "${NO_TOOLS:-false}" in
+      true)
+        # Auto or saved reviewer routes could select Codex, which cannot disable tools.
+        case "${BACKEND:-}" in
+          pi|claude|anthropic|openai) ;;
+          *) echo "no-tools requires an explicit pi, claude, anthropic, or openai backend" >&2; exit 2 ;;
+        esac
+        state="$state/no-tools"
+        ;;
+      false) ;;
+      *) echo "no-tools must be true or false" >&2; exit 2 ;;
+    esac
+    mkdir -p "$state"
     args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
+    [ "${NO_TOOLS:-false}" != true ] || args+=(--no-tools)
     [ -z "${BACKEND:-}" ] || args+=(--backend "$BACKEND")
     [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
     [ -z "${THINKING:-}" ] || args+=(--thinking "$THINKING")
