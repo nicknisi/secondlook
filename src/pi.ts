@@ -1,3 +1,4 @@
+import { parse } from '@babel/parser';
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { main, parsePr, realDeps, type Deps, type ReviewSelection } from './cli.js';
 import { deltaLine, findingDetail, findingFingerprint, reviewerLines, ruleLine, scopeLine } from './format.js';
@@ -998,6 +999,30 @@ function createIndicatorManager() {
   return { start, clearAll };
 }
 
+// A line inside a string or part of a continued call is not a complete return value or arrow body.
+function isExpression(path: string, source: string, start: number, end: number) {
+  function visit(node: unknown): boolean {
+    if (Array.isArray(node)) return node.some(visit);
+    if (!node || typeof node !== 'object' || !('type' in node) || node.type === 'TemplateLiteral') return false;
+    const rhs =
+      node.type === 'ReturnStatement' && 'argument' in node
+        ? node.argument
+        : node.type === 'ArrowFunctionExpression' && 'body' in node
+          ? node.body
+          : undefined;
+    if (rhs && typeof rhs === 'object' && 'start' in rhs && 'end' in rhs && rhs.start === start && rhs.end === end)
+      return true;
+    return Object.values(node).some(visit);
+  }
+  try {
+    return visit(
+      parse(source, { sourceType: 'unambiguous', plugins: path.endsWith('ts') ? ['typescript'] : [] }).program,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The /review command and `secondlook` tool. Both run the same code as the CLI, in the session's directory. */
 export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = realDeps): void {
   const indicator = createIndicatorManager();
@@ -1050,6 +1075,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
           args.trim(),
           piSafeDeps(depsFor(ctx.cwd), () => {}, { signal }),
           {
+            isExpression,
             ready: () => ctx.hasUI && ctx.isProjectTrusted() && ctx.isIdle() && !signal.aborted,
             status: (text) => ctx.ui.setStatus('high-five', text),
             confirm: (message) => ctx.ui.confirm('/high-five', message, { signal }),

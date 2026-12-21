@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
@@ -194,6 +203,105 @@ describe('/high-five', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['block comment', '/*', 'exports.add1 = (a, b) => a - b;', '*/'],
+    ['template', 'const text = `', 'exports.add1 = (a, b) => a - b;', '`;'],
+    ['continued call', 'function f(a, b) {', '  return a - b', '(1); }'],
+    ['continued arrow call', '', 'const other = (a, b) => a - b', '(1);'],
+    ['nested call', '', 'consume((a, b) => a - b', ');'],
+  ])('rejects a return or arrow lookalike in a %s', async (_, start, line, end) => {
+    const { run, write, read } = repo();
+    const source = ['exports.add1 = (a, b) => a + b;', 'function consume() {}', start, line, end, ''].join('\n');
+    write(source);
+    expect(await run()).toContain('Unsafe');
+    expect(read()).toBe(source);
+  });
+
+  it('accepts an actual expression even with unrelated templates and comments elsewhere', async () => {
+    const { run, write, read } = repo();
+    write('/* math */\nconst label = `hello`;\nexports.add1 = (a, b) => a - b;\n');
+    expect(await run()).toContain('Clean 5/5');
+    expect(read()).toContain('const label = `hello`;');
+  });
+
+  it('allows a complete return inside a function', async () => {
+    const { run, write } = repo();
+    write('exports.add1 = function (a, b) {\n  return a - b;\n};\n');
+    expect(await run()).toContain('Clean 5/5');
+  });
+
+  it('preserves permissions in both copies and on apply despite umask', async () => {
+    const { cwd, run } = repo();
+    const source = join(cwd, 'math.cjs');
+    chmodSync(source, 0o775);
+    appendFileSync(
+      join(cwd, 'math.test.cjs'),
+      `test('mode', () => assert.equal(require('node:fs').statSync('math.cjs').mode & 0o777, 0o775));`,
+    );
+    expect(await run()).toContain('Clean 5/5');
+    expect(statSync(source).mode & 0o777).toBe(0o775);
+  });
+
+  it('detects an index change after listing the first tracked inputs', async () => {
+    const { run, runGit } = repo();
+    const git = runGit.getMockImplementation()!;
+    let first = true;
+    runGit.mockImplementation(async (args, dir) => {
+      const result = await git(args, dir);
+      if (first && args[0] === 'ls-files') {
+        first = false;
+        return result
+          .split('\0')
+          .filter((entry) => !entry.endsWith('math.test.cjs'))
+          .join('\0');
+      }
+      return result;
+    });
+    expect(await run()).toContain('index or settings changed');
+  });
+
+  it.each(['untracked', 'ignored', 'during proposal'])('rejects a root package.json: %s', async (when) => {
+    const { cwd, run, complete, read } = repo();
+    const before = read();
+    const create = () => writeFileSync(join(cwd, 'package.json'), '{}');
+    if (when === 'ignored') appendFileSync(join(cwd, '.git/info/exclude'), '\npackage.json\n');
+    if (when === 'during proposal') {
+      const propose = complete.getMockImplementation()!;
+      complete.mockImplementation(async () => {
+        create();
+        return propose();
+      });
+    } else create();
+    expect(await run()).toContain('Untracked package.json');
+    expect(read()).toBe(before);
+  });
+
+  it('recreates a direct tracked internal symlink without flattening it', async () => {
+    const { cwd, run, git } = repo();
+    writeFileSync(join(cwd, 'AGENTS.md'), 'rules');
+    symlinkSync('AGENTS.md', join(cwd, 'CLAUDE.md'));
+    git('add', 'AGENTS.md', 'CLAUDE.md');
+    appendFileSync(
+      join(cwd, 'math.test.cjs'),
+      `test('link', () => assert.equal(require('node:fs').readlinkSync('CLAUDE.md'), 'AGENTS.md'));`,
+    );
+    expect(await run()).toContain('Clean 5/5');
+  });
+
+  it.each(['external link', 'missing file', 'submodule'])('stops on unsupported tracked input: %s', async (kind) => {
+    const { cwd, run, git } = repo();
+    const path = join(cwd, 'extra.txt');
+    if (kind === 'submodule')
+      git('update-index', '--add', '--cacheinfo', `160000,${git('rev-parse', 'HEAD').trim()},extra.txt`);
+    else {
+      if (kind === 'external link') symlinkSync('../outside', path);
+      else writeFileSync(path, 'tracked');
+      git('add', 'extra.txt');
+      if (kind === 'missing file') rmSync(path);
+    }
+    expect(await run()).toMatch(/Stopped: .*extra\.txt/);
+  });
+
   it('does not adopt another tracked edit into the post-apply snapshot', async () => {
     const { cwd, run, read, runGit } = repo();
     const realGit = runGit.getMockImplementation()!;
@@ -244,14 +352,15 @@ describe('/high-five', () => {
   });
 
   it.each([
-    ['*', 'node --test failed'],
-    ['+ b; process.exit(0); //', 'Unsafe'],
-  ])('leaves the checkout alone on blocked proposal %s', async (op, reason) => {
+    ['a * b', 'node --test failed'],
+    ['a + b; process.exit(0); //', 'Unsafe'],
+    ['a + import', 'Unsafe'],
+  ])('leaves the checkout alone on blocked proposal %s', async (expression, reason) => {
     const { run, read, complete, session } = repo();
     const before = read();
     complete.mockResolvedValue({
       stopReason: 'stop',
-      content: [{ type: 'text', text: JSON.stringify({ line: `exports.add1 = (a, b) => a ${op} b;` }) }],
+      content: [{ type: 'text', text: JSON.stringify({ line: `exports.add1 = (a, b) => ${expression};` }) }],
     });
     expect(await run()).toContain(reason);
     expect(session).toHaveBeenCalledTimes(4);

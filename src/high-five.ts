@@ -1,11 +1,21 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmodSync,
+  constants,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
-import { main, type Deps } from './cli.js';
+import { localBaseRef, main, type Deps } from './cli.js';
 import { readDefaults } from './config.js';
 import { diffSnippet, parseDiff } from './diff.js';
 import { ruleLine, scopeLine } from './format.js';
@@ -18,10 +28,12 @@ interface Controls {
   status(text: string): void;
   confirm(message: string): Promise<boolean>;
   propose(system: string, data: string): Promise<string>;
+  isExpression(path: string, source: string, start: number, end: number): boolean;
 }
 
 const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300);
 const run = promisify(execFile);
+const noFollow = constants.O_RDONLY | constants.O_NOFOLLOW;
 
 // Keep the CLI's exact comparison and settings without reading or replacing the user's saved review.
 async function review(base: string, deps: Deps) {
@@ -47,13 +59,18 @@ async function review(base: string, deps: Deps) {
   return { result, saved };
 }
 
-function candidate(finding: Finding, original: string, reply: string) {
+function candidate(finding: Finding, original: string, reply: string, isExpression: Controls['isExpression']) {
   const lines = original.split('\n');
   const before = lines[finding.line - 1];
   const after: unknown = JSON.parse(reply)?.line;
-  // Only replace a side-effect-free expression, never statements, calls, comments or directives.
-  const expression =
-    /^([\w .,:()={]*?(?:\breturn |=> ))([\w.]+(?: (?:[+*/%-]|[<>]=?|[!=]==|&&|\|\||\?\?) [\w.]+)?)(;?(?: })?)$/;
+  // The allowlist limits the edit; parsing both versions checks its syntactic context.
+  const operand = /(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+(?:\.\d+)?)/;
+  const prefix =
+    /[ \t]*(?:(?:function \w+\([\w, :]*\) { )?return |(?:(?:export )?const |exports\.)\w+ = (?:\([\w, :]*\)|\w+) => )/;
+  const operator = /[+*/%-]|[<>]=?|[!=]==|&&|\|\||\?\?/;
+  const expression = new RegExp(
+    `^(${prefix.source})(${operand.source}(?: (?:${operator.source}) ${operand.source})?)(;|;? })$`,
+  );
   const from = before?.match(expression);
   const to = typeof after === 'string' ? after.match(expression) : null;
   if (
@@ -68,12 +85,22 @@ function candidate(finding: Finding, original: string, reply: string) {
   )
     throw new Error('Unsafe or unchanged proposal');
   lines[finding.line - 1] = after;
-  return { before, after, updated: lines.join('\n') };
+  const updated = lines.join('\n');
+  const start = lines.slice(0, finding.line - 1).reduce((n, line) => n + line.length + 1, 0) + from[1]!.length;
+  if (
+    !isExpression(finding.path, original, start, start + from[2]!.length) ||
+    !isExpression(finding.path, updated, start, start + to[2]!.length)
+  )
+    throw new Error('Unsafe expression');
+  return { before, after, updated };
 }
 
 function regular(path: string) {
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.nlink !== 1 || realpathSync(path) !== path) throw new Error('Unsafe file or link');
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) throw new Error(`Missing tracked file; restore it before checks: ${path}`);
+  if (stat.mode & 0o7000) throw new Error(`Unsupported special permissions: ${path}`);
+  if (!stat.isFile() || stat.nlink !== 1 || realpathSync(path) !== path)
+    throw new Error(`Unsafe file or link: ${path}`);
   return stat;
 }
 
@@ -103,41 +130,94 @@ export function nodeTestArgs(version: string, flags: ReadonlySet<string>) {
   return [permission, '--allow-fs-read=.', '--test', isolation, '--test-reporter=tap'];
 }
 
+function trackedFiles(index: string) {
+  const files = new Map<string, string>();
+  for (const entry of index.split('\0')) {
+    if (!entry) continue;
+    const match = /^(\d+) [a-f0-9]+ 0\t(.+)$/s.exec(entry);
+    const name = match?.[2];
+    const mode = match?.[1];
+    if (
+      !name ||
+      !mode ||
+      /[\\\uFFFD]/.test(name) ||
+      name.split('/').some((part) => !part || part === '.' || part === '..' || part === '.git')
+    )
+      throw new Error('Invalid tracked path or unresolved index');
+    if (mode === '160000') throw new Error(`Unsupported submodule: ${name}; run checks manually`);
+    if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported tracked mode: ${name}`);
+    files.set(name, mode);
+  }
+  return files;
+}
+
+function checkManifest(root: string, tracked: Map<string, string>) {
+  if (!tracked.has('package.json') && lstatSync(join(root, 'package.json'), { throwIfNoEntry: false }))
+    throw new Error('Untracked package.json; track or remove it before running checks');
+}
+
 // Fingerprint the exact inputs copied for checks, not a fresh Git diff observed after apply.
 async function trackedInputs(
   root: string,
-  tracked: string[],
+  tracked: Map<string, string>,
   signal?: AbortSignal,
   copy?: { cwd: string; patch: { path: string; updated: string } | undefined },
 ) {
   const hash = createHash('sha256');
-  for (const name of tracked) {
+  checkManifest(root, tracked);
+  const links = new Map<string, string>();
+  for (const [name, indexMode] of tracked) {
     signal?.throwIfAborted();
-    if (name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.git'))
-      throw new Error('Invalid tracked path');
-    const source = join(root, name);
-    let mode: number;
-    try {
-      mode = regular(source).mode;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw error;
+    let parent = root;
+    for (const part of name.split('/').slice(0, -1)) {
+      parent = join(parent, part);
+      if (!lstatSync(parent, { throwIfNoEntry: false })?.isDirectory())
+        throw new Error(`Missing or unsafe tracked parent: ${name}`);
     }
-    const data = copy?.patch?.path === name ? Buffer.from(copy.patch.updated) : await readFile(source);
+    const source = join(root, name);
+    if (indexMode === '120000') {
+      if (!lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error(`Restore tracked symlink: ${name}`);
+      const target = readlinkSync(source);
+      const resolved = posix.join(posix.dirname(name), target);
+      // Only direct links to tracked files. Do not follow a link to validate it.
+      if (
+        /^\/|[\\:\uFFFD]/.test(target) ||
+        posix.normalize(target) !== target.replace(/^\.\//, '') ||
+        !tracked.get(resolved)?.startsWith('100')
+      )
+        throw new Error(`Unsupported symlink: ${name}; use a relative link to a tracked regular file`);
+      links.set(name, target);
+      hash.update(JSON.stringify([name, 'link', target]));
+      continue;
+    }
+    const { mode } = regular(source);
+    const data =
+      copy?.patch?.path === name ? Buffer.from(copy.patch.updated) : await readFile(source, { flag: noFollow });
     hash.update(JSON.stringify([name, mode, data.length])).update(data);
     if (copy) {
       const destination = join(copy.cwd, name);
       await mkdir(dirname(destination), { recursive: true });
-      await writeFile(destination, data);
+      await writeFile(destination, data, { flag: 'wx' });
+      await chmod(destination, mode & 0o777);
     }
   }
+  // Create links last, so no copied path can write through one.
+  if (copy) {
+    for (const [name, target] of links) {
+      const destination = join(copy.cwd, name);
+      await mkdir(dirname(destination), { recursive: true });
+      await symlink(target, destination, 'file');
+    }
+  }
+  checkManifest(root, tracked);
   return hash.digest('hex');
 }
 
 // Only run a fixed test command, never package hooks or model-supplied commands.
 async function checks(
   root: string,
-  tracked: string[],
+  tracked: Map<string, string>,
   suite: Suite,
   signal?: AbortSignal,
   patch?: { path: string; updated: string },
@@ -188,10 +268,13 @@ async function checks(
 
 function apply(path: string, original: string, updated: string) {
   const temp = `${path}.${randomUUID()}`;
-  writeFileSync(temp, updated, { flag: 'wx', mode: regular(path).mode });
+  const mode = regular(path).mode & 0o777;
+  writeFileSync(temp, updated, { flag: 'wx', mode });
   try {
-    regular(path);
-    if (!readFileSync(path).equals(Buffer.from(original))) throw new Error('File changed before apply');
+    chmodSync(temp, mode);
+    if ((regular(path).mode & 0o777) !== mode) throw new Error('File mode changed before apply');
+    if (!readFileSync(path, { flag: noFollow }).equals(Buffer.from(original)))
+      throw new Error('File changed before apply');
     renameSync(temp, path);
   } catch (error) {
     unlinkSync(temp);
@@ -213,23 +296,24 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
     const git = (...args: string[]) => deps.git(args);
     const root = realpathSync((await git('rev-parse', '--show-toplevel')).trim());
     if (root !== realpathSync(deps.cwd)) throw new Error('Run from the repository root');
-    const tracked = (await git('ls-files', '-z')).split('\0').filter(Boolean);
+    const index = () => git('ls-files', '--stage', '-z');
+    const initialIndex = await index();
+    const tracked = trackedFiles(initialIndex);
+    checkManifest(root, tracked);
     const untracked = (await git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
     if (untracked.length) log.push(`Skipped untracked: ${untracked.map(clean).join(', ')}`);
-    const identity = async () =>
-      JSON.stringify([
-        await git('rev-parse', 'HEAD'),
-        await git('ls-files', '--stage', '-z'),
-        await readDefaults(deps.configPath),
-      ]);
+    const identity = async (entries: string) =>
+      JSON.stringify([await git('rev-parse', 'HEAD'), entries, await readDefaults(deps.configPath)]);
     let mergeBase: string | undefined;
     let resolvedBase = base;
-    const initial = await identity();
+    const initial = await identity(initialIndex);
     const snapshot = async () => {
-      if ((await identity()) !== initial) throw new Error('HEAD, index or settings changed');
+      if ((await identity(await index())) !== initial) throw new Error('HEAD, index or settings changed');
       if (mergeBase && (!resolvedBase || (await git('merge-base', resolvedBase, 'HEAD')).trim() !== mergeBase))
         throw new Error('Base changed');
-      return diffHashOf(await git('diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'));
+      const hash = diffHashOf(await git('diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'));
+      checkManifest(root, tracked);
+      return hash;
     };
     let expected = await snapshot();
     const unchanged = async () => {
@@ -251,7 +335,7 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       const current = JSON.stringify([saved.target, saved.options, result.tools]);
       if (basis && basis !== current) throw new Error('Review basis or settings changed');
       basis = current;
-      resolvedBase = saved.target.baseRef ?? base;
+      resolvedBase = localBaseRef(saved.target.baseRef ?? base, result.scope?.automatic);
       mergeBase = saved.target.base;
       await unchanged();
       if (round === 1) log.push(scopeLine(result), ruleLine(result));
@@ -289,19 +373,20 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
         !done &&
         (!finding ||
           !added ||
-          !tracked.includes(finding.path) ||
+          !tracked.has(finding.path) ||
           !/^(?:(?:src|lib)\/(?:[\w-]+\/)*)?[\w-]+\.[cm]?[jt]s$/.test(finding.path) ||
           /test|spec|config|check|lint|setup|build|fixture|review/i.test(finding.path))
       )
         throw new Error('No safe changed source line');
       if (!tests) {
         const basePackage = await git('ls-tree', '--name-only', '-z', mergeBase, '--', 'package.json');
-        if (Boolean(basePackage) !== tracked.includes('package.json')) throw new Error('package.json presence changed');
+        if (Boolean(basePackage) !== tracked.has('package.json')) throw new Error('package.json presence changed');
         if (basePackage) {
           const manifest = join(root, 'package.json');
           regular(manifest);
           suite = testSuite(await git('cat-file', 'blob', mergeBase + ':package.json'));
-          if (suite !== testSuite(await readFile(manifest, 'utf8'))) throw new Error('Test command changed');
+          if (suite !== testSuite(await readFile(manifest, { encoding: 'utf8', flag: noFollow })))
+            throw new Error('Test command changed');
         }
         const runner =
           suite === 'vitest run'
@@ -330,10 +415,10 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       if (!finding || !file || !added) throw new Error('Missing changed line');
       const path = join(root, finding.path);
       regular(path);
-      const original = await readFile(path, 'utf8');
+      const original = await readFile(path, { encoding: 'utf8', flag: noFollow });
       const prompt = await readFile(new URL('../prompts/high-five.md', import.meta.url), 'utf8');
       const reply = await ui.propose(prompt, JSON.stringify({ finding, diff: file.text }));
-      const patch = candidate(finding, original, reply);
+      const patch = candidate(finding, original, reply, ui.isExpression);
       if (patch.before !== added.text) throw new Error('Source does not match the reviewed diff');
       const label = `${finding.path}:${finding.line}`;
       if (!(await ui.confirm(`Test and apply if passing? ${label}\n- ${patch.before}\n+ ${patch.after}`)))
