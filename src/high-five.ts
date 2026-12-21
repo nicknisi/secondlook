@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -82,9 +82,56 @@ type Suite = 'node --test' | 'vitest run';
 function testSuite(packageJson: string): Suite {
   const { scripts } = JSON.parse(packageJson);
   if (!scripts) return 'node --test';
-  if (scripts.pretest || scripts.posttest || !['node --test', 'vitest run'].includes(scripts.test))
+  const command = Object.hasOwn(scripts, 'test') ? scripts.test : 'node --test';
+  if (
+    Object.hasOwn(scripts, 'pretest') ||
+    Object.hasOwn(scripts, 'posttest') ||
+    !['node --test', 'vitest run'].includes(command)
+  )
     throw new Error('Unsupported test scripts; run project checks manually');
-  return scripts.test;
+  return command;
+}
+
+export function nodeTestArgs(version: string, flags: ReadonlySet<string>) {
+  const [major = 0, minor = 0] = version.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 8))
+    throw new Error('Node 22.8 or newer required for in-process tests. Upgrade Node and restart Pi.');
+  const permission = flags.has('--permission') ? '--permission' : '--experimental-permission';
+  if (!flags.has(permission)) throw new Error('Node permissions unavailable. Upgrade Node and restart Pi.');
+  // Early Node 22 supports the experimental isolation switch only on the command line, not in NODE_OPTIONS.
+  const isolation = flags.has('--test-isolation') ? '--test-isolation=none' : '--experimental-test-isolation=none';
+  return [permission, '--allow-fs-read=.', '--test', isolation, '--test-reporter=tap'];
+}
+
+// Fingerprint the exact inputs copied for checks, not a fresh Git diff observed after apply.
+async function trackedInputs(
+  root: string,
+  tracked: string[],
+  signal?: AbortSignal,
+  copy?: { cwd: string; patch: { path: string; updated: string } | undefined },
+) {
+  const hash = createHash('sha256');
+  for (const name of tracked) {
+    signal?.throwIfAborted();
+    if (name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.git'))
+      throw new Error('Invalid tracked path');
+    const source = join(root, name);
+    let mode: number;
+    try {
+      mode = regular(source).mode;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    const data = copy?.patch?.path === name ? Buffer.from(copy.patch.updated) : await readFile(source);
+    hash.update(JSON.stringify([name, mode, data.length])).update(data);
+    if (copy) {
+      const destination = join(copy.cwd, name);
+      await mkdir(dirname(destination), { recursive: true });
+      await writeFile(destination, data);
+    }
+  }
+  return hash.digest('hex');
 }
 
 // Only run a fixed test command, never package hooks or model-supplied commands.
@@ -97,27 +144,13 @@ async function checks(
 ) {
   const cwd = await mkdtemp(join(tmpdir(), 'high-five-'));
   try {
-    for (const name of tracked) {
-      signal?.throwIfAborted();
-      if (name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.git'))
-        throw new Error('Invalid tracked path');
-      const source = join(root, name);
-      try {
-        regular(source);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw error;
-      }
-      const destination = join(cwd, name);
-      await mkdir(dirname(destination), { recursive: true });
-      await writeFile(destination, patch?.path === name ? patch.updated : await readFile(source));
-    }
+    const inputs = await trackedInputs(root, tracked, signal, { cwd, patch });
     const vitest = suite === 'vitest run';
     if (vitest) await symlink(join(root, 'node_modules'), join(cwd, 'node_modules'), 'dir');
     const reportPath = join(cwd, randomUUID() + '.json');
     const args = vitest
       ? ['node_modules/vitest/vitest.mjs', 'run', '--reporter=json', '--outputFile=' + reportPath, '--no-cache']
-      : ['--permission', '--allow-fs-read=.', '--test', '--test-isolation=none', '--test-reporter=tap'];
+      : nodeTestArgs(process.versions.node, process.allowedNodeEnvironmentFlags);
     let stdout: string;
     let nonzero = false;
     try {
@@ -147,7 +180,7 @@ async function checks(
       report?.numTodoTests
     )
       throw new Error(`${suite} empty, skipped or incomplete`);
-    return { total, failed, summary: `${suite}: ${passed} passed, ${failed} failed` };
+    return { inputs, total, failed, summary: `${suite}: ${passed} passed, ${failed} failed` };
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }
@@ -201,6 +234,11 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
     let expected = await snapshot();
     const unchanged = async () => {
       if ((await snapshot()) !== expected) throw new Error('Working tree changed');
+      ready();
+    };
+    let testedInputs: string | undefined;
+    const verifyInputs = async () => {
+      if ((await trackedInputs(root, tracked, deps.signal)) !== testedInputs) throw new Error('Working tree changed');
       ready();
     };
     const seen = new Set([expected]);
@@ -257,10 +295,13 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       )
         throw new Error('No safe changed source line');
       if (!tests) {
-        if (tracked.includes('package.json')) {
+        const basePackage = await git('ls-tree', '--name-only', '-z', mergeBase, '--', 'package.json');
+        if (Boolean(basePackage) !== tracked.includes('package.json')) throw new Error('package.json presence changed');
+        if (basePackage) {
+          const manifest = join(root, 'package.json');
+          regular(manifest);
           suite = testSuite(await git('cat-file', 'blob', mergeBase + ':package.json'));
-          if (suite !== testSuite(await readFile(join(root, 'package.json'), 'utf8')))
-            throw new Error('Test command changed');
+          if (suite !== testSuite(await readFile(manifest, 'utf8'))) throw new Error('Test command changed');
         }
         const runner =
           suite === 'vitest run'
@@ -276,10 +317,13 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
         const baseline = await checks(root, tracked, suite, deps.signal);
         log.push(baseline.summary);
         tests = baseline.total;
+        testedInputs = baseline.inputs;
         await unchanged();
         if (done && baseline.failed) throw new Error('Tests failed despite the review score');
       }
       if (done) {
+        await verifyInputs();
+        await unchanged();
         log.push('Clean 5/5. Next: inspect the local diff and run any other project checks.');
         break;
       }
@@ -305,6 +349,8 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       log.push(`Applied ${label}: ${patch.after}`);
       previous = result;
       const next = await snapshot();
+      testedInputs = validated.inputs;
+      await verifyInputs();
       if (seen.has(next)) throw new Error('No tracked progress');
       seen.add(next);
       expected = next;

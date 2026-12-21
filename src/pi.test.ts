@@ -6,6 +6,7 @@ import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as cli from './cli.js';
 import type { Deps } from './cli.js';
+import { nodeTestArgs } from './high-five.js';
 import { findingFingerprint } from './format.js';
 import { argvOf, completeReviewArgs, register, tokenize, toolArgv, whimsicalStage } from './pi.js';
 import type { Result } from './types.js';
@@ -54,7 +55,7 @@ describe('/high-five', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  function repo(count = 1, repeat = false, script?: string) {
+  function repo(count = 1, repeat = false, script?: string | Record<string, string>) {
     const cwd = mkdtempSync(join(tmpdir(), 'high-five-test-'));
     roots.push(cwd);
     const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
@@ -67,7 +68,8 @@ describe('/high-five', () => {
       join(cwd, 'math.test.cjs'),
       `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('addition', () => assert.equal(require('./math.cjs').add1(2, 3), 5));\n`,
     );
-    if (script) {
+    if (typeof script === 'object') writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: script }));
+    if (typeof script === 'string') {
       writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: script } }));
       writeFileSync(
         join(cwd, 'math.test.cjs'),
@@ -75,7 +77,7 @@ describe('/high-five', () => {
       );
     }
     git('add', '.');
-    if (script) symlinkSync(join(process.cwd(), 'node_modules'), join(cwd, 'node_modules'), 'dir');
+    if (typeof script === 'string') symlinkSync(join(process.cwd(), 'node_modules'), join(cwd, 'node_modules'), 'dir');
     git(
       '-c',
       'user.name=Test',
@@ -98,7 +100,6 @@ describe('/high-five', () => {
     );
     writeFileSync(join(cwd, 'private.txt'), 'untouched');
     const initial = git('rev-parse', 'HEAD');
-    const index = git('ls-files', '--stage');
     const initialSource = read();
     const session = vi.fn<Deps['session']>(async ({ prompt }) => {
       const findings = (repeat ? initialSource : read()).split('\n').flatMap((line, i) =>
@@ -117,7 +118,8 @@ describe('/high-five', () => {
       const verdicts = findings.map((_, i) => ({ n: i + 1, keep: true, why: 'Confirmed subtraction.' }));
       return { text: JSON.stringify(prompt.includes('"verdicts"') ? { verdicts } : { findings }) };
     });
-    const pi = setup(cli.realDeps(cwd).git, { session, configPath: join(cwd, 'absent.json') });
+    const runGit = vi.fn(cli.realDeps(cwd).git);
+    const pi = setup(runGit, { session, configPath: join(cwd, 'absent.json') });
     const complete = vi.fn(async () => {
       const line = read()
         .split('\n')
@@ -127,6 +129,7 @@ describe('/high-five', () => {
     });
     const ctx = pi.makeCtx();
     const run = async (args = 'main') => {
+      const index = git('ls-files', '--stage');
       if (!pi.highFive) throw new Error('Missing /high-five');
       await pi.highFive.handler(args, {
         ...ctx,
@@ -143,7 +146,7 @@ describe('/high-five', () => {
       expect(readFileSync(join(cwd, 'private.txt'), 'utf8')).toBe('untouched');
       return pi.sent[0]?.content ?? '';
     };
-    return { cwd, run, read, write, session, complete };
+    return { cwd, run, read, write, session, complete, git, runGit };
   }
 
   it('reproduces the bug, checks a fix, then runs all reviewers afresh', async () => {
@@ -178,6 +181,58 @@ describe('/high-five', () => {
     expect(await run()).toContain('Unsupported test scripts');
     expect(complete).not.toHaveBeenCalled();
     expect(read()).toBe(before);
+  });
+
+  it.each(['added', 'deleted'])('rejects a staged %s package.json', async (change) => {
+    const { cwd, git, run, complete } = repo(1, false, change === 'deleted' ? { test: 'vitest run' } : undefined);
+    if (change === 'deleted') git('rm', '-q', 'package.json');
+    else {
+      writeFileSync(join(cwd, 'package.json'), '{}');
+      git('add', 'package.json');
+    }
+    expect(await run()).toContain('package.json presence changed');
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt another tracked edit into the post-apply snapshot', async () => {
+    const { cwd, run, read, runGit } = repo();
+    const realGit = runGit.getMockImplementation()!;
+    let injected = false;
+    runGit.mockImplementation((args, dir) => {
+      if (!injected && read().includes('a + b')) {
+        injected = true;
+        writeFileSync(join(cwd, 'math.test.cjs'), `require('node:test')('fail', () => { throw Error() });`);
+      }
+      return realGit(args, dir);
+    });
+    const report = await run();
+    expect(injected).toBe(true);
+    expect(report).not.toContain('Clean 5/5');
+    expect(report).toContain('Working tree changed');
+  });
+
+  it('defaults to restricted Node tests with unrelated scripts', async () => {
+    const { run } = repo(1, false, { build: 'echo build' });
+    const report = await run();
+    expect(report).toContain('node --test: 1 passed');
+    expect(report).toContain('Clean 5/5');
+  });
+
+  it.each(['pretest', 'posttest'])('rejects %s even without a test script', async (hook) => {
+    expect(await repo(1, false, { [hook]: 'echo hook' }).run()).toContain('Unsupported test scripts');
+  });
+
+  it('keeps permissions and in-process test discovery on older Node 22', () => {
+    const flags = new Set(['--experimental-permission']);
+    expect(nodeTestArgs('22.11.0', flags)).toEqual([
+      '--experimental-permission',
+      '--allow-fs-read=.',
+      '--test',
+      '--experimental-test-isolation=none',
+      '--test-reporter=tap',
+    ]);
+    expect(() => nodeTestArgs('22.7.0', flags)).toThrow('Node 22.8');
+    expect(() => nodeTestArgs('22.11.0', new Set())).toThrow('permission');
   });
 
   it('stops at five reviews including the first, with no fifth edit', async () => {
