@@ -65,7 +65,7 @@ The optional `preferences` array in the same config file adds non-scoring style 
 { "id": "units", "project": "example/client", "paths": ["src/**"], "instruction": "Flag timeouts whose names omit the unit." }
 ```
 
-The default model gets a separate tool-free pass per matching preference and diff batch. Only in-scope, reviewed files are eligible. A saved report includes applied IDs, paths and hashes, not the configuration text. Use `sl status` to detect a settings change, `sl show` for the historical result, or `sl again` to refresh it. A saved opt-out persists on replay. Preference notes can appear in posted summaries, so inspect them before publishing.
+The default model gets a separate tool-free pass per matching preference and diff batch. Only in-scope, reviewed files are eligible. Codex cannot disable tools, so secondlook skips these optional passes and tells you why, including when auto-detection selects Codex. If an optional session fails, `sl again` retries the missed notes and reuses the completed logic review. Changing a preference resets its note IDs and local triage. A saved report includes applied IDs, paths and hashes, not the configuration text. Use `sl status` to detect a settings change, `sl show` for the historical result, or `sl again` to refresh it. A saved opt-out persists on replay. Preference notes can appear in posted summaries, so inspect them before publishing.
 
 ## `secondlook` and `secondlook review`
 

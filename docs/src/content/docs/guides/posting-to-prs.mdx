@@ -9,7 +9,7 @@ secondlook can publish its review directly to GitHub pull requests using your au
 
 ## Posting a saved review (`secondlook post`)
 
-After a review, post the saved result without calling a model again. Name the PR explicitly for a PR review, or omit it for the current branch:
+After a review, post the saved result without calling a model again. Name the PR explicitly for a PR review, or omit it for the current branch. With `--select` and no target, `sl post inline` uses the latest report here, just like `sl findings`. Use a qualified PR and finding IDs to avoid ambiguity.
 
 ```bash
 # Upsert one sticky summary comment from saved state
@@ -73,7 +73,7 @@ When posting against a local checkout (without `--pr`), secondlook checks these 
 2. **Fresh saved state (`sl post`):** Refuses if tracked files changed after the saved review was captured, prompting you to re-review first.
 3. **Matching remote head:** Resolves the current branch's open PR and verifies that local `HEAD` matches the PR's head SHA on GitHub.
 
-Before the write, secondlook rechecks the pushed head and base, including for saved results. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
+Before the write, secondlook rechecks the destination, pushed head and exact base tip, including for saved results. A local `--base` must resolve to the PR base tip, not just a commit with the same merge base. Immediate `--inline` posts, like saved inline posts, exclude preference and other non-scoring notes. Select notes explicitly in the TUI or use `sl post inline --all` to include them. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
 
 Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a temporary worktree, so your local working tree can stay dirty while reviewing and posting to any PR.
 

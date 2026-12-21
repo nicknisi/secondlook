@@ -114,7 +114,7 @@ Add a `preferences` array to your existing `~/.config/secondlook/config.json` (o
 }
 ```
 
-Use an exact GitHub repository or absolute checkout root. Omit `paths` for the whole project. Each matching preference adds a separate diff-only pass on eligible files with the default runner. Its notes do not change the logic review or score. `sl config` lists scopes, `sl findings --all` includes notes. Set `"enabled": false` or use `sl --no-preferences` for one review. `sl show` is a historical snapshot. `sl again` re-evaluates the current config, preserving an explicit opt-out.
+Use an exact GitHub repository or absolute checkout root. Omit `paths` for the whole project. Each matching preference adds a separate diff-only pass on eligible files with the default runner. Its notes do not change the logic review or score. Codex cannot disable tools, so matching preferences are skipped with a warning when it is the default runner. If a preference pass fails, `sl again` can retry it without losing the scored review. `sl config` lists scopes, `sl findings --all` includes notes. Set `"enabled": false` or use `sl --no-preferences` for one review. `sl show` is a historical snapshot. `sl again` re-evaluates the current config, preserving an explicit opt-out.
 
 ## One thorough review, not a fix loop
 

@@ -1,15 +1,22 @@
 import type { Preference } from './config.js';
-import { inScope, parseDiff, review, type Host, type Result } from './core.js';
+import type { BackendChoice } from './backends.js';
+import { findingFingerprint, inScope, parseDiff, review, type Host, type Result } from './core.js';
+import { findingId } from './format.js';
 import { diffHashOf } from './state.js';
 
+// Finding identity follows the definition, not every other file in its cache key.
+function definitionOf(pref: Preference) {
+  return diffHashOf(JSON.stringify([pref.id, pref.project, pref.paths ?? [], pref.instruction]));
+}
+
 /** Never give one project's preferences to a session reviewing another project or path. */
-export function preferencePlan(preferences: Preference[], result: Result) {
+export function preferencePlan(preferences: Preference[], result: Result): NonNullable<Result['preferences']> {
   return preferences.flatMap((pref) => {
     const files = result.files
       .filter((file) => inScope(file.path, pref.paths))
       .sort((a, b) => a.path.localeCompare(b.path));
     if (!files.length) return [];
-    const hash = diffHashOf(JSON.stringify([pref, files]));
+    const hash = diffHashOf(JSON.stringify([definitionOf(pref), files]));
     return [{ id: pref.id, hash, paths: files.map((f) => f.path) }];
   });
 }
@@ -21,12 +28,21 @@ export async function addPreferenceNotes(
   prior: Result | undefined,
   diff: string,
   host: Host,
+  backend: BackendChoice,
 ) {
   const plan = preferencePlan(preferences, result);
   if (!plan.length) return;
   const changed = parseDiff(diff);
-  for (const { id, hash, paths } of plan) {
-    if (prior?.preferences?.some((item) => item.hash === hash)) {
+  for (const entry of plan) {
+    const { id, hash, paths } = entry;
+    if (backend === 'codex' || backend === 'auto') {
+      entry.error =
+        backend === 'codex'
+          ? 'Codex cannot disable tools. Choose another backend for scoped preferences.'
+          : 'Select a tool-free backend for scoped preferences.';
+      continue;
+    }
+    if (prior?.preferences?.some((item) => item.hash === hash && !item.error)) {
       result.findings.push(
         ...prior.findings.filter((f) => f.preference === id && f.type === 'style' && paths.includes(f.path)),
       );
@@ -49,10 +65,19 @@ export async function addPreferenceNotes(
       },
       { ...host, tools: [] },
     );
-    if (notes.coverage.failed.length)
-      throw new Error(`Preference ${id} could not be reviewed. Retry or pass --no-preferences.`);
-    result.findings.push(...notes.findings.map((f) => ({ ...f, preference: id })));
     for (const key of ['ms', 'runs', 'tokens', 'usd'] as const) result.usage[key] += notes.usage[key];
+    if (notes.coverage.failed.length) {
+      entry.error = 'Preference session failed. Retry with sl again.';
+      continue;
+    }
+    const definition = definitionOf(pref);
+    result.findings.push(
+      ...notes.findings.map((f) => ({
+        ...f,
+        preference: id,
+        id: findingId(f.path, findingFingerprint(f), f.lens, definition),
+      })),
+    );
   }
   result.preferences = plan;
 }

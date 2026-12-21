@@ -1418,7 +1418,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         untracked = runResult.untracked ?? 0;
         movedMessage = runResult.movedMessage;
         const pr = runResult.state?.target.pr;
-        prLabel = runResult.prLabel ?? (pr ? `${pr.repo}#${pr.number}` : prLabel);
+        prLabel = runResult.prLabel ?? (pr ? `${pr.repo}#${pr.number}` : undefined);
         postAs = runResult.postAs;
         if (runResult.canPost !== undefined) canPost = runResult.canPost && Boolean(options.onPost);
         if (runResult.staleness !== undefined) staleness = runResult.staleness;

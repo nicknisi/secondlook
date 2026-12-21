@@ -56,7 +56,8 @@ function fake(over: Fake = {}) {
       git.push([...args]);
       gitDirs.push(dir);
       if (over.git) return over.git(args, dir);
-      if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/repo\n' : `${HEAD}\n`;
+      if (args[0] === 'rev-parse')
+        return args[1] === '--show-toplevel' ? '/repo\n' : args[2] === 'HEAD^{commit}' ? HEAD : BASE;
       if (args[0] === 'merge-base') return `${BASE}\n`;
       if (args.includes('diff')) return typeof over.diff === 'function' ? over.diff() : (over.diff ?? DIFF);
       if (args[0] === 'status') return over.status ?? '';
@@ -85,11 +86,218 @@ afterEach(async () => {
   dir = undefined;
 });
 
+describe('publication identity and selection', () => {
+  async function setup() {
+    dir = await mkdtemp(join(tmpdir(), 'sl-post-identity-'));
+    const store = fileStateStore(dir);
+    const current = { number: 7, repo: 'one/jobs', baseRefOid: BASE, title: 'First version' };
+    const posts: { api: string; body: string }[] = [];
+    const run = fake({
+      gh: (args, stdin) => {
+        if (args[0] === 'pr')
+          return JSON.stringify({
+            ...current,
+            url: `https://github.com/${current.repo}/pull/${current.number}`,
+            headRefOid: HEAD,
+            baseRefName: 'release',
+          });
+        if (args[1] === 'user') return 'me';
+        if (args[1] === 'graphql')
+          return JSON.stringify({
+            data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } },
+          });
+        if (args.includes('-X')) posts.push({ api: args[3]!, body: stdin! });
+        return '[]';
+      },
+      reply: (s) =>
+        s.prompt.includes('SYNTHETIC NOTE')
+          ? JSON.stringify({
+              findings: [{ path: 'src/jobs.ts', line: 11, priority: 'P2', title: 'Personal comment', why: 'Private' }],
+            })
+          : blocker(s),
+    });
+    const baseGit = run.deps.git;
+    const deps: Deps = {
+      ...run.deps,
+      configPath: join(dir, 'config.json'),
+      stateStore: async () => store,
+      git: async (args) => {
+        if (args[0] === 'remote')
+          return 'origin\tgit@github.com:one/jobs.git (fetch)\nother\tgit@github.com:two/jobs.git (fetch)\n';
+        if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2] !== 'HEAD^{commit}')
+          return args[2] === 'release^{commit}' ? BASE : current.baseRefOid;
+        return baseGit(args);
+      },
+    };
+    return { deps, store, current, posts, run };
+  }
+
+  it('refuses a base-only advance even when the merge base is unchanged', async () => {
+    const { deps, current, posts } = await setup();
+    await main(['--base', 'release', '--plain'], deps);
+    current.baseRefOid = 'd'.repeat(40);
+    await expect(main(['post', 'inline', '--base', 'release'], deps)).rejects.toThrow('PR base changed');
+    expect(posts).toEqual([]);
+  });
+
+  it('keeps the detected explicit-base PR even after a same-commit replacement', async () => {
+    const { deps, current, posts, store } = await setup();
+    await main(['--base', 'release'], {
+      ...deps,
+      tui: async (opts) => opts.onReview!({ fresh: false, onProgress: () => {} }),
+    });
+    const key = branchStateKey('HEAD', 'release');
+    const state = (await store.load(key))!;
+    expect(state.result.scope?.pr).toBe('one/jobs#7');
+    current.number = 8;
+    await expect(main(['post', 'inline'], deps)).rejects.toThrow('PR target changed');
+    delete state.result.scope!.pr;
+    await store.save(key, state);
+    await expect(main(['post', 'inline'], deps)).rejects.toThrow('PR target changed');
+    expect(posts).toEqual([]);
+  });
+
+  it('resolves unqualified --select against the same saved PR that findings displayed', async () => {
+    const { deps, store, posts, run } = await setup();
+    await main(['--base', 'release', '--plain'], deps);
+    const state = (await store.load(branchStateKey('HEAD', 'release')))!;
+    const pr = { repo: 'two/jobs', number: '9' };
+    state.reviewedAt = new Date(Date.now() + 10000).toISOString();
+    state.workspace = deps.cwd;
+    state.target = { kind: 'pr', base: BASE, label: 'two/jobs#9', pr };
+    state.result.scope = {
+      kind: 'pr',
+      base: BASE,
+      baseRef: 'release',
+      baseTip: BASE,
+      label: state.target.label,
+      pr: state.target.label,
+      untracked: 0,
+    };
+    state.result.findings[0]!.title = 'Selected PR issue';
+    await store.save(prStateKey(pr.repo, pr.number), state);
+    await main(['findings'], deps);
+    expect(run.out.at(-1)).toContain('Selected PR issue');
+    await main(['post', 'inline', '--select', '1'], deps);
+    expect(posts).toEqual([
+      { api: 'repos/two/jobs/pulls/9/reviews', body: expect.stringContaining('Selected PR issue') },
+    ]);
+  });
+
+  it('refreshes the automatic base, context, state and preferences inside the TUI', async () => {
+    const { deps, store, current, run, posts } = await setup();
+    await writeFile(
+      deps.configPath!,
+      JSON.stringify({
+        backend: 'pi',
+        model: 'test/model',
+        preferences: [{ project: 'two/jobs', id: 'new', instruction: 'SYNTHETIC NOTE' }],
+      }),
+    );
+    await main([], {
+      ...deps,
+      tui: async (opts) => {
+        const first = await opts.onReview!({ fresh: false, onProgress: () => {} });
+        expect(first.state?.result.scope?.baseTip).toBe(BASE);
+        expect(first.state?.result.preferences).toBeUndefined();
+        current.baseRefOid = 'c'.repeat(40);
+        current.repo = 'two/jobs';
+        current.title = 'Second version';
+        const second = await opts.onReview!({ fresh: false, onProgress: () => {} });
+        expect(second.state?.result.scope).toMatchObject({ baseTip: current.baseRefOid, pr: 'two/jobs#7' });
+        expect(second.state?.result.preferences).toMatchObject([{ id: 'new' }]);
+        expect(run.sessions.at(-2)?.prompt).toContain('Second version');
+        await opts.onSaveState!({ ...second.state!, triage: { example: 'dismissed' } });
+        await opts.onPost!('inline', second.state!.result.findings.slice(0, 1), second.state!);
+        return second;
+      },
+    });
+    expect((await store.load(branchStateKey('HEAD', current.baseRefOid)))?.triage).toEqual({ example: 'dismissed' });
+    expect((await store.load(branchStateKey('HEAD', BASE)))?.target.pr?.repo).toBe('one/jobs');
+    expect(posts[0]?.api).toBe('repos/two/jobs/pulls/7/reviews');
+  });
+
+  it('reopens a same-anchor note only when its definition changes', async () => {
+    const { deps, store } = await setup();
+    const key = branchStateKey('HEAD', BASE);
+    const configure = (instruction: string) =>
+      writeFile(
+        deps.configPath!,
+        JSON.stringify({ backend: 'pi', preferences: [{ id: 'units', project: 'one/jobs', instruction }] }),
+      );
+    await configure('SYNTHETIC NOTE one');
+    await main(['--plain'], deps);
+    const original = (await store.load(key))!;
+    const id = original.result.findings.find((f) => f.preference)!.id!;
+    await store.save(key, { ...original, triage: { [id]: 'dismissed' }, posted: [id] });
+    await main(['--fresh', '--plain'], deps);
+    expect(await store.load(key)).toMatchObject({ triage: { [id]: 'dismissed' }, posted: [id] });
+    await configure('SYNTHETIC NOTE two');
+    await main(['--plain'], deps);
+    const next = (await store.load(key))!;
+    expect(next.result.findings.find((f) => f.preference)!.id).not.toBe(id);
+    expect(next.triage).toEqual({});
+    expect(next.posted).toEqual([]);
+    expect(next.result.coverage.cached).toBe(1);
+  });
+
+  it('saves scored results when a preference fails and only retries the failed pass', async () => {
+    const { deps, store, run } = await setup();
+    await writeFile(
+      deps.configPath!,
+      JSON.stringify({
+        backend: 'pi',
+        preferences: [{ id: 'example', project: 'one/jobs', instruction: 'SYNTHETIC NOTE' }],
+      }),
+    );
+    const respond = deps.session;
+    deps.session = async (session) =>
+      session.prompt.includes('SYNTHETIC NOTE') ? { text: 'not JSON' } : respond(session);
+    await main(['--plain'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const first = (await store.load(key))!;
+    expect(first.result).toMatchObject({
+      score: 3,
+      coverage: { reviewed: 1, failed: [] },
+      preferences: [{ id: 'example', error: expect.stringMatching(/retry/i) }],
+    });
+    expect(run.out[0]).toContain('example: skipped');
+    expect(first.result.usage.runs).toBe(5);
+    deps.session = respond;
+    await main(['--plain'], deps);
+    const second = (await store.load(key))!;
+    expect(second.result).toMatchObject({ score: 3, usage: { runs: 1 }, coverage: { cached: 1 } });
+    expect(second.result.preferences?.[0]).not.toHaveProperty('error');
+    expect(second.result.findings).toContainEqual(expect.objectContaining({ preference: 'example' }));
+  });
+
+  it('publishes and records only scored findings by default for both fresh and saved inline posts', async () => {
+    const { deps, posts, store } = await setup();
+    await writeFile(
+      deps.configPath!,
+      JSON.stringify({
+        backend: 'pi',
+        preferences: [{ project: 'one/jobs', id: 'personal', instruction: 'SYNTHETIC NOTE' }],
+      }),
+    );
+    await main(['--inline'], deps);
+    const state = (await store.load(branchStateKey('HEAD', BASE)))!;
+    expect(state.result.findings).toHaveLength(2);
+    expect(state.posted).toEqual([state.result.findings[0]!.id]);
+    await main(['post', 'inline'], deps);
+    expect(posts[0]).toEqual(posts[1]);
+    expect(posts[0]?.body).not.toContain('Personal comment');
+    await main(['post', 'inline', '--all'], deps);
+    expect(posts[2]?.body).toContain('Personal comment');
+  });
+});
+
 describe('main', () => {
   it('reviews what is on disk against the merge base, defaulting to logic only and medium thinking', async () => {
     const { deps, sessions, out, git } = fake();
     expect(await main([], deps)).toBe(0);
-    expect(git).toContainEqual(['merge-base', 'origin/HEAD', HEAD]);
+    expect(git).toContainEqual(['rev-parse', '--verify', 'origin/HEAD^{commit}']);
+    expect(git).toContainEqual(['merge-base', BASE, HEAD]);
     // No head in the range: the sessions read files from disk, so the diff is of the working tree.
     expect(git.find((args) => args.includes('diff'))?.at(-1)).toBe(BASE);
     expect(sessions).toHaveLength(3);
@@ -1149,6 +1357,8 @@ describe('secondlook --pr', () => {
     const branch = await store.load(branchStateKey('HEAD', 'origin/HEAD'));
     const pr = { repo: 'one/jobs', number: '42' };
     const target = { kind: 'pr' as const, label: 'one/jobs#42', base: BASE, pr };
+    // Pre-scope reviews can still show head freshness, but can't be published.
+    delete branch!.result.scope;
     await store.save(prStateKey(pr.repo, pr.number), { ...branch!, target, workspace: deps.cwd });
     const saved = fake({ gh: () => JSON.stringify({ headRefOid: BASE }) });
     const next = { ...saved.deps, stateStore: async () => store };

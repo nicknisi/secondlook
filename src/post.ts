@@ -142,8 +142,10 @@ async function openMarkers(pr: PrTarget, gh: GhRunner): Promise<Set<string>> {
       const body = thread.comments?.nodes?.[0]?.body ?? '';
       for (const match of body.matchAll(MARKER_RE)) found.add(match[0]);
     }
-    if (!threads.pageInfo?.hasNextPage) break;
-    if (!threads.pageInfo.endCursor || page === 9) throw new Error('Incomplete thread list; not posting.');
+    if (typeof threads.pageInfo?.hasNextPage !== 'boolean') throw new Error('Incomplete thread list; not posting.');
+    if (!threads.pageInfo.hasNextPage) break;
+    if (typeof threads.pageInfo.endCursor !== 'string' || !threads.pageInfo.endCursor || page === 9)
+      throw new Error('Incomplete thread list; not posting.');
     cursor = threads.pageInfo.endCursor;
   }
   return found;

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -36,7 +36,8 @@ try:
         if not data: break
         output += data
     else: raise RuntimeError('did not exit')
-    sys.exit(os.waitpid(pid, 0)[1] >> 8)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    sys.exit(128 - code if code < 0 else code)
 finally:
     os.close(fd)
     if not isinstance(sys.exc_info()[1], SystemExit): sys.stderr.buffer.write(output[-2000:])
@@ -172,6 +173,19 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
   });
   afterAll(() => {
     if (home) rmSync(home, { recursive: true, force: true });
+  });
+
+  it('reports a signal-killed CLI after seeing the expected frame', () => {
+    const bin = file('signal-bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'sl'), '#!/bin/sh\necho ready\nread -r input\nkill -TERM $$\n', { mode: 0o755 });
+    const child = spawnSync('python3', ['-c', terminal, JSON.stringify([['ready', 'q\n']])], {
+      env: { PATH: bin + ':/usr/bin:/bin' },
+      timeout: 10000,
+      encoding: 'utf8',
+    });
+    expect(child.stdout).toContain('ready');
+    expect(child.status).toBe(143);
   });
 
   it('reviews only pushed hunks from outside Git and a dirty unrelated repo, isolating two #42s', () => {
@@ -316,6 +330,45 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     }
     rmSync(path);
   }, 30000);
+
+  it('does not send scoped preferences to explicit or auto-selected Codex', () => {
+    mkdirSync(file('secondlook'), { recursive: true });
+    const config = file('secondlook/config.json');
+    writeFileSync(
+      config,
+      JSON.stringify({
+        backend: 'auto',
+        preferences: [{ project: 'garen/one', paths: ['a.js'], id: 'scoped', instruction: 'PRIVATE PREFERENCE' }],
+      }),
+    );
+    const bin = file('codex-only');
+    mkdirSync(bin);
+    symlinkSync(process.execPath, join(bin, 'node'));
+    symlinkSync(file('sl'), join(bin, 'sl'));
+    writeFileSync(
+      join(bin, 'codex'),
+      `#!/usr/bin/env node
+const fs=require('node:fs');
+fs.appendFileSync(process.env.HOME+'/codex.log',fs.readFileSync(0,'utf8'));
+console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'{"findings":[]}'}}));`,
+      { mode: 0o755 },
+    );
+    try {
+      for (const backend of ['auto', 'codex']) {
+        const out = JSON.parse(
+          run(local, ['--base', 'main', '--quick', '--fresh', '--json'], undefined, {
+            PATH: bin + ':/usr/bin:/bin',
+            SECONDLOOK_BACKEND: backend,
+          }),
+        );
+        expect(read('codex.log')).not.toContain('PRIVATE PREFERENCE');
+        expect(out.sessions).toEqual([expect.objectContaining({ backend: 'codex', lens: 'general' })]);
+        expect(out.preferences).toMatchObject([{ id: 'scoped', error: expect.stringContaining('Codex') }]);
+      }
+    } finally {
+      rmSync(config);
+    }
+  }, 20000);
 
   it('retains explicit browsing and a Git-only path with neither gh nor origin/HEAD', () => {
     run(local, ['browse'], [['Remote queue', 'q']]);

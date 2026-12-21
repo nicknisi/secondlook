@@ -488,7 +488,8 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
 }
 
 const repo: Deps['git'] = async (args) => {
-  if (args[0] === 'rev-parse') return args[1] === '--show-toplevel' ? '/work\n' : `${'a'.repeat(40)}\n`;
+  if (args[0] === 'rev-parse')
+    return args[1] === '--show-toplevel' ? '/work\n' : (args[2] === 'HEAD^{commit}' ? 'a' : 'b').repeat(40);
   if (args[0] === 'merge-base') return `${'b'.repeat(40)}\n`;
   if (args.includes('diff')) return DIFF;
   if (args[0] === 'status') return '';
@@ -800,7 +801,8 @@ describe('/review', () => {
     await pending;
 
     expect(seen.cwd).toBe('/work');
-    expect(seen.argv).toContainEqual(['merge-base', 'main', 'a'.repeat(40)]);
+    expect(seen.argv).toContainEqual(['rev-parse', '--verify', 'main^{commit}']);
+    expect(seen.argv).toContainEqual(['merge-base', 'b'.repeat(40), 'a'.repeat(40)]);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({
       customType: 'review',

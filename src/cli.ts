@@ -644,6 +644,10 @@ interface Target {
   cleanup: () => Promise<void>;
 }
 
+function samePr(a: PrTarget, b: PrTarget): boolean {
+  return a.repo.toLowerCase() === b.repo.toLowerCase() && a.number === b.number;
+}
+
 /** Resolve the current branch's open PR via `gh pr view`. */
 async function currentBranchPr(gh: Deps['gh']) {
   const meta = JSON.parse(
@@ -915,7 +919,9 @@ async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
   const cwd = await one(['rev-parse', '--show-toplevel']);
   const commit = await one(['rev-parse', '--verify', 'HEAD^{commit}']);
   // The merge base, so the review covers what this change adds and reads its rules from before the change.
-  const base = await one(['merge-base', baseRef, commit]);
+  const resolveBase = () => one(['rev-parse', '--verify', `${baseRef}^{commit}`]);
+  const baseTip = await resolveBase();
+  const base = await one(['merge-base', baseTip, commit]);
   // Against the working tree, not the head commit: the sessions read files from disk, so the diff has to be of what is on disk.
   const working = [...DIFF_FLAGS, base];
   const diff = await deps.git(working);
@@ -925,6 +931,7 @@ async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
   return {
     cwd,
     gitDir: deps.cwd,
+    baseTip,
     base,
     head,
     diff,
@@ -932,10 +939,20 @@ async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
     untracked,
     checkMoved: async () =>
       (await one(['rev-parse', '--verify', 'HEAD^{commit}'])) !== commit ||
-      (await one(['merge-base', baseRef, commit])) !== base ||
+      (await resolveBase()) !== baseTip ||
       (await deps.git(working)) !== diff,
     cleanup: async () => {},
   };
+}
+
+function localStaleness(saved: ReviewState, local: Target) {
+  const status = stalenessOf(saved, local.diff);
+  const tip = saved.result.scope?.baseTip;
+  status.stale ||=
+    local.base !== saved.target.base ||
+    local.head !== saved.result.head ||
+    (tip !== undefined && local.baseTip !== tip);
+  return status;
 }
 
 /** Opportunistically detect an open PR matching a clean local commit so TUI posting works when available. */
@@ -1089,7 +1106,11 @@ async function preferencesChanged(deps: Deps, result: Result) {
     result.scope.pr?.split('#')[0],
     result.scope.kind === 'local',
   );
-  return JSON.stringify(preferencePlan(applicable, result)) !== JSON.stringify(result.preferences ?? []);
+  const plan = preferencePlan(applicable, result);
+  return (
+    plan.length !== (result.preferences?.length ?? 0) ||
+    plan.some((entry, i) => entry.hash !== result.preferences?.[i]?.hash)
+  );
 }
 
 /** Revalidate after fetching existing comments/threads, immediately before the mutation. */
@@ -1117,13 +1138,8 @@ async function postChecked(
     const { headRefOid, baseRefOid } = await prTips(pr, deps);
     if (headRefOid !== result.head) throw new Error('PR head changed since review. Review again before posting.');
     if (!result.origin) {
-      if (!scope) throw new Error('Cannot verify the saved base. Review again before posting.');
-      if (
-        scope.baseTip
-          ? scope.baseTip !== baseRefOid
-          : (await deps.git(['merge-base', baseRefOid, headRefOid])).trim() !== scope.base
-      )
-        throw new Error('PR base changed since review. Review again before posting.');
+      if (!scope?.baseTip) throw new Error('Cannot verify the saved base. Review again before posting.');
+      if (scope.baseTip !== baseRefOid) throw new Error('PR base changed since review. Review again before posting.');
     }
     if (deps.signal?.aborted) throw new Error('review cancelled');
   };
@@ -1294,8 +1310,7 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   if (saved.target.kind === 'branch') {
     try {
       const local = await readLocalTarget(saved.target.baseRef ?? parsed.baseRef, deps);
-      staleness = stalenessOf(saved, local.diff);
-      staleness.stale ||= local.base !== saved.target.base || local.head !== saved.result.head;
+      staleness = localStaleness(saved, local);
     } catch (error) {
       stalenessError = message(error);
     }
@@ -1481,22 +1496,29 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
 
   const parsed = parseTargetRef(values.pr, rest[0], values.base);
-  const id = await resolveStateIdentity({ ...parsed, lastBranch: values.base === undefined }, deps);
+  const useLast = values.select !== undefined && !parsed.pr && !parsed.prCurrent && values.base === undefined;
+  const id = useLast
+    ? await savedTarget(deps, undefined, undefined, true)
+    : await resolveStateIdentity({ ...parsed, lastBranch: values.base === undefined }, deps);
   const saved = await stateFor(id);
   if (!saved) {
     throw new Error(`no saved review for ${id.label} (run \`secondlook review\` first)`);
   }
 
+  if (useLast && deps.selection?.current && saved.reviewedAt !== deps.selection.current.reviewedAt)
+    throw new Error('This saved review changed. Run /review findings to check the selection.');
   let prTarget: PrTarget | undefined = saved.target.kind === 'pr' ? saved.target.pr : undefined;
   if (!prTarget) {
     const local = await readLocalTarget(saved.target.baseRef ?? parsed.baseRef, deps);
     if (local.head.endsWith('-dirty')) {
       throw new Error('cannot post from a dirty working tree (commit and push first, or pass --pr)');
     }
-    if (local.head !== saved.result.head || local.base !== saved.target.base || stalenessOf(saved, local.diff).stale) {
+    if (localStaleness(saved, local).stale) {
       throw new Error('working tree changed since the saved review (run `secondlook review` before posting)');
     }
     const current = await currentBranchPr(deps.gh);
+    if (saved.target.pr && !samePr(saved.target.pr, current.target))
+      throw new Error('PR target changed. Review again before posting.');
     if (current.headRefOid && current.headRefOid !== local.head) {
       throw new Error(
         `cannot post to PR #${current.target.number}: local commit ${local.head.slice(0, 12)} differs from PR head ${current.headRefOid.slice(0, 12)} (push first, or pass --pr ${current.target.number})`,
@@ -1773,20 +1795,26 @@ async function reviewCmd(
     explicitState && values.comment && values.base && COMMIT_SHA.test(values.base)
       ? parsePr(process.env['SECONDLOOK_ACTION_PR'] ?? '', false)
       : undefined;
-  const automatic = !parsed.pr && !parsed.prCurrent && values.base === undefined ? await localBase(deps) : undefined;
-  const baseRef = automatic?.ref ?? parsed.baseRef;
-  const id = await resolveStateIdentity({ ...parsed, baseRef }, deps);
-  const preferences = values['no-preferences']
-    ? []
-    : await projectPreferences(
-        deps,
-        defaults.preferences,
-        id.pr?.repo ?? actionPr?.repo ?? automatic?.current?.target.repo,
-        !id.pr && !actionPr,
-      );
-  const loadedSaved = await loadSavedState(id);
-  let saved = loadedSaved.state;
-  const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
+  const warnings: string[] = [];
+  const resolvePass = async () => {
+    const automatic = !parsed.pr && !parsed.prCurrent && values.base === undefined ? await localBase(deps) : undefined;
+    const baseRef = automatic?.ref ?? parsed.baseRef;
+    const id = await resolveStateIdentity({ ...parsed, baseRef }, deps);
+    const preferences = values['no-preferences']
+      ? []
+      : await projectPreferences(
+          deps,
+          defaults.preferences,
+          id.pr?.repo ?? actionPr?.repo ?? automatic?.current?.target.repo,
+          !id.pr && !actionPr,
+        );
+    const loadedSaved = await loadSavedState(id);
+
+    if (loadedSaved.corrupt) warnings.push(`ignored ${loadedSaved.corrupt}`);
+    return { automatic, baseRef, id, preferences, saved: loadedSaved.state };
+  };
+  const initial = await resolvePass();
+  const { id, baseRef, preferences, saved } = initial;
   const roles: Reviewer[] = [];
   if (types.includes('logic')) {
     roles.push('general', 'verify');
@@ -1810,12 +1838,15 @@ async function reviewCmd(
     ? 'PR head or base changed during review. Run it again.'
     : 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
-  const executeReviewPass = async (opts: {
-    fresh: boolean;
-    onProgress?: (event: ProgressEvent) => void;
-    signal?: AbortSignal;
-    validatePost?: boolean;
-  }): Promise<{
+  const executeReviewPass = async (
+    opts: {
+      fresh: boolean;
+      onProgress?: (event: ProgressEvent) => void;
+      signal?: AbortSignal;
+      validatePost?: boolean;
+    },
+    source = initial,
+  ): Promise<{
     target: Target;
     result?: Result;
     state?: ReviewState;
@@ -1824,6 +1855,7 @@ async function reviewCmd(
     canPost: boolean;
     prLabel?: string;
   }> => {
+    const { automatic, baseRef, id, preferences, saved } = source;
     const signal =
       opts.signal && deps.signal ? AbortSignal.any([opts.signal, deps.signal]) : (opts.signal ?? deps.signal);
     const progress: ProgressReporter | undefined = opts.onProgress
@@ -1974,28 +2006,28 @@ async function reviewCmd(
         host,
       );
       if (signal?.aborted) throw new Error('review cancelled');
+      const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
+      if (result.usage.runs > 0 && broke >= result.usage.runs) {
+        throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
+      }
       if (values['no-preferences']) result.preferencesDisabled = true;
-      else if (preferences.length) await addPreferenceNotes(preferences, result, prior, target.diff, host);
+      else if (preferences.length) await addPreferenceNotes(preferences, result, prior, target.diff, host, backend);
       if (signal?.aborted) throw new Error('review cancelled');
       result.sessions = sessions;
       const ciPr = actionPr?.repo ? { repo: actionPr.repo, number: actionPr.number } : undefined;
-      const linked = target.pr ?? ciPr ?? localPr?.target ?? postTarget;
-      const baseTip = target.baseTip ?? localPr?.baseRefOid ?? (ciPr ? baseRef : undefined);
+      const match = useTui && !target.pr && !automatic ? await detectMatchingPr(target.head, deps.gh) : undefined;
+      const linked = target.pr ?? ciPr ?? localPr?.target ?? postTarget ?? match?.pr;
       result.scope = {
         kind: id.pr || ciPr ? 'pr' : 'local',
         label: ciPr ? `${ciPr.repo}#${ciPr.number}` : id.label,
         base: target.base,
         baseRef: target.baseName ?? localPr?.baseRefName ?? baseRef,
-        ...(baseTip ? { baseTip } : {}),
+        ...(target.baseTip ? { baseTip: target.baseTip } : {}),
         ...(linked ? { pr: `${linked.repo}#${linked.number}` } : {}),
         untracked: target.untracked,
         ...(automatic ? { automatic: true } : {}),
         ...(automatic?.fallback ? { fallback: automatic.fallback } : {}),
       };
-      const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
-      if (result.usage.runs > 0 && broke >= result.usage.runs) {
-        throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
-      }
       const moved = target.checkMoved ? await target.checkMoved() : false;
       if (signal?.aborted) throw new Error('review cancelled');
       if (
@@ -2014,13 +2046,7 @@ async function reviewCmd(
         await writeFile(explicitState, `${JSON.stringify({ ...result, secondlookCacheKey }, null, 2)}\n`);
       }
 
-      let detectedPr = linked;
-      let canPostNow = Boolean(postTarget) || localPr?.headRefOid === target.head;
-      if (!detectedPr && !moved && useTui && !automatic) {
-        const match = await detectMatchingPr(target.head, deps.gh);
-        detectedPr = match.pr;
-        canPostNow = match.canPost;
-      }
+      const canPostNow = Boolean(postTarget || match?.canPost || localPr?.headRefOid === target.head);
 
       const merged = mergeTriageOnRerun(saved, result.findings);
       const nextState: ReviewState = {
@@ -2030,7 +2056,7 @@ async function reviewCmd(
           label: target.pr ? `${target.pr.repo}#${target.pr.number}` : id.label,
           ...(id.kind === 'branch' ? { baseRef } : {}),
           base: target.base,
-          ...(detectedPr ? { pr: detectedPr } : {}),
+          ...(linked ? { pr: linked } : {}),
         },
         reviewedAt: new Date().toISOString(),
         ...(id.pr ? { workspace: deps.cwd } : {}),
@@ -2058,18 +2084,18 @@ async function reviewCmd(
       };
       if (id.store && !moved && !ciPr) {
         await id.store.save(id.key, nextState);
-        saved = nextState;
+        source.saved = nextState;
         if (deps.selection)
           deps.selection.current = { key: id.key, reviewedAt: nextState.reviewedAt, target: nextState.target };
       }
 
-      const prLabel = detectedPr ? `${detectedPr.repo}#${detectedPr.number}` : undefined;
+      const prLabel = result.scope.pr;
       return {
         target,
         result,
         state: nextState,
         moved,
-        ...(detectedPr ? { postTarget: detectedPr } : {}),
+        ...(linked ? { postTarget: linked } : {}),
         canPost: canPostNow,
         ...(prLabel ? { prLabel } : {}),
       };
@@ -2122,7 +2148,7 @@ async function reviewCmd(
     if (initialState && id.kind === 'branch') {
       try {
         const local = await readLocalTarget(initialState.target.baseRef ?? baseRef, deps);
-        initialStaleness = stalenessOf(initialState, local.diff);
+        initialStaleness = localStaleness(initialState, local);
         const match = await detectMatchingPr(local.head, deps.gh);
         initialPr = match.pr ?? initialPr;
         initialCanPost = match.canPost && !initialStaleness.stale;
@@ -2143,6 +2169,8 @@ async function reviewCmd(
     let identity = initialCanPost ? await account() : {};
     initialWarning ??= identity.warning;
     let pendingFresh = values.fresh;
+    let active = initial;
+    let firstRun = !initialState;
     const onReview = async ({
       fresh,
       onProgress,
@@ -2152,11 +2180,17 @@ async function reviewCmd(
       onProgress: (event: ProgressEvent) => void;
       signal?: AbortSignal;
     }): Promise<TuiReviewRun> => {
-      const pass = await executeReviewPass({
-        fresh: fresh || pendingFresh,
-        onProgress,
-        ...(signal ? { signal } : {}),
-      });
+      // A retry can target a new PR base. Only switch the displayed state after a successful pass.
+      const source = firstRun || !initial.automatic ? initial : await resolvePass();
+      firstRun = false;
+      const pass = await executeReviewPass(
+        {
+          fresh: fresh || pendingFresh,
+          onProgress,
+          ...(signal ? { signal } : {}),
+        },
+        source,
+      );
       pendingFresh = false;
       try {
         if (!pass.state) {
@@ -2165,6 +2199,7 @@ async function reviewCmd(
             untracked: pass.target.untracked,
           };
         }
+        active = source;
         activePr = pass.postTarget;
         identity = pass.canPost && !pass.moved ? await account() : {};
         return {
@@ -2173,6 +2208,9 @@ async function reviewCmd(
           untracked: pass.target.untracked,
           ...(pass.moved ? { movedMessage: staleWarning } : {}),
           ...(pass.prLabel ? { prLabel: pass.prLabel } : {}),
+          ...(pass.state.result.preferences?.some((pref) => pref.error)
+            ? { warning: 'Some personal preferences were skipped. See sl show for details.' }
+            : {}),
           ...identity,
           canPost: Boolean(identity.postAs),
         };
@@ -2194,8 +2232,8 @@ async function reviewCmd(
       color: Boolean(tty?.color),
       onReview,
       onSaveState: async (next) => {
-        saved = next;
-        await id.store?.save(id.key, next);
+        active.saved = next;
+        await active.id.store?.save(active.id.key, next);
       },
       onRefresh: async (currentState) => {
         if (id.kind !== 'branch') {
@@ -2206,7 +2244,7 @@ async function reviewCmd(
           };
         }
         const local = await readLocalTarget(currentState.target.baseRef ?? baseRef, deps);
-        const nextStale = stalenessOf(currentState, local.diff);
+        const nextStale = localStaleness(currentState, local);
         const match = await detectMatchingPr(local.head, deps.gh);
         activePr = match.pr ?? activePr;
         return {
@@ -2222,11 +2260,7 @@ async function reviewCmd(
           if (local.head.endsWith('-dirty')) {
             throw new Error('working tree has uncommitted changes (commit and push first)');
           }
-          if (
-            local.head !== currentState.result.head ||
-            local.base !== currentState.target.base ||
-            stalenessOf(currentState, local.diff).stale
-          ) {
+          if (localStaleness(currentState, local).stale) {
             throw new Error('files changed since review (press r to re-review before posting)');
           }
           const current = await currentBranchPr(deps.gh);
@@ -2237,8 +2271,8 @@ async function reviewCmd(
           }
           if (
             !targetPr ||
-            current.target.repo.toLowerCase() !== targetPr.repo.toLowerCase() ||
-            current.target.number !== targetPr.number
+            !samePr(current.target, targetPr) ||
+            (currentState.target.pr && !samePr(current.target, currentState.target.pr))
           )
             throw new Error('PR target changed. Review again before posting.');
           activePr = targetPr;
@@ -2336,10 +2370,11 @@ async function reviewCmd(
         state: 'start',
       });
       try {
-        posted = await postChecked(deps, postTarget, result, postMode, values.verbose, target.diff);
+        const selected = postMode === 'inline' ? result.findings.filter(counts) : undefined;
+        posted = await postChecked(deps, postTarget, result, postMode, values.verbose, target.diff, selected);
         progress?.emit({ stage: 'post', label: postNotice(posted), state: 'done' });
         if (id.store && pass.state && !moved) {
-          await id.store.save(id.key, withPostResult(pass.state, posted, postMode === 'inline' ? result.findings : []));
+          await id.store.save(id.key, withPostResult(pass.state, posted, selected));
         }
       } catch (error) {
         progress?.emit({ stage: 'post', label: `failed to post to ${label}`, state: 'fail' });

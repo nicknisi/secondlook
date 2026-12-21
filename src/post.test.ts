@@ -92,6 +92,20 @@ describe('postSummary', () => {
 });
 
 describe('postInline', () => {
+  it.each([undefined, {}, { hasNextPage: null }, { hasNextPage: 'false' }, { hasNextPage: true }])(
+    'refuses an incomplete thread page %j',
+    async (pageInfo) => {
+      let writes = 0;
+      const gh: GhRunner = async (args) => {
+        if (args[1] === 'graphql')
+          return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo } } } } });
+        writes++;
+        return '{}';
+      };
+      await expect(postInline({ repo: 'o/r', number: '42' }, result(), DIFF, gh)).rejects.toThrow(/thread/i);
+      expect(writes).toBe(0);
+    },
+  );
   it('posts hunk findings inline, skips already-open duplicates, and puts non-hunk findings in the review body', async () => {
     const fInHunk = finding({ line: 11, title: 'In hunk bug' });
     const fDup = finding({ line: 12, title: 'Already open bug' });
