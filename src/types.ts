@@ -34,7 +34,7 @@ export interface ProgressEvent {
 
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
-  /** Run one read-only model session and return its final text. The core starts every session at once, so a host that needs a limit queues here. */
+  /** Run one read-only model session and return its final text. The core runs each stage concurrently; hosts that need a limit queue here. */
   run(request: RunRequest): Promise<{ text: string; usage?: Usage; onInvalid?: () => void }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
@@ -55,7 +55,7 @@ export interface Lens {
 export interface Finding {
   /** Non-scoring personal feedback, excluded from the ordinary review cache. */
   preference?: string;
-  /** Stable 12-char code identity. Sweep also uses the normalized title for collisions on one anchor. */
+  /** Stable 12-char code identity. Distinct findings sharing an anchor also use their normalized titles. */
   id?: string;
   priority: Priority;
   /** Only `logic` findings count toward the score. Absent means `logic`, as in results written before findings had a type. */
@@ -146,7 +146,13 @@ export interface Result {
   /** Fresh sweep results must not seed incremental reviews. */
   sweep?: true;
   /** Local comparison with the last complete review of the same target and scope. */
-  delta?: { previousScore: Score; added: string[]; remaining: number; notReported: string[] };
+  delta?: {
+    previousScore: Score;
+    previousCounts?: Record<Priority, number>;
+    added: string[];
+    remaining: number;
+    notReported: string[];
+  };
   head: string;
   score: Score;
   findings: Finding[];

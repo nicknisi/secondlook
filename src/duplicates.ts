@@ -4,6 +4,30 @@ import type { Finding, Result } from './types.js';
 export const VERIFIED_DUPLICATE = 'verifier confirmed the same root cause as finding';
 export const OVERLAP = 'overlapping evidence and suggested repair';
 
+// Links always point to earlier verdicts. Resolve the entire chain before choosing the strongest report.
+export function foldVerified(sorted: Finding[], links: Map<Finding, Finding>, dropped: Result['dropped']) {
+  if (!links.size) return sorted;
+  const present = new Set(sorted);
+  const winners = new Map<Finding, Finding>();
+  return sorted.filter((finding) => {
+    if (!links.has(finding) && finding.priority === 'P2') return true;
+    let root = finding;
+    let parent = links.get(root);
+    while (parent && present.has(parent) && parent.priority !== 'P2') {
+      root = parent;
+      parent = links.get(root);
+    }
+    if (root !== finding) links.set(finding, root);
+    const kept = winners.get(root);
+    if (!kept) {
+      winners.set(root, finding);
+      return true;
+    }
+    dropped.push({ finding, reason: `${VERIFIED_DUPLICATE} at ${kept.path}:${kept.line}` });
+    return false;
+  });
+}
+
 const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
 
 function shared(a: Set<string>, b: Set<string>): number {
@@ -28,7 +52,9 @@ function evidence(f: Finding) {
     title: words(f.title),
     why: words(f.why),
     fix: words(f.fix ?? ''),
-    symbols: new Set(`${f.title} ${f.why} ${f.fix}`.match(/`[\w.]+`/g)),
+    symbols: new Set(
+      Array.from(`${f.title} ${f.why} ${f.fix}`.matchAll(/`([\w.]+)(?:\[\d+\][\w.]*)?`/g), (m) => m[1]!),
+    ),
     numbers: new Set(`${f.title} ${f.fix}`.match(/\b\d+\b/g)),
   };
 }

@@ -194,6 +194,17 @@ describe('triage, ordering, and post tracking', () => {
 });
 
 describe('review follow-ups', () => {
+  it('shows fewer blockers even if the confidence band did not change', () => {
+    const issues = (n: number) => Array.from({ length: n }, (_, i) => ({ ...F1, line: i + 1 }));
+    const before = sampleResult([F2, ...issues(12), { ...F3, priority: 'P0' }]);
+    const after = sampleResult(issues(8));
+    after.delta = reviewDelta(before, after)!;
+    const text = toText(after);
+    expect(text).toContain('2/5 → 2/5 · P0 1→0 · P1 12→8');
+    expect(text).toContain('8 blocking findings');
+    expect(text).toContain('3/5 needs no P0 and at most one P1');
+    expect(after.score).toBe(2);
+  });
   it('tracks identities across moves and does not label missing reports as fixes', () => {
     const kept = { ...F1, id: 'abcdef123456' };
     const added = { ...F3, id: '000000012345' };
@@ -201,6 +212,7 @@ describe('review follow-ups', () => {
     const after = sampleResult([{ ...kept, line: 32 }, added]);
     expect(reviewDelta(before, after)).toEqual({
       previousScore: 2,
+      previousCounts: { P0: 1, P1: 1, P2: 0 },
       added: [added.id],
       remaining: 1,
       notReported: ['src/a.ts:1 Missing guard'],

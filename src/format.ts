@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { OVERLAP, VERIFIED_DUPLICATE } from './duplicates.js';
-import { counts } from './score.js';
+import { counts, priorityCounts } from './score.js';
 import type { Finding, Impact, Result } from './types.js';
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
@@ -21,6 +21,7 @@ export function findingDetail(finding: Finding): string {
   return fix ? `${finding.why} Fix: ${fix}`.trim() : finding.why;
 }
 
+export const NOT_REPORTED = 'not reported again after the change moved';
 const NOTES = 'on syntax and style, not counted in the score';
 
 export interface TextOptions {
@@ -139,8 +140,10 @@ function reason(result: Result): string {
   const findings = result.findings.filter(counts);
   const blocking = findings.filter((finding) => finding.priority !== 'P2').length;
   const incomplete = coverage.failed.length > 0 || coverage.reviewed + coverage.cached < coverage.files;
-  if (blocking > 0)
-    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : ''}`;
+  if (blocking > 0) {
+    const next = result.score === 2 && !incomplete ? '; 3/5 needs no P0 and at most one P1' : '';
+    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : next}`;
+  }
   if (incomplete) return 'capped at 3: the review is incomplete';
   return findings.length >= 2 ? `nothing blocking, ${findings.length} smaller findings` : 'nothing blocking';
 }
@@ -154,7 +157,16 @@ function covered(result: Result): string {
 export function deltaLine(result: Result): string | undefined {
   const delta = result.delta;
   if (!delta) return undefined;
-  return `${delta.previousScore}/5 → ${result.score}/5 · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
+  const before = delta.previousCounts;
+  const after = priorityCounts(result.findings);
+  const difference =
+    before && delta.previousScore === result.score
+      ? (['P0', 'P1', 'P2'] as const)
+          .filter((p) => before[p] !== after[p])
+          .map((p) => ` · ${p} ${before[p]}→${after[p]}`)
+          .join('')
+      : '';
+  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
 }
 
 /** Keep runner names and costs local, not in posted review comments. */
@@ -457,7 +469,9 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
 export function toComment(result: Result, options: CommentOptions = {}): string {
   const verbose = options.verbose ?? false;
   const findings = result.findings.filter((finding) => finding.preference === undefined);
-  const dropped = result.dropped.filter(({ finding }) => finding.preference === undefined);
+  const dropped = result.dropped.filter(
+    ({ finding, reason }) => finding.preference === undefined && reason !== NOT_REPORTED,
+  );
   const parts = commentHeaderAndImpact({ ...result, findings });
   const counted = findings.filter(counts);
   const notes = findings.filter((finding) => !counts(finding));

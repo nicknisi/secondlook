@@ -6,7 +6,7 @@
 
 Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
 
-By default, three independent reviewers check each batch of changes in parallel for correctness, edge cases, and integration problems. secondlook combines their findings, verifies blockers against the code, and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. secondlook verifies blockers against the code and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
@@ -79,7 +79,7 @@ sl threads --pr 42
 
 Bare `sl` reviews the local working tree, including unpushed commits, staged changes, and unstaged tracked edits. It uses the current open PR’s base and context when available, then falls back to `origin/HEAD`, remote or local `main`/`master`, or `HEAD` for working changes only. Use `--base ref` to override. Untracked paths are skipped. `sl --json` and `sl --plain` work without a TTY.
 
-`sl https://github.com/owner/repo/pull/42` reviews the pushed head from any directory. In the TUI, use Space to toggle findings (open logic findings start checked), `i` to preview inline comments, then `y` to confirm or `n` to cancel. Check the displayed `gh` account and target. `s` posts a full summary instead. An explicit `sl post` or `--post` authorizes a headless post. A changed PR head or base requires re-review.
+`sl https://github.com/owner/repo/pull/42` reviews the pushed head from any directory. In the TUI, use Space to toggle findings (open logic findings start checked), `i` to preview inline comments, then `y` to confirm or `n` to cancel. Check the displayed `gh` account and target. `s` posts a full summary instead. An explicit `sl post` or `--post` authorizes a headless post. Personal notes are private by default, including in summaries; select them in the TUI or use `sl post inline --all` to share them. A changed PR head or base requires re-review.
 
 Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
 

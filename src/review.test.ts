@@ -104,6 +104,82 @@ describe('review', () => {
     expect(calls[3]?.prompt).toContain('test gap alone');
   });
 
+  describe('first-pass integration coverage', () => {
+    const file = (name: string) => A.replaceAll('src/a.ts', name);
+    const paths = ['a.ts', 'a.test.ts', 'b.ts', 'b.test.ts'];
+    const diff = paths.map(file).join('');
+    const limit = 340;
+    it.each([false, true])(
+      'reconnects implementations across batches and revisits gaps in one invocation (sweep=%s)',
+      async (sweep) => {
+        const calls: RunRequest[] = [];
+        const host: Host = {
+          tools: [],
+          readBase: async () => undefined,
+          run: async (req) => {
+            calls.push(req);
+            if (req.lens === 'verify')
+              return { text: JSON.stringify({ verdicts: [{ n: 1, keep: true, why: 'wrong producer contract' }] }) };
+            const both = ['a.ts', 'b.ts'].every((p) => req.prompt.includes('+++ b/' + p));
+            const findings =
+              req.lens === 'integration' && both
+                ? [p1('b.ts', 11, 'Consumer misreads the changed value')]
+                : req.lens === 'general' && req.prompt.includes('+++ b/a.ts')
+                  ? [{ ...p1('a.ts', 11, 'do not leak this candidate'), priority: 'P2' }]
+                  : [];
+            return { text: JSON.stringify({ findings }) };
+          },
+        };
+        const result = await review({ diff, head: 'abc', unitChars: limit, sweep }, host);
+        expect(result.findings[0]?.title).toBe('Consumer misreads the changed value');
+        expect(result.score).toBe(3);
+        expect(result.coverage).toMatchObject({ files: 4, reviewed: 4, failed: [] });
+        for (const lens of ['general', 'edge-cases', 'integration']) {
+          const prompts = calls.filter((c) => c.lens === lens).map((c) => c.prompt);
+          expect(prompts).toHaveLength(2);
+          for (const path of paths) expect(prompts.filter((p) => p.includes('+++ b/' + path + '\n'))).toHaveLength(1);
+        }
+        const integration = calls.filter((c) => c.lens === 'integration')[0]!.prompt;
+        expect(integration).toContain('"b.ts":10-12');
+        expect(integration).not.toContain('"a.ts":10-12');
+        expect(integration).not.toContain('do not leak this candidate');
+        expect(calls.at(-1)?.prompt).toContain('+++ b/b.ts');
+        expect(calls).toHaveLength(7);
+        if (!sweep)
+          expect((await review({ diff, head: 'abc', unitChars: limit, prior: result }, host)).usage.runs).toBe(0);
+      },
+    );
+
+    it('holds both affected groups incomplete when their shared integration pass fails', async () => {
+      const host: Host = {
+        tools: [],
+        readBase: async () => undefined,
+        run: async ({ lens, prompt }) => {
+          if (lens === 'integration' && prompt.includes('+++ b/b.ts')) throw Error('offline');
+          return { text: '{"findings":[]}' };
+        },
+      };
+      const result = await review({ diff, head: 'abc', unitChars: limit }, host);
+      expect(result.coverage).toMatchObject({ files: 4, reviewed: 0, failed: [{ lens: 'integration' }] });
+      expect(result.usage.runs).toBe(6);
+      expect(result.score).toBe(3);
+    });
+
+    it('lists untouched ranges of a single large hunk, not just entirely unreported files', async () => {
+      const { host, calls } = fake({ general: { findings: [{ ...p1('src/a.ts', 11), priority: 'P2' }] } });
+      const long = A.replace('+10,3', '+10,163').replace(
+        '+const b = 2;',
+        Array.from({ length: 161 }, (_, i) => '+const b' + i + ' = 2;').join('\n'),
+      );
+      await review({ diff: long, head: 'abc' }, host);
+      const prompt = calls.find((c) => c.lens === 'integration')!.prompt;
+      expect(prompt).toContain('"src/a.ts":90-169');
+      expect(prompt).toContain('"src/a.ts":170-172');
+      expect(prompt).not.toContain('"src/a.ts":10-89');
+      expect(calls).toHaveLength(3);
+    });
+  });
+
   describe('sweep', () => {
     const input = { diff: A + B, head: 'abc', sweep: true };
 
@@ -228,6 +304,26 @@ describe('review', () => {
       expect(mixed.findings).toMatchObject([{ priority: 'P1', title: other.title }]);
       expect(mixed.dropped[0]?.finding.priority).toBe('P2');
       expect(check.calls).toHaveLength(4);
+    });
+
+    it('recognizes a nearby paraphrase that cites an indexed access to the same field', async () => {
+      const why =
+        'An unresolved thread with missing comments is treated as having an empty body instead of aborting the lookup.';
+      const fix = 'Require a readable first comment body on every unresolved thread before posting.';
+      const first = {
+        ...p1('src/a.ts', 11, 'Incomplete thread records permit duplicate posting'),
+        priority: 'P2',
+        fix,
+        why: why + ' Check `comments.nodes`.',
+      };
+      const other = {
+        ...first,
+        line: 12,
+        title: 'Incomplete thread check permits duplicate posting',
+        why: why + ' See `comments.nodes[0].body` in `openMarkers`.',
+      };
+      const { host } = fake({ general: { findings: [first] }, integration: { findings: [other] } });
+      expect((await review(input, host)).findings).toHaveLength(1);
     });
 
     it('does not conflate distinct repairs, identifiers, lines or independent blockers', async () => {
@@ -555,6 +651,108 @@ describe('review', () => {
       expect(result.score).toBe(mode === 'downgrade' ? 3 : 2);
     },
   );
+
+  it.each(['P1', 'P0'] as const)(
+    'combines a verified cross-batch chain with a %s last report regardless of file order',
+    async (priority) => {
+      const paths = ['src/a.ts', 'src/b.ts', 'src/c.ts'];
+      const host: Host = {
+        tools: [],
+        readBase: async () => undefined,
+        run: async (req) => {
+          const i = paths.findIndex((p) => req.prompt.includes('+++ b/' + p));
+          if (req.lens === 'verify')
+            return {
+              text: JSON.stringify({
+                verdicts: [
+                  {
+                    n: 1,
+                    keep: true,
+                    why: 'same failing write',
+                    ...(i > 0 ? { duplicateOfOtherBatch: 'B' + i + '.1' } : {}),
+                  },
+                ],
+              }),
+            };
+          return {
+            text: JSON.stringify({ findings: [{ ...p1(paths[i]!, 11), priority: i === 2 ? priority : 'P1' }] }),
+          };
+        },
+      };
+      const result = await bugs(
+        { diff: paths.map((path) => A.replaceAll('src/a.ts', path)).join(''), unitChars: 1, head: 'abc' },
+        host,
+      );
+      expect(result.findings).toMatchObject([{ priority, path: priority === 'P0' ? 'src/c.ts' : 'src/a.ts' }]);
+      expect(result.dropped).toHaveLength(2);
+      expect(result.score).toBe(priority === 'P0' ? 2 : 3);
+    },
+  );
+
+  it('supplies scoped base guidance, not checkout instructions, to the verifier', async () => {
+    const { host, calls } = fake(
+      { general: { findings: [p1('src/a.ts', 11)] }, verify: { verdicts: [{ n: 1, keep: true, why: 'base policy' }] } },
+      {
+        '.greptile/config.json': JSON.stringify({
+          rules: [{ id: 'scope', severity: 'high', scope: ['src/a.ts'], rule: 'BASE POLICY ONLY' }],
+        }),
+      },
+    );
+    await bugs({ diff: A + B, head: 'abc' }, host);
+    const verify = calls.find((c) => c.lens === 'verify')!.prompt;
+    expect(verify).toContain('BASE POLICY ONLY (applies to: src/a.ts)');
+    expect(verify).toContain('never working-tree replacements');
+  });
+
+  it('does not label a rule as applied if the budget omitted it, including on cache hits', async () => {
+    const rules = Array.from({ length: 6 }, (_, i) => ({ id: 'policy-' + i, rule: 'x'.repeat(7990) }));
+    const { host, calls } = fake({}, { '.greptile/config.json': JSON.stringify({ rules }) });
+    const prior = await bugs({ diff: A, head: 'abc' }, host);
+    const rendered = rules.filter(({ id }) => calls[0]!.prompt.includes('[' + id + ']')).map(({ id }) => id);
+    expect(rendered.length).toBeGreaterThan(0);
+    expect(rendered.length).toBeLessThan(6);
+    expect(prior.appliedRules).toEqual([{ path: 'src/a.ts', ids: rendered }]);
+    const hit = await bugs({ diff: A, head: 'abc', prior }, host);
+    expect(hit.appliedRules).toEqual(prior.appliedRules);
+    expect(hit.usage.runs).toBe(0);
+  });
+
+  it.each([true, false])('requires a verified match to group a distant P2 with a blocker: %s', async (match) => {
+    const first = p1('src/a.ts', 11, 'Different preference scope when posting');
+    const repetition = { ...first, priority: 'P2', line: 101, title: 'Cannot post an explicit-base review' };
+    const { host, calls } = fake({
+      general: { findings: [first] },
+      'edge-cases': { findings: [repetition] },
+      verify: { verdicts: [{ n: 1, keep: true, why: 'same repo identity', ...(match ? { duplicateP2: 1 } : {}) }] },
+    });
+    const result = await review({ diff: A + '@@ -100 +101 @@\n-old\n+new\n', head: 'abc' }, host);
+    expect(calls.at(-1)?.prompt).toContain('Cannot post an explicit-base review');
+    expect(result.findings).toHaveLength(match ? 1 : 2);
+    expect(result.findings[0]?.priority).toBe('P1');
+    expect(result.score).toBe(3);
+    expect(calls).toHaveLength(4);
+  });
+
+  it('checks distinct blockers on the same line in a default review rather than waiting for a rerun', async () => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 11, 'Wrong account')] },
+      integration: { findings: [{ ...p1('src/a.ts', 11, 'Stale target'), why: 'The target moves during lookup.' }] },
+      verify: {
+        verdicts: [
+          { n: 1, keep: true, why: 'actor switched' },
+          { n: 2, keep: true, why: 'head changed' },
+        ],
+      },
+    });
+    const result = await review({ diff: A, head: 'abc' }, host);
+    expect(calls.at(-1)?.prompt).toContain('2. [P1] src/a.ts:11 Stale target');
+    expect(result.coverage.failed).toEqual([]);
+    expect(new Set(result.findings.map((f) => f.id)).size).toBe(2);
+    expect(result.score).toBe(2);
+    const cached = await review({ diff: A, head: 'abc', prior: result }, host);
+    expect(cached.usage.runs).toBe(0);
+    expect(cached.findings).toEqual(result.findings);
+  });
 
   it('combines verified cross-file reports in normal mode without losing the more serious blocker', async () => {
     const { host, calls } = fake({
