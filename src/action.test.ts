@@ -51,7 +51,14 @@ if [ "\${1:-}" = "post" ]; then
   exit 0
 fi
 if [ "\${LAUNCH_FAILED:-}" = true ]; then exit 1; fi
-if [ "$1" = --base ]; then echo '{"head":"${sha}","score":3}' > "$4"; fi
+if [ "$1" = --base ]; then
+  if [ -f "$4" ]; then cp "$4" "${dir}/prior"; fi
+  jq -nc --arg run "\${RUN:-outer}" '{head:"${sha}",score:3,run:$run}' > "$4"
+  if [ "\${OVERLAP:-}" = yes ]; then
+    (cd "${dir}" && OVERLAP=no RUN=inner bash "${script}") || exit 2
+    jq -e '.run == "outer"' "$4" >/dev/null || exit 2
+  fi
+fi
 echo "## Confidence Score: 3/5"
 echo "<sub>Last reviewed commit: \${REVIEWED_HEAD:-${sha}}</sub>"
 echo "args: $*"
@@ -138,6 +145,27 @@ cp '${dir}/review' node_modules/.bin/secondlook
     expect(result.cmdCalls.at(-1)).toContain('token=ghs_workflowtoken');
   });
 
+  it('leaves an existing PR worktree alone and reuses only the saved review', async () => {
+    const state = join(dir, '.cache/secondlook/someone/repo');
+    const stale = join(state, 'pr-7.checkout');
+    git('worktree', 'add', '--quiet', '--detach', stale, sha);
+    await writeFile(join(stale, 'keep'), 'local edits');
+    const before = git('worktree', 'list', '--porcelain');
+    expect(run().status).toBe(0);
+    expect(run().status).toBe(0);
+    expect(await readFile(join(dir, 'prior'), 'utf8')).toBe(await readFile(join(state, 'pr-7.json'), 'utf8'));
+    expect(git('worktree', 'list', '--porcelain')).toBe(before);
+    expect(await readFile(join(stale, 'keep'), 'utf8')).toBe('local edits');
+  });
+
+  it('isolates overlapping runs until each publishes its own result', () => {
+    const { status, stderr, cmdCalls } = run({ OVERLAP: 'yes', POST: 'inline' });
+    expect(status, stderr).toBe(0);
+    const states = cmdCalls.map((call) => call.match(/--state (\S+)/)?.[1]);
+    expect(new Set(states).size).toBe(2);
+    expect(states).toEqual([states[0], states[1], states[1], states[0]]);
+  });
+
   it('posts a first comment that starts with its marker', async () => {
     const { status, calls, posted } = run();
     expect(status).toBe(0);
@@ -146,7 +174,8 @@ cp '${dir}/review' node_modules/.bin/secondlook
     expect(body.startsWith('<!-- secondlook -->\n## Confidence Score: 3/5')).toBe(true);
     expect(body).not.toContain('--quick');
     expect(body).not.toContain('--no-tools');
-    expect(body).toContain(`args: --base ${sha} --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
+    expect(body).toContain(`args: --base ${sha} --state ${dir}/.cache/secondlook/someone/repo/`);
+    expect(body).toContain('/pr-7.json --comment');
   });
 
   it('keeps the workflow token from the review command, and still gives it to gh', async () => {
@@ -306,9 +335,8 @@ cp '${dir}/review' node_modules/.bin/secondlook
     expect(cmdCalls).toHaveLength(2);
     expect(cmdCalls[0]).toContain('--backend anthropic');
     expect(cmdCalls[0]).toContain('token=none gh_token=none');
-    expect(cmdCalls[1]).toContain(
-      `post inline --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --base ${sha} --pr someone/repo#7`,
-    );
+    const state = cmdCalls[0]?.match(/--state (\S+)/)?.[1];
+    expect(cmdCalls[1]).toContain(`post inline --state ${state} --base ${sha} --pr someone/repo#7`);
     expect(cmdCalls[1]).toContain('token=ghs_workflowtoken');
   });
 
@@ -324,8 +352,7 @@ cp '${dir}/review' node_modules/.bin/secondlook
     expect(cmdCalls).toHaveLength(2);
     expect(cmdCalls[0]).toContain('--no-tools');
     expect(cmdCalls[0]).toContain('token=none gh_token=none');
-    for (const call of cmdCalls)
-      expect(call).toContain(`--state ${dir}/.cache/secondlook/someone/repo/no-tools/pr-7.json`);
+    for (const call of cmdCalls) expect(call).toContain(`--state ${dir}/.cache/secondlook/someone/repo/no-tools/`);
     expect(cmdCalls[1]).toContain('post inline');
     expect(cmdCalls[1]).not.toContain('--no-tools');
   });

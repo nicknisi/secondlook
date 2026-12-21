@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inlineMarker, toComment, toInlineBody, toText } from './format.js';
+import { inlineMarker, toComment, toInlineBody, toReviewSummary, toText } from './format.js';
 import type { Finding, Result } from './types.js';
 
 const finding = (over: Partial<Finding> = {}): Finding => ({
@@ -144,6 +144,26 @@ describe('toText', () => {
 });
 
 describe('toComment', () => {
+  it('keeps personal notes and configuration local without hiding repository notes', () => {
+    const note = finding({ type: 'style', preference: 'private-id', title: 'Private suggestion' });
+    const report = result({
+      sources: ['AGENTS.md'],
+      preferences: [{ id: 'private-id', paths: ['private-path'], hash: 'private-hash', error: 'private-error' }],
+      findings: [note, finding({ type: 'style', title: 'Public suggestion' })],
+      dropped: [{ finding: note, reason: 'private-reason' }],
+    });
+    for (const verbose of [false, true]) {
+      for (const body of [
+        toComment(report, { verbose }),
+        toReviewSummary(report, 0, 0, report.findings, { verbose }),
+      ]) {
+        expect(body).not.toMatch(/private/i);
+        expect(body).toContain('Public suggestion');
+      }
+    }
+    expect(toText(report)).toContain('Private suggestion');
+  });
+
   it('gives score readers the score and the commit', () => {
     const body = toComment(
       result({ score: 4, findings: [finding({ priority: 'P2' }), finding({ priority: 'P2', line: 30 })] }),

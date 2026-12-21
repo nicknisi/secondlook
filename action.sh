@@ -7,12 +7,17 @@ set -euo pipefail
 state="${STATE_DIR:-$HOME/.cache/secondlook}/$GITHUB_REPOSITORY"
 body="$(mktemp)"
 checkout=''
+scratch=''
 install_dir=''
 trap '
   rm -f "$body"
   if [ -n "$install_dir" ]; then rm -rf -- "$install_dir"; fi
   if [ -n "$checkout" ]; then
     git -C "$workspace" worktree remove --force "$checkout" || true
+  fi
+  if [ -n "$scratch" ]; then
+    rm -f -- "$scratch/pr-$PR.json"
+    rmdir -- "$scratch" || true
   fi
 ' EXIT
 
@@ -106,12 +111,16 @@ case "${SOURCE:-review}" in
     resolve_command
     mkdir -p "$state"
     state=$(cd "$state" && pwd)
-    # A stable path keeps the CLI cache usable. Never reset or clean the caller's checkout.
+    # Snapshot the cache on its own filesystem. Never reuse another run's worktree or mutable result.
     workspace=$PWD
-    git worktree add --quiet --detach "$state/pr-$PR.checkout" "$PR_HEAD" || exit 2
-    checkout="$state/pr-$PR.checkout"
+    scratch=$(mktemp -d "$state/.pr-$PR.XXXXXXXX") || exit 2
+    cache="$state/pr-$PR.json"
+    result="$scratch/pr-$PR.json"
+    if [ -f "$cache" ]; then cp "$cache" "$result"; fi
+    git worktree add --quiet --detach "$scratch/checkout" "$PR_HEAD" || exit 2
+    checkout="$scratch/checkout"
     cd "$checkout"
-    args=(--base "$BASE" --state "$state/pr-$PR.json" --comment)
+    args=(--base "$BASE" --state "$result" --comment)
     [ "${NO_TOOLS:-false}" != true ] || args+=(--no-tools)
     [ -z "${BACKEND:-}" ] || args+=(--backend "$BACKEND")
     [ -z "${MODEL:-}" ] || args+=(--model "$MODEL")
@@ -135,7 +144,7 @@ case "${SOURCE:-review}" in
     [ "$status" -le 1 ] || exit "$status"
     # Exit 1 can also mean the launcher failed. Never post a previous run's state in that case.
     if ! score=$(jq -er --arg head "$PR_HEAD" --argjson min "${MIN_SCORE:-0}" --argjson status "$status" \
-      'select(.head == $head and ((.score < $min) == ($status == 1))) | .score' "$state/pr-$PR.json") ||
+      'select(.head == $head and ((.score < $min) == ($status == 1))) | .score' "$result") ||
        ! grep -Fxq "## Confidence Score: $score/5" "$body"; then
       echo 'Review did not produce a matching result.' >&2
       exit 2
@@ -164,7 +173,8 @@ esac
 if [ "$post" = "inline" ]; then
   check_target
   # Zero model calls here: posts deduplicated inline hunk comments from the saved Result JSON using the workflow token.
-  "${launcher[@]}" post inline --state "$state/pr-$PR.json" --base "$BASE" --pr "$GITHUB_REPOSITORY#$PR"
+  "${launcher[@]}" post inline --state "$result" --base "$BASE" --pr "$GITHUB_REPOSITORY#$PR"
+  mv -f "$result" "$cache"
   exit "$status"
 fi
 
@@ -182,4 +192,6 @@ if [ -n "$id" ]; then
 else
   gh api -X POST "$comments" -F body=@"$body" > /dev/null
 fi
+# Atomic replacement only after successful publication, including low scores.
+if [ -n "$scratch" ]; then mv -f "$result" "$cache"; fi
 exit "$status"

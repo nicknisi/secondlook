@@ -456,12 +456,14 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
  */
 export function toComment(result: Result, options: CommentOptions = {}): string {
   const verbose = options.verbose ?? false;
-  const parts = commentHeaderAndImpact(result);
-  const counted = result.findings.filter(counts);
-  const notes = result.findings.filter((finding) => !counts(finding));
+  const findings = result.findings.filter((finding) => finding.preference === undefined);
+  const dropped = result.dropped.filter(({ finding }) => finding.preference === undefined);
+  const parts = commentHeaderAndImpact({ ...result, findings });
+  const counted = findings.filter(counts);
+  const notes = findings.filter((finding) => !counts(finding));
   if (counted.length === 0) parts.push('No findings.');
   else parts.push(findingsTable(counted, verbose));
-  parts.push(...commentFooter(result, notes));
+  parts.push(...commentFooter({ ...result, dropped }, notes));
   return parts.join('\n\n');
 }
 
@@ -474,7 +476,7 @@ export function toReviewSummary(
   inlinePosted: number,
   skippedDuplicates: number,
   fallback: readonly Finding[],
-  options: CommentOptions = {},
+  options: CommentOptions & { includePreferences?: boolean } = {},
 ): string {
   const verbose = options.verbose ?? false;
   const parts = commentHeaderAndImpact(result);
@@ -482,8 +484,11 @@ export function toReviewSummary(
   if (inlinePosted > 0) notes.push(`Posted ${plural(inlinePosted, 'inline comment')}.`);
   if (skippedDuplicates > 0) notes.push(`Skipped ${plural(skippedDuplicates, 'already-open thread')}.`);
   if (notes.length > 0) parts.push(notes.join(' '));
-  const fallbackCounted = fallback.filter(counts);
-  const fallbackNotes = fallback.filter((finding) => !counts(finding));
+  const visible = options.includePreferences
+    ? fallback
+    : fallback.filter((finding) => finding.preference === undefined);
+  const fallbackCounted = visible.filter(counts);
+  const fallbackNotes = visible.filter((finding) => !counts(finding));
   if (fallbackCounted.length > 0) parts.push(findingsTable(fallbackCounted, verbose));
   else if (inlinePosted === 0 && skippedDuplicates === 0 && fallbackNotes.length === 0) parts.push('No findings.');
   // An inline selection is not approval to publish other, discarded reports.

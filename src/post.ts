@@ -138,8 +138,11 @@ async function openMarkers(pr: PrTarget, gh: GhRunner): Promise<Set<string>> {
     const threads = reply.data?.repository?.pullRequest?.reviewThreads;
     if (!Array.isArray(threads?.nodes)) throw new Error('Could not check existing PR threads; not posting.');
     for (const thread of threads.nodes) {
+      if (typeof thread?.isResolved !== 'boolean') throw new Error('Invalid thread resolution; not posting.');
       if (thread.isResolved) continue;
-      const body = thread.comments?.nodes?.[0]?.body ?? '';
+      const comments = thread.comments?.nodes;
+      const body = Array.isArray(comments) ? comments[0]?.body : undefined;
+      if (typeof body !== 'string' || !body.trim()) throw new Error('Missing thread comment body; not posting.');
       for (const match of body.matchAll(MARKER_RE)) found.add(match[0]);
     }
     if (typeof threads.pageInfo?.hasNextPage !== 'boolean') throw new Error('Incomplete thread list; not posting.');
@@ -163,7 +166,7 @@ export async function postInline(
   options: { verbose?: boolean; findings?: readonly Finding[]; beforeWrite?: () => Promise<void> } = {},
 ): Promise<PostResult> {
   const byPath = new Map(parseDiff(diff).map((file) => [file.path, file]));
-  const selected = options.findings ?? result.findings;
+  const selected = options.findings ?? result.findings.filter((finding) => finding.preference === undefined);
   const existing = selected.length > 0 ? await openMarkers(pr, gh) : new Set<string>();
 
   const comments: { path: string; line: number; side: 'RIGHT'; body: string }[] = [];
@@ -190,7 +193,11 @@ export async function postInline(
     }
   }
 
-  const body = `${STICKY_MARKER}\n${toReviewSummary(result, comments.length, skipped, fallback, { verbose: Boolean(options.verbose) })}`;
+  const summary = toReviewSummary(result, comments.length, skipped, fallback, {
+    verbose: Boolean(options.verbose),
+    includePreferences: options.findings !== undefined,
+  });
+  const body = `${STICKY_MARKER}\n${summary}`;
   const payload = JSON.stringify({
     commit_id: result.head,
     event: 'COMMENT',

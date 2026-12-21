@@ -19,7 +19,7 @@ Each state file stores:
 
 ### Triage behavior across re-runs
 
-- **`dismissed`** persists across re-runs if the finding is still reported.
+- **`dismissed`** persists across re-runs if the finding is still reported. A replacement PR on the same branch starts with fresh triage and posting history.
 - **`addressed`** resets back to **`open`** if the re-run still flags the same finding (meaning the fix did not fully resolve it).
 - **`posted`** fingerprints persist for still-present findings so you can see what is already on GitHub.
 
@@ -34,7 +34,7 @@ secondlook review --state .secondlook-state.json
 secondlook post inline --state .secondlook-state.json --base origin/main --pr owner/repo#42
 ```
 
-`--state <file>` uses the explicit file for cache lookup. The saved v1 result includes a `secondlookCacheKey` for the target and review settings. Older files can still be posted but are not reused for a new run without that key. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
+`--state <file>` uses the explicit file for cache lookup. The saved v1 result includes a `secondlookCacheKey` for the target and review settings. Old files without that key cannot be reused. Posting requires a verifiable PR head and exact base tip. The Action uses a unique checkout for each run and keys its cache by repository and PR, not the disposable path. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
 
 ## What the per-file hash covers
 

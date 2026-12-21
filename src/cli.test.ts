@@ -122,15 +122,167 @@ describe('publication identity and selection', () => {
       configPath: join(dir, 'config.json'),
       stateStore: async () => store,
       git: async (args) => {
+        if (args[0] === 'worktree') return '';
         if (args[0] === 'remote')
           return 'origin\tgit@github.com:one/jobs.git (fetch)\nother\tgit@github.com:two/jobs.git (fetch)\n';
         if (args[0] === 'rev-parse' && args[1] === '--verify' && args[2] !== 'HEAD^{commit}')
-          return args[2] === 'release^{commit}' ? BASE : current.baseRefOid;
+          return args[2] === 'release^{commit}' ? BASE : args[2]!.split('^')[0]!;
         return baseGit(args);
       },
     };
     return { deps, store, current, posts, run };
   }
+
+  it('checks automatic status against the live PR without fetching and reports unknown offline', async () => {
+    const { deps, current, run } = await setup();
+    await main(['--plain'], deps);
+    const status = async () => {
+      await main(['status', '--json'], deps);
+      return JSON.parse(run.out.at(-1)!);
+    };
+    expect(await status()).toMatchObject({ stale: false });
+    current.baseRefOid = 'd'.repeat(40);
+    expect(await status()).toMatchObject({ stale: true });
+    current.baseRefOid = BASE;
+    current.number++;
+    expect(await status()).toMatchObject({ stale: true });
+    deps.gh = async () => {
+      throw new Error('offline');
+    };
+    expect(await status()).toMatchObject({ exists: true, stale: null, stalenessError: expect.any(String) });
+    expect(run.git.some((args) => args[0] === 'fetch')).toBe(false);
+  });
+
+  const configure = (deps: Deps) =>
+    writeFile(
+      deps.configPath!,
+      JSON.stringify({
+        backend: 'pi',
+        model: 'test/model',
+        preferences: [{ project: 'one/jobs', id: 'units', instruction: 'SYNTHETIC NOTE' }],
+      }),
+    );
+  const retry = { fresh: false, onProgress: () => {} };
+
+  it.each([true, false])(
+    'plans explicit-base preferences for the associated remote (immediate: %s)',
+    async (immediate) => {
+      const { deps, store, posts } = await setup();
+      await configure(deps);
+      await main(['--base', 'release', immediate ? '--inline' : '--plain'], deps);
+      const state = (await store.load(branchStateKey('HEAD', 'release')))!;
+      expect(state.result.preferences).toMatchObject([{ id: 'units' }]);
+      expect(state.result.scope?.pr).toBe('one/jobs#7');
+      if (!immediate) await main(['post', 'inline'], deps);
+      expect(posts).toHaveLength(1);
+    },
+  );
+
+  it.each(['inline', 'summary'] as const)('rechecks the confirmed actor after %s discovery', async (mode) => {
+    const { deps, posts } = await setup();
+    let discovered = false;
+    const gh = deps.gh;
+    await main([], {
+      ...deps,
+      gh: async (...args) => {
+        if (args[0][1] === 'graphql' || args[0].includes('--paginate')) discovered = true;
+        if (discovered && args[0][1] === 'user') return 'other';
+        return gh(...args);
+      },
+      tui: async (opts) => {
+        const first = await opts.onReview!(retry);
+        expect(first.postAs).toBe('me');
+        await expect(opts.onPost!(mode, first.state!.result.findings, first.state!)).rejects.toThrow('account changed');
+        return first;
+      },
+    });
+    expect(posts).toEqual([]);
+  });
+
+  it.each(['automatic', 'explicit base', 'explicit PR'])(
+    'reloads preferences and saved triage on %s retry',
+    async (kind) => {
+      const { deps, store } = await setup();
+      const args = kind === 'automatic' ? [] : kind === 'explicit base' ? ['--base', 'release'] : ['one/jobs#7'];
+      await main(args, {
+        ...deps,
+        tui: async (opts) => {
+          const first = (await opts.onReview!(retry)).state!;
+          const key =
+            kind === 'explicit PR' ? prStateKey('one/jobs', '7') : branchStateKey('HEAD', first.target.baseRef!);
+          const triage = { [first.result.findings[0]!.id!]: 'dismissed' as const };
+          await store.save(key, { ...first, triage });
+          await configure(deps);
+          const second = await opts.onReview!(retry);
+          expect(second.state?.result.preferences).toMatchObject([{ id: 'units' }]);
+          expect(second.state?.triage).toEqual(triage);
+          return second;
+        },
+      });
+    },
+  );
+
+  it('never saves a switched branch under the original explicit-base key, even after retry failure', async () => {
+    const { deps, store } = await setup();
+    let branch = 'first';
+    await main(['--base', 'release'], {
+      ...deps,
+      currentBranch: async () => branch,
+      tui: async (opts) => {
+        const first = await opts.onReview!(retry);
+        branch = 'second';
+        await expect(opts.onReview!(retry)).rejects.toThrow(/branch changed/i);
+        await opts.onSaveState!(first.state!);
+        expect(await store.load(branchStateKey('second', 'release'))).toBeUndefined();
+        branch = 'first';
+        const second = await opts.onReview!(retry);
+        expect(second.state?.target.label).toBe('first');
+        return second;
+      },
+    });
+    expect((await store.load(branchStateKey('first', 'release')))?.target.label).toBe('first');
+    expect(await store.load(branchStateKey('second', 'release'))).toBeUndefined();
+  });
+
+  it('does not resume a previous PR on the same branch and base in the TUI', async () => {
+    const { deps, current } = await setup();
+    await main(['--inline'], deps);
+    current.number++;
+    await main(['--branch'], {
+      ...deps,
+      tui: async (opts) => {
+        expect(opts.initialState).toBeUndefined();
+        const next = await opts.onReview!(retry);
+        expect(next.prLabel).toBe('one/jobs#8');
+        expect(next.state?.posted).toEqual([]);
+        return next;
+      },
+    });
+  });
+
+  it('does not carry triage or publication history to a replacement PR', async () => {
+    const { deps, current, store } = await setup();
+    await main(['--inline'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const state = (await store.load(key))!;
+    await store.save(key, { ...state, triage: { [state.posted[0]!]: 'dismissed' } });
+    current.number++;
+    await main(['--plain'], deps);
+    const next = await store.load(key);
+    expect(next).toMatchObject({ triage: {}, posted: [], target: { pr: { number: '8' } } });
+    expect(next?.triage).toEqual({});
+    expect(next?.lastPost).toBeUndefined();
+  });
+
+  it('refuses immediate inline posting when all scored findings remain dismissed', async () => {
+    const { deps, store, posts } = await setup();
+    await main(['--plain'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const state = (await store.load(key))!;
+    await store.save(key, { ...state, triage: { [state.result.findings[0]!.id!]: 'dismissed' } });
+    await expect(main(['--inline'], deps)).rejects.toThrow('no open findings');
+    expect(posts).toEqual([]);
+  });
 
   it('refuses a base-only advance even when the merge base is unchanged', async () => {
     const { deps, current, posts } = await setup();
@@ -296,7 +448,7 @@ describe('main', () => {
   it('reviews what is on disk against the merge base, defaulting to logic only and medium thinking', async () => {
     const { deps, sessions, out, git } = fake();
     expect(await main([], deps)).toBe(0);
-    expect(git).toContainEqual(['rev-parse', '--verify', 'origin/HEAD^{commit}']);
+    expect(git).toContainEqual(['rev-parse', '--verify', 'refs/remotes/origin/HEAD^{commit}']);
     expect(git).toContainEqual(['merge-base', BASE, HEAD]);
     // No head in the range: the sessions read files from disk, so the diff is of the working tree.
     expect(git.find((args) => args.includes('diff'))?.at(-1)).toBe(BASE);
@@ -2071,6 +2223,46 @@ describe('PR entry routes against the explicit URL', () => {
 });
 
 describe.skipIf(process.platform === 'win32')('realDeps', () => {
+  it('uses the branch, not a colliding tag, for automatic review and saved followups', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-tags-'));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    const commit = () => {
+      git('add', '.');
+      git(
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'change',
+      );
+    };
+    await writeFile(join(dir, 'a.ts'), 'old\n');
+    commit();
+    const base = git('rev-parse', 'HEAD');
+    git('checkout', '-qb', 'feature');
+    await writeFile(join(dir, 'a.ts'), 'new\n');
+    commit();
+    git('tag', 'main');
+    git('tag', 'origin/main');
+    const real = realDeps(dir);
+    const run = fake({ cwd: dir });
+    const deps = { ...run.deps, git: real.git, currentBranch: real.currentBranch!, stateStore: real.stateStore! };
+    await main(['--plain'], deps);
+    await main(['status', '--json'], deps);
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({
+      exists: true,
+      stale: false,
+      target: { baseRef: 'main', base },
+    });
+    await main(['--plain'], deps);
+    expect(run.sessions).toHaveLength(3);
+  });
+
   it('gets the whole change with a/ b/ paths, whatever the git config says about diffs', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     const git = (...args: string[]): string => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });

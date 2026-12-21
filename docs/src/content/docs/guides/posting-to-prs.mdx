@@ -20,13 +20,13 @@ sl post
 sl post inline
 sl findings owner/repo#42
 sl post inline owner/repo#42 --select 1,3  # or use the displayed finding IDs
-sl post --inline --all   # also include syntax and style notes
+sl post --inline --all   # also publish syntax, style, and personal preference notes
 
 # Or post from a raw v1 Result JSON file (used by CI / GitHub Actions)
 sl post inline --state pr-42.json --base origin/main --pr owner/repo#42
 ```
 
-Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Open logic findings start checked. Toggle with Space, check the GitHub account and destination, then press `y` to confirm or `n` to cancel. The inline review includes the score but no unchecked finding text. `s` instead publishes the full report. `--post` and `sl post` are explicit approvals, not dry runs. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
+Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Open logic findings start checked. Toggle with Space, check the GitHub account and destination, then press `y` to confirm or `n` to cancel. The inline review includes the score but no unchecked finding text. `s` instead publishes the summary, including repository notes but excluding personal preference notes. `--post` and `sl post` are explicit approvals, not dry runs. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
 
 ## Sticky summary comments (`--post`)
 
@@ -35,6 +35,8 @@ secondlook --pr 42 --post
 # equivalent:
 secondlook --pr 42 --post summary
 ```
+
+Sticky summaries and `--comment` Markdown omit personal preference notes and settings, even with `--verbose`. If you explicitly select a preference note for inline posting, its text is public, including in the review body if the line cannot take an inline comment.
 
 Summary posting looks for the latest issue comment on the PR authored by your authenticated `gh` user that starts with `<!-- secondlook -->`:
 
@@ -56,7 +58,7 @@ secondlook --pr 42 --post inline
 Inline posting submits a single GitHub PR review (`event: "COMMENT"`) pinned to `result.head`:
 
 - **Strict hunk matching:** Findings whose line sits strictly inside a diff hunk on `side: "RIGHT"` are posted as inline review threads.
-- **Automatic deduplication:** Every inline comment includes a hidden `<!-- secondlook:<hash> -->` fingerprint derived from the finding's path, line, and title. Before posting, secondlook queries unresolved review threads via GraphQL and skips any finding that already has an open thread with the same fingerprint.
+- **Automatic deduplication:** Every inline comment includes a hidden `<!-- secondlook:<hash> -->` fingerprint derived from the finding's path, line, and title. Before posting, secondlook queries unresolved review threads via GraphQL and skips any finding that already has an open thread with the same fingerprint. If GitHub returns an incomplete thread list, an invalid resolution flag, or an unreadable first comment on an unresolved thread, secondlook stops without submitting the review.
 - **Out-of-hunk fallback:** Findings anchored within +/-10 lines of a hunk (or on deleted files) cannot be attached to a `RIGHT`-side diff line by GitHub's API. secondlook folds them into the review's summary body so GitHub never rejects the batch with a `422`.
 
 <PrCommentMock mode="inline" />

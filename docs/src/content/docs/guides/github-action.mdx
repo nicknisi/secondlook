@@ -89,7 +89,9 @@ jobs:
           min-score: 5
 ```
 
-Keep `state-dir` outside the repository. The Action uses a per-PR worktree there and removes it on exit. If you override `command`, use an installed command or an absolute path: it runs in that worktree.
+Keep `state-dir` outside the repository. Each run creates its own temporary worktree and copy of the PR's cached review there. After posting, it atomically replaces `pr-<number>.json`. On exit it removes only its own scratch files and worktree. A checkout left behind by an interrupted run won't block the next run. If you override `command`, use an installed command or an absolute path: it runs in that worktree.
+
+The Action doesn't publish personal preference notes or preference settings. Treat cached review JSON as private: it can include both notes and preference metadata.
 
 <PrCommentMock mode="summary" author="github-actions[bot]" />
 

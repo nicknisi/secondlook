@@ -92,6 +92,57 @@ describe('postSummary', () => {
 });
 
 describe('postInline', () => {
+  const page = (nodes: unknown[]) => {
+    const reviewThreads = { nodes, pageInfo: { hasNextPage: false } };
+    return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads } } } });
+  };
+
+  it.each([
+    null,
+    {},
+    { isResolved: 'false' },
+    { isResolved: null, comments: { nodes: [{ body: 'ok' }] } },
+    { isResolved: false },
+    { isResolved: false, comments: { nodes: [] } },
+    { isResolved: false, comments: { nodes: { 0: { body: 'ok' } } } },
+    { isResolved: false, comments: { nodes: [null] } },
+    { isResolved: false, comments: { nodes: [{}] } },
+    { isResolved: false, comments: { nodes: [{ body: null }] } },
+    { isResolved: false, comments: { nodes: [{ body: 42 }] } },
+    { isResolved: false, comments: { nodes: [{ body: '  ' }] } },
+  ])('refuses a malformed thread %j before writing', async (thread) => {
+    let writes = 0;
+    const gh: GhRunner = async (args) => {
+      if (args[1] === 'graphql') return page([thread]);
+      writes++;
+      return '{}';
+    };
+    await expect(postInline({ repo: 'o/r', number: '42' }, result(), DIFF, gh)).rejects.toThrow(/thread/i);
+    expect(writes).toBe(0);
+  });
+
+  it('accepts an empty thread list and only publishes explicitly chosen preference notes', async () => {
+    const note = finding({ type: 'style', preference: 'private-id', title: 'Personal note' });
+    const outside = { ...note, line: 20, title: 'Personal fallback' };
+    const report = result([finding(), note, outside]);
+    report.sources = ['AGENTS.md'];
+    report.preferences = [{ id: 'private-id', paths: ['private-path'], hash: 'private-hash' }];
+    const payloads: string[] = [];
+    const gh: GhRunner = async (args, stdin) => {
+      if (args[1] === 'graphql') return page([]);
+      payloads.push(stdin ?? '');
+      return '{}';
+    };
+    const pr = { repo: 'o/r', number: '42' };
+    await postInline(pr, report, DIFF, gh);
+    await postInline(pr, report, DIFF, gh, { findings: [note, outside] });
+    expect(payloads[0]).toContain('Missing guard');
+    expect(payloads[0]).not.toMatch(/Personal|private-/);
+    expect(payloads[1]).toContain('Personal note');
+    expect(payloads[1]).toContain('Personal fallback');
+    expect(payloads[1]).not.toContain('private-');
+  });
+
   it.each([undefined, {}, { hasNextPage: null }, { hasNextPage: 'false' }, { hasNextPage: true }])(
     'refuses an incomplete thread page %j',
     async (pageInfo) => {
