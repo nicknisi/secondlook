@@ -43,6 +43,7 @@ export interface ReviewSavedOptions {
   explicitRunner?: boolean;
   thinking?: string;
   noTools?: boolean;
+  noPreferences?: boolean;
 }
 
 export interface ReviewState {

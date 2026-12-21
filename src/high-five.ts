@@ -1,0 +1,318 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { main, type Deps } from './cli.js';
+import { readDefaults } from './config.js';
+import { diffSnippet, parseDiff } from './diff.js';
+import { ruleLine, scopeLine } from './format.js';
+import { counts } from './score.js';
+import { diffHashOf, orderedFindings, type ReviewState } from './state.js';
+import type { Finding, Result } from './types.js';
+
+interface Controls {
+  ready(): boolean;
+  status(text: string): void;
+  confirm(message: string): Promise<boolean>;
+  propose(system: string, data: string): Promise<string>;
+}
+
+const clean = (s: string) => s.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 300);
+const run = promisify(execFile);
+
+// Keep the CLI's exact comparison and settings without reading or replacing the user's saved review.
+async function review(base: string, deps: Deps) {
+  let result: Result | undefined;
+  let saved: ReviewState | undefined;
+  const code = await main(['review', '--fresh', '--json', ...(base ? ['--base', base] : [])], {
+    ...deps,
+    gh: async (args, stdin, cwd) => {
+      if (args[0] !== 'pr' || args[1] !== 'view') throw new Error('Local reviews only');
+      return deps.gh(args, stdin, cwd);
+    },
+    stateStore: async () => ({
+      load: async () => undefined,
+      save: async (_, state) => {
+        saved = state;
+      },
+    }),
+    onResult: (value) => {
+      result = value;
+    },
+  });
+  if (code || !result || !saved || saved.target.kind !== 'branch') throw new Error('No current local review');
+  return { result, saved };
+}
+
+function candidate(finding: Finding, original: string, reply: string) {
+  const lines = original.split('\n');
+  const before = lines[finding.line - 1];
+  const after: unknown = JSON.parse(reply)?.line;
+  // Only replace a side-effect-free expression, never statements, calls, comments or directives.
+  const expression =
+    /^([\w .,:()={]*?(?:\breturn |=> ))([\w.]+(?: (?:[+*/%-]|[<>]=?|[!=]==|&&|\|\||\?\?) [\w.]+)?)(;?(?: })?)$/;
+  const from = before?.match(expression);
+  const to = typeof after === 'string' ? after.match(expression) : null;
+  if (
+    !from ||
+    !to ||
+    typeof after !== 'string' ||
+    before === after ||
+    after.length > 240 ||
+    from[1] !== to[1] ||
+    from[3] !== to[3] ||
+    /[\r\n]/.test(after)
+  )
+    throw new Error('Unsafe or unchanged proposal');
+  lines[finding.line - 1] = after;
+  return { before, after, updated: lines.join('\n') };
+}
+
+function regular(path: string) {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.nlink !== 1 || realpathSync(path) !== path) throw new Error('Unsafe file or link');
+  return stat;
+}
+
+type Suite = 'node --test' | 'vitest run';
+
+function testSuite(packageJson: string): Suite {
+  const { scripts } = JSON.parse(packageJson);
+  if (!scripts) return 'node --test';
+  if (scripts.pretest || scripts.posttest || !['node --test', 'vitest run'].includes(scripts.test))
+    throw new Error('Unsupported test scripts; run project checks manually');
+  return scripts.test;
+}
+
+// Only run a fixed test command, never package hooks or model-supplied commands.
+async function checks(
+  root: string,
+  tracked: string[],
+  suite: Suite,
+  signal?: AbortSignal,
+  patch?: { path: string; updated: string },
+) {
+  const cwd = await mkdtemp(join(tmpdir(), 'high-five-'));
+  try {
+    for (const name of tracked) {
+      signal?.throwIfAborted();
+      if (name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.git'))
+        throw new Error('Invalid tracked path');
+      const source = join(root, name);
+      try {
+        regular(source);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      const destination = join(cwd, name);
+      await mkdir(dirname(destination), { recursive: true });
+      await writeFile(destination, patch?.path === name ? patch.updated : await readFile(source));
+    }
+    const vitest = suite === 'vitest run';
+    if (vitest) await symlink(join(root, 'node_modules'), join(cwd, 'node_modules'), 'dir');
+    const reportPath = join(cwd, randomUUID() + '.json');
+    const args = vitest
+      ? ['node_modules/vitest/vitest.mjs', 'run', '--reporter=json', '--outputFile=' + reportPath, '--no-cache']
+      : ['--permission', '--allow-fs-read=.', '--test', '--test-isolation=none', '--test-reporter=tap'];
+    let stdout: string;
+    let nonzero = false;
+    try {
+      ({ stdout } = await run(process.execPath, args, {
+        cwd,
+        env: vitest ? { HOME: cwd, PATH: process.env['PATH'], CI: '1' } : {},
+        signal,
+        timeout: 90000,
+        killSignal: 'SIGKILL',
+        maxBuffer: 1 << 24,
+      }));
+    } catch (error) {
+      const failure = error as { code?: number; stdout?: string };
+      if (patch || failure.code !== 1 || (!vitest && !failure.stdout)) throw new Error(`${suite} failed or timed out`);
+      stdout = failure.stdout ?? '';
+      nonzero = true;
+    }
+    const report = vitest ? JSON.parse(await readFile(reportPath, 'utf8')) : undefined;
+    const total = Number(report?.numTotalTests ?? /^# tests (\d+)$/m.exec(stdout)?.[1]);
+    const passed = Number(report?.numPassedTests ?? /^# pass (\d+)$/m.exec(stdout)?.[1]);
+    const failed = Number(report?.numFailedTests ?? /^# fail (\d+)$/m.exec(stdout)?.[1]);
+    if (
+      !total ||
+      total !== passed + failed ||
+      nonzero !== failed > 0 ||
+      report?.numPendingTests ||
+      report?.numTodoTests
+    )
+      throw new Error(`${suite} empty, skipped or incomplete`);
+    return { total, failed, summary: `${suite}: ${passed} passed, ${failed} failed` };
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+}
+
+function apply(path: string, original: string, updated: string) {
+  const temp = `${path}.${randomUUID()}`;
+  writeFileSync(temp, updated, { flag: 'wx', mode: regular(path).mode });
+  try {
+    regular(path);
+    if (!readFileSync(path).equals(Buffer.from(original))) throw new Error('File changed before apply');
+    renameSync(temp, path);
+  } catch (error) {
+    unlinkSync(temp);
+    throw error;
+  }
+}
+
+export async function highFive(base: string, deps: Deps, ui: Controls): Promise<string> {
+  const log = ['/high-five · local tracked changes only'];
+  let tests = 0;
+  let suite: Suite = 'node --test';
+  try {
+    if (base && (!/^[\w][\w./~-]*$/.test(base) || /^\d+$/.test(base)))
+      throw new Error('Usage: /high-five [local-base-ref]');
+    const ready = () => {
+      if (!ui.ready()) throw new Error('Requires an idle, trusted interactive Pi session');
+    };
+    ready();
+    const git = (...args: string[]) => deps.git(args);
+    const root = realpathSync((await git('rev-parse', '--show-toplevel')).trim());
+    if (root !== realpathSync(deps.cwd)) throw new Error('Run from the repository root');
+    const tracked = (await git('ls-files', '-z')).split('\0').filter(Boolean);
+    const untracked = (await git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
+    if (untracked.length) log.push(`Skipped untracked: ${untracked.map(clean).join(', ')}`);
+    const identity = async () =>
+      JSON.stringify([
+        await git('rev-parse', 'HEAD'),
+        await git('ls-files', '--stage', '-z'),
+        await readDefaults(deps.configPath),
+      ]);
+    let mergeBase: string | undefined;
+    let resolvedBase = base;
+    const initial = await identity();
+    const snapshot = async () => {
+      if ((await identity()) !== initial) throw new Error('HEAD, index or settings changed');
+      if (mergeBase && (!resolvedBase || (await git('merge-base', resolvedBase, 'HEAD')).trim() !== mergeBase))
+        throw new Error('Base changed');
+      return diffHashOf(await git('diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'));
+    };
+    let expected = await snapshot();
+    const unchanged = async () => {
+      if ((await snapshot()) !== expected) throw new Error('Working tree changed');
+      ready();
+    };
+    const seen = new Set([expected]);
+    let basis: string | undefined;
+    let previous: Result | undefined;
+    for (let round = 1; round <= 5; round++) {
+      ui.status(`/high-five · review ${round}/5`);
+      const { result, saved } = await review(base, deps);
+      const { score, findings, coverage, files } = result;
+      const current = JSON.stringify([saved.target, saved.options, result.tools]);
+      if (basis && basis !== current) throw new Error('Review basis or settings changed');
+      basis = current;
+      resolvedBase = saved.target.baseRef ?? base;
+      mergeBase = saved.target.base;
+      await unchanged();
+      if (round === 1) log.push(scopeLine(result), ruleLine(result));
+      const changed = parseDiff(saved.diff);
+      const skipped = changed.filter((f) => !files.some((file) => file.path === f.path));
+      if (skipped.length) log.push(`Not reviewed: ${skipped.map((f) => clean(f.path)).join(', ')}`);
+      if (
+        !coverage.files ||
+        coverage.cached ||
+        coverage.failed.length ||
+        coverage.reviewed !== coverage.files ||
+        files.length !== coverage.files ||
+        skipped.length
+      )
+        throw new Error('Incomplete review');
+      log.push(
+        `Review ${round}: ${score}/5 · ${findings.length} finding${findings.length === 1 ? '' : 's'} · ${coverage.reviewed} fresh file${coverage.reviewed === 1 ? '' : 's'}`,
+      );
+      const ordered = orderedFindings(findings);
+      const finding = ordered.find(counts);
+      for (const item of ordered) log.push(clean(`${item.priority} ${item.path}:${item.line} ${item.title}`));
+      const done = score === 5 && !findings.length;
+      if (!done && round === 5) throw new Error('Five-review limit reached');
+      if (
+        previous &&
+        (score < previous.score || (score === previous.score && findings.length >= previous.findings.length))
+      )
+        throw new Error('No review progress');
+      const file = changed.find((f) => f.path === finding?.path);
+      const added =
+        file && finding
+          ? diffSnippet(file, finding.line, 0).find((row) => row.isTarget && row.kind === 'add')
+          : undefined;
+      if (
+        !done &&
+        (!finding ||
+          !added ||
+          !tracked.includes(finding.path) ||
+          !/^(?:(?:src|lib)\/(?:[\w-]+\/)*)?[\w-]+\.[cm]?[jt]s$/.test(finding.path) ||
+          /test|spec|config|check|lint|setup|build|fixture|review/i.test(finding.path))
+      )
+        throw new Error('No safe changed source line');
+      if (!tests) {
+        if (tracked.includes('package.json')) {
+          suite = testSuite(await git('cat-file', 'blob', mergeBase + ':package.json'));
+          if (suite !== testSuite(await readFile(join(root, 'package.json'), 'utf8')))
+            throw new Error('Test command changed');
+        }
+        const runner =
+          suite === 'vitest run'
+            ? 'vitest run using installed dependencies (not sandboxed)'
+            : 'node --test without per-file isolation';
+        if (
+          !(await ui.confirm(
+            `Run ${runner} in a temporary tracked copy? Approve only if this is the full suite and you trust the code.`,
+          ))
+        )
+          throw new Error('Checks declined');
+        await unchanged();
+        const baseline = await checks(root, tracked, suite, deps.signal);
+        log.push(baseline.summary);
+        tests = baseline.total;
+        await unchanged();
+        if (done && baseline.failed) throw new Error('Tests failed despite the review score');
+      }
+      if (done) {
+        log.push('Clean 5/5. Next: inspect the local diff and run any other project checks.');
+        break;
+      }
+      if (!finding || !file || !added) throw new Error('Missing changed line');
+      const path = join(root, finding.path);
+      regular(path);
+      const original = await readFile(path, 'utf8');
+      const prompt = await readFile(new URL('../prompts/high-five.md', import.meta.url), 'utf8');
+      const reply = await ui.propose(prompt, JSON.stringify({ finding, diff: file.text }));
+      const patch = candidate(finding, original, reply);
+      if (patch.before !== added.text) throw new Error('Source does not match the reviewed diff');
+      const label = `${finding.path}:${finding.line}`;
+      if (!(await ui.confirm(`Test and apply if passing? ${label}\n- ${patch.before}\n+ ${patch.after}`)))
+        throw new Error('Patch declined');
+      await unchanged();
+      ui.status('/high-five · ' + suite);
+      const validated = await checks(root, tracked, suite, deps.signal, { path: finding.path, updated: patch.updated });
+      log.push(validated.summary);
+      if (validated.failed || validated.total < tests) throw new Error('Tests failed or test count decreased');
+      tests = validated.total;
+      await unchanged();
+      apply(path, original, patch.updated);
+      log.push(`Applied ${label}: ${patch.after}`);
+      previous = result;
+      const next = await snapshot();
+      if (seen.has(next)) throw new Error('No tracked progress');
+      seen.add(next);
+      expected = next;
+    }
+  } catch (error) {
+    log.push(`Stopped: ${clean(error instanceof Error ? error.message : String(error))}`);
+    if (!tests) log.push('Checks skipped or unavailable.');
+    log.push('Next: inspect the diff, resolve remaining issues and run project checks manually.');
+  }
+  return log.join('\n');
+}

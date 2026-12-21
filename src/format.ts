@@ -178,6 +178,26 @@ export function reviewerLines(result: Result): string[] {
   );
 }
 
+export function scopeLine(result: Result): string {
+  const s = result.scope;
+  if (!s) return '';
+  const target = s.kind === 'pr' ? 'Pushed PR ' + s.label : 'Local ' + s.label + (s.pr ? ' (' + s.pr + ')' : '');
+  return oneLine(
+    `${target} vs ${short(s.baseRef)} (merge base ${short(s.base)})${s.fallback ? ' · ' + s.fallback : ''}`,
+  );
+}
+
+export function ruleLine(result: Result): string {
+  const named = result.appliedRules?.length
+    ? ' · ' + [...new Set(result.appliedRules.flatMap((r) => r.ids.map(oneLine)))].join(', ')
+    : '';
+  const skipped = result.ignored?.length ? ' · ignored: ' + result.ignored.map(oneLine).join(', ') : '';
+  const preferences = result.preferencesDisabled
+    ? 'off'
+    : result.preferences?.map((p) => `${oneLine(p.id)}: ${p.paths.map(oneLine).join(', ')}`).join('; ');
+  return `rules from: ${result.sources.map(oneLine).join(', ') || 'built-in checks only'}${named}${skipped}${preferences ? ' · preferences: ' + preferences : ''}`;
+}
+
 /** A Result as plain (or ANSI-colored) text, for a terminal. */
 export function toText(result: Result, options: TextOptions = {}): string {
   const color = options.color ?? false;
@@ -198,6 +218,14 @@ export function toText(result: Result, options: TextOptions = {}): string {
     '',
   );
 
+  if (result.scope) {
+    lines.push(...wrap(scopeLine(result), width, '', '  '));
+    if (result.scope.untracked)
+      lines.push(
+        `not reviewed: ${plural(result.scope.untracked, 'new path')} git does not track yet (git add to include)`,
+      );
+    lines.push('');
+  }
   const delta = deltaLine(result);
   if (delta) {
     lines.push(delta);
@@ -236,7 +264,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
     const hint = verbose ? '' : ' (--verbose for details)';
     lines.push('', style(color, ANSI.dim, `  ${plural(notes.length, 'note')} ${NOTES}${hint}`));
     for (const note of notes) {
-      const kind = oneLine(note.type ?? '').padEnd(6);
+      const kind = oneLine(note.preference ? 'preference:' + note.preference : (note.type ?? '')).padEnd(6);
       lines.push(`  ${style(color, ANSI.cyan, kind)}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`);
       if (verbose) {
         const why = oneLine(findingDetail(note));
@@ -270,12 +298,8 @@ export function toText(result: Result, options: TextOptions = {}): string {
     );
   }
   if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
-  if (result.sources.length > 0) {
-    lines.push(
-      ...wrap(`rules from: ${result.sources.map(oneLine).join(', ')}`, width, '', '  ').map((line) =>
-        style(color, ANSI.dim, line),
-      ),
-    );
+  if (result.scope || result.sources.length > 0) {
+    lines.push(...wrap(ruleLine(result), width, '', '  ').map((line) => style(color, ANSI.dim, line)));
   }
   for (const line of reviewerLines(result))
     lines.push(...wrap(line, width, '  ', '    ').map((row) => style(color, ANSI.dim, row)));
@@ -289,6 +313,16 @@ export function toText(result: Result, options: TextOptions = {}): string {
         `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}${partial ? ' reported (partial)' : ''}` : ''}`,
       ),
     );
+  }
+  if (result.scope) {
+    const next = result.coverage.failed.length
+      ? 'Retry with sl again --fresh to finish the review.'
+      : !result.coverage.files
+        ? 'Check the ignore rules before relying on this score.'
+        : result.findings.length
+          ? 'Use sl findings --all to inspect findings or sl again to re-review.'
+          : 'No findings. Run sl again after changes.';
+    lines.push('Next: ' + next);
   }
   return lines.join('\n');
 }
@@ -403,7 +437,12 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
       `<details><summary>${plural(result.dropped.length, 'finding')} set aside</summary>\n\n${items.join('\n')}\n\n</details>`,
     );
   }
-  if (result.sources.length > 0) parts.push(`<sub>Rules from: ${result.sources.map(cell).join(', ')}</sub>`);
+  if (result.scope) parts.push(`<sub>${cell(scopeLine(result))}</sub>`);
+  if (result.sources.length > 0 || result.scope) {
+    // User configuration and private preference identifiers are not part of a published summary.
+    const { preferences: _preferences, preferencesDisabled: _disabled, ...publicResult } = result;
+    parts.push(`<sub>${cell(capital(ruleLine(publicResult)))}</sub>`);
+  }
   return parts;
 }
 
@@ -444,6 +483,7 @@ export function toReviewSummary(
   const fallbackNotes = fallback.filter((finding) => !counts(finding));
   if (fallbackCounted.length > 0) parts.push(findingsTable(fallbackCounted, verbose));
   else if (inlinePosted === 0 && skippedDuplicates === 0 && fallbackNotes.length === 0) parts.push('No findings.');
-  parts.push(...commentFooter(result, fallbackNotes));
+  // An inline selection is not approval to publish other, discarded reports.
+  parts.push(...commentFooter({ ...result, dropped: [] }, fallbackNotes));
   return parts.join('\n\n');
 }

@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { main, parsePr, realDeps, type Deps, type ReviewSelection } from './cli.js';
-import { deltaLine, findingDetail, findingFingerprint, reviewerLines } from './format.js';
+import { deltaLine, findingDetail, findingFingerprint, reviewerLines, ruleLine, scopeLine } from './format.js';
+import { highFive } from './high-five.js';
 import type { PostResult } from './post.js';
 import { counts } from './score.js';
 import { formatElapsed } from './spinner.js';
@@ -54,7 +55,7 @@ const SUBCOMMAND_COMPLETIONS: readonly CompletionOption[] = [
 
 const FLAG_COMPLETIONS: readonly CompletionOption[] = [
   { label: '--pr', insert: '--pr ', description: 'Pull request number, owner/repo#n, URL, or current' },
-  { label: '--base', insert: '--base ', description: 'Base git ref (default: origin/HEAD)' },
+  { label: '--base', insert: '--base ', description: 'Override the automatic local base' },
   { label: '--post', insert: '--post ', description: 'Post to PR: summary or inline' },
   { label: '--inline', insert: '--inline', description: 'Shorthand for --post inline' },
   { label: '--impact', insert: '--impact ', description: 'Score impact 1-5: signals or model' },
@@ -71,6 +72,7 @@ const FLAG_COMPLETIONS: readonly CompletionOption[] = [
     description: 'Model backend: auto, pi, claude, codex, anthropic, openai',
   },
   { label: '--no-tools', insert: '--no-tools', description: 'Review from diff alone without read/grep/find' },
+  { label: '--no-preferences', insert: '--no-preferences', description: 'Skip personal preference notes' },
   { label: '--context', insert: '--context ', description: 'Describe what this change is meant to do' },
 ];
 
@@ -153,6 +155,7 @@ interface ToolParams {
   sweep?: boolean;
   fresh?: boolean;
   noTools?: boolean;
+  noPreferences?: boolean;
   verbose?: boolean;
   threads?: boolean;
 }
@@ -167,7 +170,7 @@ const TOOL_PARAMETERS = {
     },
     base: {
       type: 'string',
-      description: 'Git base ref to compare the working tree against (default: origin/HEAD). Cannot be used with pr.',
+      description: 'Git base ref for local changes (default: current PR base or Git default). Cannot be used with pr.',
     },
     post: {
       type: 'string',
@@ -197,6 +200,7 @@ const TOOL_PARAMETERS = {
     sweep: { type: 'boolean', description: 'Run one thorough review without edits. Incompatible with quick.' },
     fresh: { type: 'boolean', description: 'Ignore cached unchanged files and re-review everything.' },
     noTools: { type: 'boolean', description: 'Review from the diff alone without read/grep/find tools.' },
+    noPreferences: { type: 'boolean', description: 'Skip personal preference notes, keeping repository rules.' },
     verbose: { type: 'boolean', description: 'Include full second-look confirmations and syntax/style note details.' },
     threads: {
       type: 'boolean',
@@ -491,6 +495,13 @@ function renderReviewLines(
     metaBits.push(theme.fg('dim', `${runs} · ${formatElapsed(result.usage.ms)}`));
   }
   lines.push(fitLine(metaBits.join(theme.fg('dim', ' · ')), width));
+  if (result.scope) {
+    lines.push(fitLine(theme.fg('dim', scopeLine(result)), width));
+    if (result.scope.untracked)
+      lines.push(
+        fitLine(theme.fg('warning', `${result.scope.untracked} untracked paths skipped (git add to include)`), width),
+      );
+  }
   const delta = deltaLine(result);
   if (delta) lines.push(fitLine(theme.fg('muted', oneLine(delta)), width));
 
@@ -541,8 +552,8 @@ function renderReviewLines(
     }
     for (const session of reviewerLines(result))
       for (const row of wrapPlain(session, width)) lines.push(fitLine(theme.fg('dim', row), width));
-    if (result.sources.length > 0) {
-      lines.push(fitLine(theme.fg('dim', `rules: ${result.sources.map(oneLine).join(', ')}`), width));
+    if (result.scope || result.sources.length) {
+      for (const row of wrapPlain(ruleLine(result), width)) lines.push(fitLine(theme.fg('dim', row), width));
     }
     if (result.coverage.failed.length > 0) {
       const failed = result.coverage.failed.map((f) => `${oneLine(f.lens)}: ${oneLine(f.error)}`).join('; ');
@@ -658,6 +669,7 @@ function summarizeCallArgs(args: ToolParams): string {
   if (args.sweep && !args.threads) parts.push('--sweep');
   if (args.fresh) parts.push('--fresh');
   if (args.noTools) parts.push('--no-tools');
+  if (args.noPreferences) parts.push('--no-preferences');
   if (args.verbose) parts.push('--verbose');
   if (args.model) parts.push(`--model=${oneLine(String(args.model))}`);
   if (args.thinking) parts.push(`--thinking=${oneLine(String(args.thinking))}`);
@@ -802,6 +814,7 @@ export function toolArgv(params: ToolParams): string[] {
   if (params.sweep) argv.push('--sweep');
   if (params.fresh) argv.push('--fresh');
   if (params.noTools) argv.push('--no-tools');
+  if (params.noPreferences) argv.push('--no-preferences');
   if (params.verbose) argv.push('--verbose');
   return argv;
 }
@@ -1022,6 +1035,48 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
     });
   });
 
+  let active: AbortController | undefined;
+  pi.on('session_shutdown', () => active?.abort());
+  pi.registerCommand('high-five', {
+    description: 'Review, test and fix local changes, up to five reviews: /high-five [base]',
+    async handler(args, ctx) {
+      if (active) return ctx.ui.notify('/high-five is already running', 'warning');
+      const { signal } = (active = new AbortController());
+      try {
+        await ctx.waitForIdle();
+        if (signal.aborted) return;
+        const model = ctx.model;
+        const report = await highFive(
+          args.trim(),
+          piSafeDeps(depsFor(ctx.cwd), () => {}, { signal }),
+          {
+            ready: () => ctx.hasUI && ctx.isProjectTrusted() && ctx.isIdle() && !signal.aborted,
+            status: (text) => ctx.ui.setStatus('high-five', text),
+            confirm: (message) => ctx.ui.confirm('/high-five', message, { signal }),
+            propose: async (systemPrompt, content) => {
+              if (!model) throw new Error('Select a Pi model to propose fixes');
+              const reply = await ctx.modelRegistry.complete(
+                model,
+                {
+                  systemPrompt,
+                  messages: [{ role: 'user', content, timestamp: Date.now() }],
+                },
+                { signal },
+              );
+              if (reply.stopReason !== 'stop') throw new Error('Incomplete fix proposal');
+              return extractMessageText(reply.content);
+            },
+          },
+        );
+        if (!signal.aborted)
+          pi.sendMessage({ customType: 'review', content: report, display: true }, { triggerTurn: false });
+      } finally {
+        active = undefined;
+        if (ctx.hasUI) ctx.ui.setStatus('high-five', undefined);
+      }
+    },
+  });
+
   pi.registerCommand('review', {
     description:
       'Review a branch or PR: /review [base | pr | show | findings | fix | dismiss | again | history | status | post | threads | doctor | models] [--sweep]',
@@ -1114,6 +1169,7 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
           ...(signal ? { signal } : {}),
         });
         deps.selection = selection;
+        deps.approvePost = async (message) => ctx.hasUI && ctx.ui.confirm('Post to GitHub?', message);
         await main(toolArgv(params), deps);
         return {
           content: [{ type: 'text', text: out.join('\n') }],

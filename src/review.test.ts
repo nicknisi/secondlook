@@ -762,6 +762,20 @@ describe('review', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('reads scoped reference docs from the base and invalidates cached guidance', async () => {
+    const base = {
+      '.greptile/files.json': JSON.stringify({ files: [{ path: 'docs/policy.md', scope: ['src/a.ts'] }] }),
+      'docs/policy.md': 'BASE POLICY',
+    };
+    const { host, calls } = fake({}, base);
+    const prior = await bugs({ diff: A + B, head: 'abc' }, host);
+    expect(calls[0]?.prompt).toContain('BASE POLICY');
+    base['docs/policy.md'] = 'NEW BASE POLICY';
+    const next = await bugs({ diff: A + B, head: 'abc', prior }, host);
+    expect(next.coverage).toMatchObject({ reviewed: 1, cached: 1 });
+    expect(calls[1]?.prompt).toContain('NEW BASE POLICY');
+  });
+
   it('puts the rules that apply in the prompt, and leaves ignored files and skipped rules out', async () => {
     const config = {
       ignorePatterns: 'src/b.ts',
@@ -781,6 +795,8 @@ describe('review', () => {
     );
     const result = await bugs({ diff: A + B, head: 'abc', skipRules: ['lint-owned'] }, host);
     const prompt = calls[0]?.prompt ?? '';
+    expect(result.ignored).toEqual(['src/b.ts']);
+    expect(result.appliedRules).toEqual([{ path: 'src/a.ts', ids: ['only-a'] }]);
     expect(prompt).toContain('- [only-a] (high) Rule for a.');
     expect(prompt).toContain('Prefer small functions.');
     expect(prompt).toContain('- AGENTS.md: Dev guide');

@@ -7,9 +7,13 @@ import TuiMock from '../../../components/TuiMock.astro';
 
 Installing `@nicknisi/secondlook` registers both `secondlook` and its shorthand alias `sl`. Both commands are identical.
 
+## Review local changes
+
+Run `sl` without a target. It reviews unpushed commits and the current contents of staged and unstaged tracked files, not a temporary checkout. Untracked files need `git add` to be included. An open PR supplies its base SHA, title and body. Without GitHub, secondlook tries `origin/HEAD`, `origin/main`, `origin/master`, `main`, `master`, then `HEAD` (uncommitted changes only). The comparison starts at the merge base. Pass `--base ref` to override it. A URL, number or `--pr` instead reviews the pushed PR head.
+
 ## Browse open pull requests
 
-On a TTY, `sl` uses the authenticated GitHub CLI to list up to 1,000 open PRs with their number, title, author, draft status, and last update. Move with `j`/`k` or the arrows, jump with `g`/`G`, then press Enter to review. Browsing and quitting (`q`, Esc, Ctrl-C) make no model calls. No open PRs or missing GitHub access never starts a branch review.
+On a TTY, `sl browse` uses the authenticated GitHub CLI to list up to 1,000 open PRs with their number, title, author, draft status, and last update. Move with `j`/`k` or the arrows, jump with `g`/`G`, then press Enter to review. Browsing and quitting (`q`, Esc, Ctrl-C) make no model calls. No open PRs or missing GitHub access never starts a branch review.
 
 ```bash
 sl config                                # saved and effective backend / model
@@ -39,7 +43,7 @@ Branch reviews are saved under `<git-common-dir>/secondlook/` by branch and base
 - **3-row header:**
   1. Reactive mascot, wordmark, target branch/PR, 5-pip score meter (`●●●○○ 3/5 hold up`), impact badge, and synced/stale indicator.
   2. Filter tabs (`1 All`, `2 Open`, `3 Handled`), severity breakdown (`P0`/`P1`/`P2`/notes), selection count, commit SHA, relative age, and session cost.
-  3. Hairline divider, or the amber staleness banner when local files moved.
+  3. Review scope and rules, comparison to the previous review, or a staleness warning.
 - **Wide terminals (`cols >= 100`):** Two framed panes side by side - a Findings list on the left (2-line cards with `[x]` checkboxes and a border scroll thumb) and an Inspector pane on the right (priority, verified, triage, and posted pills, title, `path:line`, explanation, `┃ Second Look` proof bar, and a tinted diff context box with a `▸` target marker).
 - **Compact terminals (`cols < 100`):** Automatically stacks the list above the inspector. Clean 5/5 reviews and empty diffs render a centered workspace summary card.
 - **Modals:** `?` opens a centered Keyboard Shortcuts card; `s` and `i` open a centered PR posting confirmation modal showing the target PR and checked finding titles.

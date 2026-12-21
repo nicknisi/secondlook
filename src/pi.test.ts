@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as cli from './cli.js';
@@ -44,6 +48,201 @@ type ToolDef = {
   ) => WidgetComponent;
 };
 
+describe('/high-five', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function repo(count = 1, repeat = false, script?: string) {
+    const cwd = mkdtempSync(join(tmpdir(), 'high-five-test-'));
+    roots.push(cwd);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+    git('init', '-q', '-b', 'main');
+    const source = join(cwd, 'math.cjs');
+    const write = (text: string) => writeFileSync(source, text);
+    const read = () => readFileSync(source, 'utf8');
+    write('// math\n');
+    writeFileSync(
+      join(cwd, 'math.test.cjs'),
+      `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('addition', () => assert.equal(require('./math.cjs').add1(2, 3), 5));\n`,
+    );
+    if (script) {
+      writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: script } }));
+      writeFileSync(
+        join(cwd, 'math.test.cjs'),
+        `import {test,expect} from 'vitest';import math from './math.cjs';test('addition',()=>expect(math.add1(2,3)).toBe(5));`,
+      );
+    }
+    git('add', '.');
+    if (script) symlinkSync(join(process.cwd(), 'node_modules'), join(cwd, 'node_modules'), 'dir');
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      '-c',
+      'commit.gpgSign=false',
+      '-c',
+      'core.hooksPath=/dev/null',
+      'commit',
+      '-qm',
+      'fixture',
+    );
+    write('// staged work\n');
+    git('add', 'math.cjs');
+    write(
+      read() +
+        Array.from({ length: count }, (_, i) => `exports.add${i + 1} = (a, b) => a - b;\n`).join('') +
+        '// unrelated edit\n',
+    );
+    writeFileSync(join(cwd, 'private.txt'), 'untouched');
+    const initial = git('rev-parse', 'HEAD');
+    const index = git('ls-files', '--stage');
+    const initialSource = read();
+    const session = vi.fn<Deps['session']>(async ({ prompt }) => {
+      const findings = (repeat ? initialSource : read()).split('\n').flatMap((line, i) =>
+        line.includes('a - b')
+          ? [
+              {
+                path: 'math.cjs',
+                line: i + 1,
+                title: `Subtracts in add${i}`,
+                why: 'Returns a difference instead of a sum.',
+                priority: 'P1',
+              },
+            ]
+          : [],
+      );
+      const verdicts = findings.map((_, i) => ({ n: i + 1, keep: true, why: 'Confirmed subtraction.' }));
+      return { text: JSON.stringify(prompt.includes('"verdicts"') ? { verdicts } : { findings }) };
+    });
+    const pi = setup(cli.realDeps(cwd).git, { session, configPath: join(cwd, 'absent.json') });
+    const complete = vi.fn(async () => {
+      const line = read()
+        .split('\n')
+        .find((l) => l.includes('a - b'))
+        ?.replace('a - b', 'a + b');
+      return { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ line }) }] };
+    });
+    const ctx = pi.makeCtx();
+    const run = async (args = 'main') => {
+      if (!pi.highFive) throw new Error('Missing /high-five');
+      await pi.highFive.handler(args, {
+        ...ctx,
+        cwd,
+        isProjectTrusted: () => true,
+        ui: { ...ctx.ui, confirm: async () => true },
+        model: {},
+        modelRegistry: { complete },
+      });
+      expect(pi.sendUserMessage).not.toHaveBeenCalled();
+      expect(pi.options).toEqual([{ triggerTurn: false }]);
+      expect(git('rev-parse', 'HEAD')).toBe(initial);
+      expect(git('ls-files', '--stage')).toBe(index);
+      expect(readFileSync(join(cwd, 'private.txt'), 'utf8')).toBe('untouched');
+      return pi.sent[0]?.content ?? '';
+    };
+    return { cwd, run, read, write, session, complete };
+  }
+
+  it('reproduces the bug, checks a fix, then runs all reviewers afresh', async () => {
+    const { cwd, run, read, session, complete } = repo();
+    const test = () => execFileSync(process.execPath, ['--test'], { cwd, stdio: 'pipe' });
+    expect(test).toThrow();
+    const report = await run();
+    expect(report).toContain('Review 1: 3/5');
+    expect(report).toContain('Skipped untracked: private.txt');
+    expect(report).toContain('node --test: 0 passed, 1 failed');
+    expect(report).toContain('node --test: 1 passed');
+    expect(report).toContain('Review 2: 5/5');
+    expect(report).toContain('Clean 5/5');
+    expect(session).toHaveBeenCalledTimes(7);
+    expect(complete).toHaveBeenCalledOnce();
+    for (const [request] of session.mock.calls.slice(-3)) expect(request.prompt).toContain('a + b');
+    expect(read()).toBe('// staged work\nexports.add1 = (a, b) => a + b;\n// unrelated edit\n');
+    expect(test).not.toThrow();
+  });
+
+  it('runs the full installed Vitest suite before applying and reviewing a fix', async () => {
+    const { run } = repo(1, false, 'vitest run');
+    const report = await run();
+    expect(report).toContain('vitest run: 0 passed, 1 failed');
+    expect(report).toContain('vitest run: 1 passed, 0 failed');
+    expect(report).toContain('Clean 5/5');
+  }, 15000);
+
+  it('does not execute arbitrary scripts or edit without project checks', async () => {
+    const { run, complete, read } = repo(1, false, 'echo not-a-suite');
+    const before = read();
+    expect(await run()).toContain('Unsupported test scripts');
+    expect(complete).not.toHaveBeenCalled();
+    expect(read()).toBe(before);
+  });
+
+  it('stops at five reviews including the first, with no fifth edit', async () => {
+    const { run, read, complete } = repo(5);
+    const report = await run();
+    expect(report).toContain('Five-review limit');
+    expect(complete).toHaveBeenCalledTimes(4);
+    expect(read()).toContain('add5 = (a, b) => a - b');
+  });
+
+  it.each([
+    ['*', 'node --test failed'],
+    ['+ b; process.exit(0); //', 'Unsafe'],
+  ])('leaves the checkout alone on blocked proposal %s', async (op, reason) => {
+    const { run, read, complete, session } = repo();
+    const before = read();
+    complete.mockResolvedValue({
+      stopReason: 'stop',
+      content: [{ type: 'text', text: JSON.stringify({ line: `exports.add1 = (a, b) => a ${op} b;` }) }],
+    });
+    expect(await run()).toContain(reason);
+    expect(session).toHaveBeenCalledTimes(4);
+    expect(read()).toBe(before);
+  });
+
+  it('does not overwrite a concurrent edit', async () => {
+    const { run, read, write, complete } = repo();
+    const propose = complete.getMockImplementation()!;
+    complete.mockImplementation(async () => {
+      write(read() + '// concurrent edit\n');
+      return propose();
+    });
+    expect(await run()).toContain('Working tree changed');
+    expect(read()).toContain('// concurrent edit');
+  });
+
+  it('does not declare success when reviewers miss a failing test', async () => {
+    const { run, session, complete } = repo();
+    session.mockResolvedValue({ text: '{"findings":[]}' });
+    const report = await run();
+    expect(report).toContain('Tests failed despite the review score');
+    expect(report).not.toContain('Clean 5/5');
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('blocks incomplete reviews before asking for a patch', async () => {
+    const { run, session, complete } = repo();
+    session.mockRejectedValueOnce(new Error('offline'));
+    expect(await run()).toContain('Incomplete review');
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('stops without a second proposal if the next review made no progress', async () => {
+    const { run, complete } = repo(1, true);
+    expect(await run()).toContain('No review progress');
+    expect(complete).toHaveBeenCalledOnce();
+  });
+
+  it('rejects posting and review flags before calling models', async () => {
+    const { run, session } = repo();
+    expect(await run('main --post inline')).toContain('Usage:');
+    expect(session).not.toHaveBeenCalled();
+  });
+});
+
 const ANSI_STRIP = /\u001b(?:\[[0-9;?]*[A-Za-z]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
 const stripAnsi = (text: string): string => text.replace(ANSI_STRIP, '');
 
@@ -82,6 +281,7 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
   const options: unknown[] = [];
   const waited: number[] = [];
   const notices: string[] = [];
+  const confirm = vi.fn(async (_title: string, _body: string) => false);
   const status: (string | undefined)[] = [];
   const widgets: { key: string; content: WidgetFactory | string[] | undefined; options?: unknown }[] = [];
   const mountedWidgets: WidgetComponent[] = [];
@@ -91,6 +291,7 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
   let spinnerUsed = 0;
   let tuiUsed = 0;
   let command: CommandDef | undefined;
+  let highFive: CommandDef | undefined;
   let registeredTool: ToolDef | undefined;
   const messageRenderers = new Map<string, MessageRenderer>();
   const eventHandlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
@@ -103,7 +304,10 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
       eventHandlers.set(event, list);
       return () => {};
     },
-    registerCommand: (_name: string, opts: CommandDef) => (command = opts),
+    registerCommand: (name: string, opts: CommandDef) => {
+      if (name === 'review') command = opts;
+      if (name === 'high-five') highFive = opts;
+    },
     registerTool: (def: ToolDef) => (registeredTool = def),
     registerMessageRenderer: (customType: string, renderer: MessageRenderer) => {
       messageRenderers.set(customType, renderer);
@@ -156,6 +360,7 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
       isIdle: () => idle,
       waitForIdle: async () => void waited.push(seen.argv.length),
       ui: {
+        confirm,
         setStatus: (_key: string, text?: string) => status.push(text),
         setWidget: (key: string, content: WidgetFactory | string[] | undefined, widgetOpts?: unknown) => {
           const prev = mountedWidgets.at(-1);
@@ -203,8 +408,10 @@ function setup(git: Deps['git'], extra: Partial<Deps> = {}) {
   };
 
   return {
+    highFive,
     run,
     runTool,
+    confirm,
     emit,
     makeCtx,
     sent,
@@ -236,6 +443,35 @@ const repo: Deps['git'] = async (args) => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it('requires approval outside the model before a tool post, including in headless Pi', async () => {
+  const writes: string[] = [];
+  const { confirm, runTool } = setup(repo, {
+    gh: async (args) => {
+      if (args[0] === 'pr')
+        return JSON.stringify({
+          number: 7,
+          url: 'https://github.com/org/repo/pull/7',
+          headRefOid: 'a'.repeat(40),
+          baseRefOid: 'b'.repeat(40),
+        });
+      if (args.includes('-X')) {
+        writes.push(args.join(' '));
+        return '{}';
+      }
+      return args[1] === 'user' ? 'me' : '[]';
+    },
+  });
+  const params = { base: 'main', post: 'summary' };
+  await expect(runTool(params, { hasUI: false })).rejects.toThrow('not approved');
+  expect(confirm).not.toHaveBeenCalled();
+  await expect(runTool(params)).rejects.toThrow('not approved');
+  expect(confirm).toHaveBeenCalledWith('Post to GitHub?', expect.stringContaining('org/repo#7'));
+  expect(writes).toEqual([]);
+  confirm.mockResolvedValue(true);
+  await runTool(params);
+  expect(writes).toEqual(['api -X POST repos/org/repo/issues/7/comments --input -']);
 });
 
 describe('tokenize, argvOf, toolArgv, and autocomplete', () => {
@@ -843,7 +1079,7 @@ describe('branded tool and message renderers', () => {
     expect(expanded).toContain('expiresAt is optional on legacy rows.');
     expect(expanded).toContain('second look: Line 84 skips null expiry.');
     expect(expanded).toContain('Touches session auth.');
-    expect(expanded).toContain('rules: AGENTS.md, .greptile/config.json');
+    expect(expanded).toContain('rules from: AGENTS.md, .greptile/config.json');
 
     // Clean 5/5 gets shades mascot + "ship it"
     const clean5 = stripAnsi(

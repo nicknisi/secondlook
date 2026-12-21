@@ -47,7 +47,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
 
 const MARKER_RE = /<!-- secondlook:[0-9a-f]{12} -->/g;
 
-async function viewerLogin(gh: GhRunner): Promise<string> {
+export async function viewerLogin(gh: GhRunner): Promise<string> {
   try {
     const login = (await gh(['api', 'user', '--jq', '.login'])).trim();
     if (login) return login;
@@ -72,7 +72,7 @@ export async function postSummary(
   pr: PrTarget,
   result: Result,
   gh: GhRunner,
-  options: { verbose?: boolean; actor?: string } = {},
+  options: { verbose?: boolean; actor?: string; beforeWrite?: () => Promise<void> } = {},
 ): Promise<PostResult> {
   const actor = options.actor ?? (await viewerLogin(gh));
   const raw = await gh(['api', `repos/${pr.repo}/issues/${pr.number}/comments`, '--paginate', '--slurp']);
@@ -87,6 +87,7 @@ export async function postSummary(
   const payload = JSON.stringify({
     body: `${STICKY_MARKER}\n${toComment(result, { verbose: Boolean(options.verbose) })}`,
   });
+  await options.beforeWrite?.();
   if (existing?.id !== undefined) {
     const reply = JSON.parse(
       await gh(['api', '-X', 'PATCH', `repos/${pr.repo}/issues/comments/${existing.id}`, '--input', '-'], payload),
@@ -135,12 +136,14 @@ async function openMarkers(pr: PrTarget, gh: GhRunner): Promise<Set<string>> {
     ];
     const reply = JSON.parse(await gh(args)) as ThreadsPage;
     const threads = reply.data?.repository?.pullRequest?.reviewThreads;
-    for (const thread of threads?.nodes ?? []) {
+    if (!Array.isArray(threads?.nodes)) throw new Error('Could not check existing PR threads; not posting.');
+    for (const thread of threads.nodes) {
       if (thread.isResolved) continue;
       const body = thread.comments?.nodes?.[0]?.body ?? '';
       for (const match of body.matchAll(MARKER_RE)) found.add(match[0]);
     }
-    if (!threads?.pageInfo?.hasNextPage || !threads.pageInfo.endCursor) break;
+    if (!threads.pageInfo?.hasNextPage) break;
+    if (!threads.pageInfo.endCursor || page === 9) throw new Error('Incomplete thread list; not posting.');
     cursor = threads.pageInfo.endCursor;
   }
   return found;
@@ -155,7 +158,7 @@ export async function postInline(
   result: Result,
   diff: string,
   gh: GhRunner,
-  options: { verbose?: boolean; findings?: readonly Finding[] } = {},
+  options: { verbose?: boolean; findings?: readonly Finding[]; beforeWrite?: () => Promise<void> } = {},
 ): Promise<PostResult> {
   const byPath = new Map(parseDiff(diff).map((file) => [file.path, file]));
   const selected = options.findings ?? result.findings;
@@ -192,6 +195,7 @@ export async function postInline(
     body,
     ...(comments.length > 0 ? { comments } : {}),
   });
+  await options.beforeWrite?.();
   const reply = JSON.parse(
     await gh(['api', '-X', 'POST', `repos/${pr.repo}/pulls/${pr.number}/reviews`, '--input', '-'], payload),
   ) as { html_url?: string };

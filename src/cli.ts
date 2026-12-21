@@ -16,7 +16,16 @@ import {
   type BackendReply,
 } from './backends.js';
 import { findingFingerprint, oneLine } from './format.js';
-import { configCmd, describeSettings, readDefaults, reviewPlan, DEFAULT_THINKING, type Reviewer } from './config.js';
+import { addPreferenceNotes, preferencePlan } from './preferences.js';
+import {
+  configCmd,
+  describeSettings,
+  readDefaults,
+  reviewPlan,
+  DEFAULT_THINKING,
+  type Preference,
+  type Reviewer,
+} from './config.js';
 import {
   fromThreads,
   parseDiff,
@@ -32,7 +41,7 @@ import {
   type Tool,
   type ReviewSession,
 } from './core.js';
-import { postInline, postSummary, type PostMode, type PostResult, type PrTarget } from './post.js';
+import { postInline, postSummary, viewerLogin, type PostMode, type PostResult, type PrTarget } from './post.js';
 import { doctorCmd, modelsCmd } from './models.js';
 import { counts } from './score.js';
 import { stderrSpinner, type ProgressReporter } from './spinner.js';
@@ -67,11 +76,12 @@ const USAGE = `Usage: secondlook [subcommand] [options] [<pr-number | owner/repo
 
 Reviews this branch against a base (commits plus uncommitted changes to tracked files), or
 reviews a GitHub pull request in an isolated temporary checkout.
-On an interactive terminal, browse open PRs for free. Enter reviews the selected PR;
-q or Esc quits. A PR reference skips the dashboard. Without a TTY, the default is a branch review.
+By default, review the local working tree against the current PR base or the Git default.
+Use "sl browse" or -R owner/repo on a terminal to pick an open PR.
 
 Subcommands:
-  secondlook [options] [pr]         Browse open PRs or review a specific PR
+  secondlook [options] [pr]         Review local changes or a specific pushed PR
+  secondlook browse [-R owner/repo] Browse open PRs without starting a review
   secondlook config [options]       Show defaults or save --backend and/or --model
   secondlook models [reviewer]      Inspect or change reviewer assignments (--list, --json)
   secondlook doctor                 Check local backends, keys, and model selection (--json)
@@ -93,7 +103,7 @@ Review options:
   --pr [ref]          Review a pull request: number, owner/repo#number, GitHub URL, or omit
                       ref to use the current branch's PR. Needs gh. Leaves your working tree
                       untouched and uses the PR title and description as --context
-  --base <ref>        What the change is compared against (default: origin/HEAD)
+  --base <ref>        Override automatic local base detection
   --post [mode]       Post the review to the PR: summary (default, updates one sticky comment)
                       or inline (posts hunk findings as inline review threads + summary)
   --inline            Shorthand for --post inline
@@ -106,6 +116,7 @@ Review options:
   --model <id>        Model for all sessions (also via SECONDLOOK_MODEL; required for Pi in the TUI)
   --thinking <level>  Thinking level for the sessions (default: medium)
   --no-tools          Review from the diff alone, without reading other files
+  --no-preferences    Skip personal preference notes, keeping the base repository rules
   --types <list>      What to look for: logic, syntax, style, or all (default: logic).
                       Only logic findings count toward the score
   --impact <how>      Also say how much is at stake if the change is wrong, 1 to 5.
@@ -131,7 +142,7 @@ Show saved review state without calling a model: score, freshness
 against your current working tree, open/dismissed/addressed counts, and last PR post.
 
   --pr [ref]          Inspect saved state for a pull request
-  --base <ref>        Base ref the local review used (default: origin/HEAD)
+  --base <ref>        Base ref the local review used (default: latest on this branch)
   --json              Print status as JSON
   --no-color          Disable ANSI colors
   -h, --help          Show this help
@@ -144,8 +155,9 @@ GitHub without re-running the model.
 
   --inline            Shorthand for \`secondlook post inline\`
   --pr [ref]          Post the saved review for a pull request
-  --base <ref>        Base ref the local review used (default: origin/HEAD)
+  --base <ref>        Base ref the local review used (default: latest on this branch)
   --state <file>      Post from a raw v1 Result JSON file (used by CI/GitHub Action)
+  --select <selector> Only post these open findings inline (1,3, P1 or finding ID)
   --all               Include syntax/style notes when posting inline (default: open logic findings)
   -v, --verbose       Include full second-look confirmations and note details
   --json              Print the post result as JSON
@@ -165,7 +177,7 @@ findings. Select by number (1-based), list (1,3), priority (P1), finding ID, or 
   --editor            Open the finding at file:line in $VISUAL or $EDITOR
   --all               Include syntax/style notes alongside logic findings
   --pr [ref]          Use saved state for a pull request (supports --copy and --print)
-  --base <ref>        Base ref the local review used (default: origin/HEAD)
+  --base <ref>        Base ref the local review used (default: last target)
   --backend <name>    Interactive CLI to launch: pi, claude, or codex (default: auto)
   --model <id>        Model passed to the interactive CLI
   --thinking <level>  Thinking level passed to the interactive CLI
@@ -251,6 +263,8 @@ export interface Deps {
   /** A host such as Pi can handle an explicit fix in the current session. */
   onFixPrompt?: (prompt: string, check: () => Promise<void>) => void;
   selection?: ReviewSelection;
+  /** Model-initiated posts require separate human approval. */
+  approvePost?: (message: string) => Promise<boolean>;
   /** Optional cancellation signal for non-interactive callers such as Pi tools. */
   signal?: AbortSignal;
   /** Branch state belongs to a checkout, PR state to a qualified GitHub target. */
@@ -610,6 +624,7 @@ interface PrMeta {
   baseRefName?: string;
   baseRefOid?: string;
   headRefOid?: string;
+  state?: string;
   url?: string;
 }
 
@@ -620,6 +635,8 @@ interface Target {
   head: string;
   diff: string;
   emptyMessage: string;
+  baseName?: string;
+  baseTip?: string;
   context?: string;
   pr?: PrTarget;
   untracked: number;
@@ -628,16 +645,17 @@ interface Target {
 }
 
 /** Resolve the current branch's open PR via `gh pr view`. */
-async function currentBranchPr(gh: Deps['gh']): Promise<{ target: PrTarget; headRefOid?: string }> {
-  const meta = JSON.parse(await gh(['pr', 'view', '--json', 'number,url,headRefOid'])) as PrMeta;
+async function currentBranchPr(gh: Deps['gh']) {
+  const meta = JSON.parse(
+    await gh(['pr', 'view', '--json', 'number,url,headRefOid,baseRefOid,baseRefName,state,title,body']),
+  ) as PrMeta;
+  if (meta.state && meta.state !== 'OPEN') throw new Error('no open PR for this branch');
   const parsed = meta.url ? parsePr(meta.url, false) : undefined;
   const number = parsed?.number ?? (meta.number !== undefined ? String(meta.number) : undefined);
   const repo = parsed?.repo;
-  if (!number || !repo) throw new Error('could not determine pull request for the current branch');
-  return {
-    target: { repo, number },
-    ...(meta.headRefOid ? { headRefOid: meta.headRefOid.trim() } : {}),
-  };
+  if (!number || !repo || String(meta.number) !== number)
+    throw new Error('could not determine pull request for the current branch');
+  return { ...meta, target: { repo, number } };
 }
 
 /** Format a compact confirmation line after posting a review to a PR. */
@@ -756,7 +774,13 @@ async function preparePr(pr: PrTarget, deps: Deps, progress?: ProgressReporter):
     return {
       cwd: checkout,
       gitDir: checkout,
+      baseName: baseRefName,
+      baseTip: baseOid,
       base,
+      checkMoved: async () => {
+        const latest = await prTips(pr, deps);
+        return latest.headRefOid !== head || latest.baseRefOid !== baseOid;
+      },
       head,
       diff,
       emptyMessage: `nothing to review: pull request #${pr.number} has no changes`,
@@ -824,9 +848,9 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
     let posted: PostResult | undefined;
     if (deps.signal?.aborted) throw new Error('review cancelled');
     if (values.post === 'summary') {
-      const target: PrTarget = pr.repo ? { repo: pr.repo, number: pr.number } : (await currentBranchPr(deps.gh)).target;
+      const target: PrTarget = { repo: pr.repo ?? (await checkoutRepo(deps)), number: pr.number };
       progress?.emit({ stage: 'post', label: `posting summary to ${target.repo}#${target.number}`, state: 'start' });
-      posted = await postSummary(target, result, deps.gh, { verbose: values.verbose });
+      posted = await postChecked(deps, target, result, 'summary', values.verbose);
       progress?.emit({ stage: 'post', label: postNotice(posted), state: 'done' });
     }
 
@@ -846,7 +870,46 @@ async function threads(argv: readonly string[], deps: Deps): Promise<number> {
   }
 }
 
-/** Snapshot the local repository working tree against `baseRef`. */
+type BranchPr = Awaited<ReturnType<typeof currentBranchPr>>;
+
+/** Local reviews never require GitHub. Only associate PRs belonging to this checkout, not ambient GH_REPO. */
+async function localBase(deps: Deps): Promise<{ ref: string; current?: BranchPr; fallback?: string }> {
+  const remotes = githubRemotes(await deps.git(['remote', '-v']).catch(() => ''));
+  let fallback = remotes.size ? 'no matching open PR' : 'no GitHub remote';
+  if (remotes.size && (await deps.currentBranch?.()) !== 'detached') {
+    let current: BranchPr | undefined;
+    try {
+      current = await currentBranchPr((args) => deps.gh(args, undefined, deps.cwd));
+    } catch (error) {
+      if (!/no (open |pull )?(pr|requests?)/i.test(message(error)))
+        fallback = 'GitHub unavailable; check gh auth status';
+    }
+    if (
+      current &&
+      remotes.has(current.target.repo.toLowerCase()) &&
+      current.baseRefOid &&
+      COMMIT_SHA.test(current.baseRefOid)
+    ) {
+      const ref = current.baseRefOid;
+      const exists = await deps.git(['rev-parse', '--verify', ref + '^{commit}']).catch(() => '');
+      if (!exists) {
+        const remote = remotes.get(current.target.repo.toLowerCase())!;
+        await deps.git(['fetch', '--no-tags', remote, ref]).catch(() => {
+          throw new Error(
+            `Missing base for ${current.target.repo}#${current.target.number}. Fetch ${remote} or pass --base explicitly.`,
+          );
+        });
+      }
+      return { ref, current };
+    }
+  }
+  for (const ref of ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master', 'HEAD']) {
+    if (await deps.git(['rev-parse', '--verify', ref + '^{commit}']).catch(() => '')) return { ref, fallback };
+  }
+  await deps.git(['rev-parse', '--show-toplevel']);
+  throw new Error('No local commit to review. Run sl in a checkout with a commit, or pass a PR URL.');
+}
+
 async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
   const one = async (args: readonly string[]): Promise<string> => (await deps.git(args)).trim();
   const cwd = await one(['rev-parse', '--show-toplevel']);
@@ -867,7 +930,10 @@ async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
     diff,
     emptyMessage: `nothing to review: no changes against ${baseRef}`,
     untracked,
-    checkMoved: async () => (await deps.git(working)) !== diff,
+    checkMoved: async () =>
+      (await one(['rev-parse', '--verify', 'HEAD^{commit}'])) !== commit ||
+      (await one(['merge-base', baseRef, commit])) !== base ||
+      (await deps.git(working)) !== diff,
     cleanup: async () => {},
   };
 }
@@ -876,7 +942,7 @@ async function readLocalTarget(baseRef: string, deps: Deps): Promise<Target> {
 async function detectMatchingPr(head: string, gh: Deps['gh']): Promise<{ pr?: PrTarget; canPost: boolean }> {
   try {
     const current = await currentBranchPr(gh);
-    const cleanMatch = !head.endsWith('-dirty') && (!current.headRefOid || current.headRefOid === head);
+    const cleanMatch = !head.endsWith('-dirty') && current.headRefOid === head;
     return { pr: current.target, canPost: cleanMatch };
   } catch {
     return { canPost: false };
@@ -894,7 +960,7 @@ interface StateIdentity {
 
 /** Qualify once, before consulting state. A number alone must never reach gh pr view. */
 async function resolveStateIdentity(
-  options: { pr?: PrRef; prCurrent?: boolean; baseRef: string },
+  options: { pr?: PrRef; prCurrent?: boolean; baseRef: string; lastBranch?: boolean },
   deps: Deps,
 ): Promise<StateIdentity> {
   const pr = options.prCurrent ? (await currentBranchPr(deps.gh)).target : options.pr;
@@ -910,12 +976,18 @@ async function resolveStateIdentity(
     };
   }
   const branch = deps.currentBranch ? await deps.currentBranch() : 'HEAD';
+  const store = await deps.stateStore?.();
+  const baseRef = options.lastBranch
+    ? ((await store?.list?.())
+        ?.filter(({ target }) => target.kind === 'branch' && target.label === branch)
+        .sort((a, b) => b.reviewedAt.localeCompare(a.reviewedAt))[0]?.target.baseRef ?? options.baseRef)
+    : options.baseRef;
   return {
-    store: await deps.stateStore?.(),
-    key: branchStateKey(branch, options.baseRef),
+    store,
+    key: branchStateKey(branch, baseRef),
     kind: 'branch',
     label: branch,
-    baseRef: options.baseRef,
+    baseRef,
   };
 }
 
@@ -987,6 +1059,79 @@ async function prHead(pr: PrTarget, deps: Deps): Promise<string> {
   return meta.headRefOid;
 }
 
+async function prTips(pr: PrTarget, deps: Deps) {
+  const { headRefOid, baseRefOid } = JSON.parse(
+    await deps.gh(['pr', 'view', pr.number, '-R', pr.repo, '--json', 'headRefOid,baseRefOid']),
+  ) as PrMeta;
+  if (!headRefOid || !baseRefOid || !COMMIT_SHA.test(headRefOid) || !COMMIT_SHA.test(baseRefOid))
+    throw new Error('Cannot verify PR head and base. Review again before posting.');
+  return { headRefOid, baseRefOid };
+}
+
+async function projectPreferences(deps: Deps, preferences: Preference[] = [], repo?: string, local = false) {
+  if (!preferences.length) return [];
+  const root = local ? (await deps.git(['rev-parse', '--show-toplevel'])).trim() : undefined;
+  if (local && !repo) {
+    const remotes = githubRemotes(await deps.git(['remote', '-v']).catch(() => ''));
+    if (remotes.size === 1) repo = [...remotes.keys()][0];
+  }
+  return preferences.filter(
+    (p) => p.enabled !== false && (p.project === root || p.project.toLowerCase() === repo?.toLowerCase()),
+  );
+}
+
+async function preferencesChanged(deps: Deps, result: Result) {
+  if (!result.scope || result.preferencesDisabled) return false;
+  const settings = await readDefaults(deps.configPath);
+  const applicable = await projectPreferences(
+    deps,
+    settings.preferences,
+    result.scope.pr?.split('#')[0],
+    result.scope.kind === 'local',
+  );
+  return JSON.stringify(preferencePlan(applicable, result)) !== JSON.stringify(result.preferences ?? []);
+}
+
+/** Revalidate after fetching existing comments/threads, immediately before the mutation. */
+async function postChecked(
+  deps: Deps,
+  pr: PrTarget,
+  result: Result,
+  mode: PostMode,
+  verbose: boolean,
+  diff = '',
+  findings?: readonly Result['findings'][number][],
+) {
+  const scope = result.scope;
+  if (scope?.pr && scope.pr.toLowerCase() !== `${pr.repo}#${pr.number}`.toLowerCase())
+    throw new Error('PR target changed. Review again before posting.');
+  const beforeWrite = async () => {
+    if (
+      deps.approvePost &&
+      !(await deps.approvePost(
+        `${pr.repo}#${pr.number} at ${result.head.slice(0, 12)}: post ${mode} review (${result.score}/5, ${(findings ?? result.findings).length} findings) as your gh account?`,
+      ))
+    )
+      throw new Error('Posting not approved. No comment was sent.');
+    if (await preferencesChanged(deps, result)) throw new Error('Preferences changed. Review again before posting.');
+    const { headRefOid, baseRefOid } = await prTips(pr, deps);
+    if (headRefOid !== result.head) throw new Error('PR head changed since review. Review again before posting.');
+    if (!result.origin) {
+      if (!scope) throw new Error('Cannot verify the saved base. Review again before posting.');
+      if (
+        scope.baseTip
+          ? scope.baseTip !== baseRefOid
+          : (await deps.git(['merge-base', baseRefOid, headRefOid])).trim() !== scope.base
+      )
+        throw new Error('PR base changed since review. Review again before posting.');
+    }
+    if (deps.signal?.aborted) throw new Error('review cancelled');
+  };
+  return mode === 'inline'
+    ? postInline(pr, result, diff, deps.gh, { verbose, beforeWrite, ...(findings ? { findings } : {}) })
+    : postSummary(pr, result, deps.gh, { verbose, beforeWrite });
+}
+
 async function savedCmd(
   cmd: 'show' | 'findings' | 'history' | 'again',
   argv: readonly string[],
@@ -1003,6 +1148,7 @@ async function savedCmd(
       verbose: { type: 'boolean', short: 'v' },
       plain: { type: 'boolean' },
       fresh: { type: 'boolean' },
+      'no-preferences': { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -1012,6 +1158,7 @@ async function savedCmd(
     );
     return 0;
   }
+  if (values['no-preferences'] && cmd !== 'again') throw new Error('--no-preferences is only for new reviews');
   if (values.all && cmd !== 'findings') throw new Error('--all is only for findings');
   if ((values.fresh || values.plain) && cmd !== 'again') throw new Error('--fresh and --plain are only for again');
   if (cmd === 'history') {
@@ -1041,12 +1188,14 @@ async function savedCmd(
   if (cmd === 'again') {
     const options = saved.options;
     // Rebuild an allowlisted invocation. Never replay a post, a state path, or stale PR metadata.
-    const args = id.pr ? [`--pr=${id.label}`] : [`--base=${id.baseRef}`];
+    const args = id.pr ? [`--pr=${id.label}`] : saved.result.scope?.automatic ? [] : [`--base=${id.baseRef}`];
     if (options?.quick) args.push('--quick');
     if (options?.sweep) args.push('--sweep');
     if (options?.noTools) args.push('--no-tools');
+    if (options?.noPreferences || values['no-preferences']) args.push('--no-preferences');
     if (options?.types?.length) args.push('--types=' + options.types.join(','));
-    if (options?.context && (!id.pr || options.customContext)) args.push('--context=' + options.context);
+    if (options?.context && (options.customContext || (!id.pr && !saved.result.scope?.automatic)))
+      args.push('--context=' + options.context);
     // Don't turn an inherited default into a global override on replay.
     if (options?.explicitRunner) {
       if (options.backend) args.push('--backend=' + options.backend);
@@ -1106,7 +1255,7 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
   if (positionals.length > 1) throw new Error(`unexpected argument "${positionals[1]}"`);
   const parsed = parseTargetRef(values.pr, positionals[0], values.base);
-  const id = await resolveStateIdentity(parsed, deps);
+  const id = await resolveStateIdentity({ ...parsed, lastBranch: values.base === undefined }, deps);
   const loaded = await loadSavedState(id);
   if (loaded.corrupt) {
     if (values.json) {
@@ -1146,17 +1295,26 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
     try {
       const local = await readLocalTarget(saved.target.baseRef ?? parsed.baseRef, deps);
       staleness = stalenessOf(saved, local.diff);
+      staleness.stale ||= local.base !== saved.target.base || local.head !== saved.result.head;
     } catch (error) {
       stalenessError = message(error);
     }
   } else if (id.pr) {
     try {
-      staleness = { stale: (await prHead(id.pr, deps)) !== saved.result.head, changedFiles: 0, empty: false };
+      const tip = saved.result.scope?.baseTip;
+      const latest = tip ? await prTips(id.pr, deps) : { headRefOid: await prHead(id.pr, deps), baseRefOid: undefined };
+      staleness = {
+        stale: latest.headRefOid !== saved.result.head || latest.baseRefOid !== tip,
+        changedFiles: 0,
+        empty: false,
+      };
     } catch (error) {
       stalenessError = message(error);
     }
   }
 
+  const changedPreferences = await preferencesChanged(deps, saved.result);
+  if (staleness && changedPreferences) staleness.stale = true;
   const total = saved.result.findings.length;
   const openAll = saved.result.findings.filter((f) => findingStatus(saved, f) === 'open');
   const openBlocking = openAll.filter((f) => counts(f) && f.priority !== 'P2').length;
@@ -1203,16 +1361,18 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
   const freshText =
     stalenessError !== undefined
       ? paint('33', `freshness unknown (${stalenessError})`)
-      : id.pr
-        ? staleness?.stale
-          ? paint('33', 'stale (PR head changed)')
-          : paint('32', 'PR head matches')
-        : staleness?.stale
-          ? paint(
-              '33',
-              `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
-            )
-          : paint('32', 'up to date');
+      : changedPreferences
+        ? paint('33', 'stale (preferences changed)')
+        : id.pr
+          ? staleness?.stale
+            ? paint('33', saved.result.scope?.baseTip ? 'stale (PR head or base changed)' : 'stale (PR head changed)')
+            : paint('32', 'PR head matches')
+          : staleness?.stale
+            ? paint(
+                '33',
+                `stale (${staleness.changedFiles} ${staleness.changedFiles === 1 ? 'file' : 'files'} changed since review)`,
+              )
+            : paint('32', 'up to date');
   const lines = [
     `Target      ${saved.target.label}${saved.target.baseRef ? ` (base ${saved.target.baseRef})` : ''}`,
     `Confidence  ${paint(scoreCode, `${saved.result.score}/5`)}${saved.result.impact ? `  ·  Impact ${saved.result.impact.level}/5 ${saved.result.impact.band}` : ''}`,
@@ -1246,6 +1406,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
       base: { type: 'string' },
       state: { type: 'string' },
       post: { type: 'string' },
+      select: { type: 'string' },
       all: { type: 'boolean', default: false },
       verbose: { type: 'boolean', short: 'v', default: false },
       json: { type: 'boolean', default: false },
@@ -1270,6 +1431,9 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
     throw new Error(`--post takes summary or inline, not "${values.post}"`);
   }
   if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"`);
+
+  if (values.select !== undefined && (mode !== 'inline' || values.state !== undefined || !values.select.trim()))
+    throw new Error('Use --select with sl post inline and a saved review (see sl findings).');
 
   // CI / standalone mode: post directly from a raw v1 Result JSON file with zero model calls.
   if (values.state !== undefined) {
@@ -1306,12 +1470,10 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
         );
       }
       const selected = values.all ? result.findings : result.findings.filter(counts);
-      posted = await postInline(prTarget, result, local.diff, deps.gh, {
-        verbose: values.verbose,
-        findings: selected,
-      });
+      if (result.scope?.base !== local.base) throw new Error('Reviewed base changed. Review again before posting.');
+      posted = await postChecked(deps, prTarget, result, mode, values.verbose, local.diff, selected);
     } else {
-      posted = await postSummary(prTarget, result, deps.gh, { verbose: values.verbose });
+      posted = await postChecked(deps, prTarget, result, mode, values.verbose);
     }
     deps.onResult?.(result, posted);
     deps.write(values.json ? JSON.stringify(posted, null, 2) : postNotice(posted));
@@ -1319,7 +1481,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
   }
 
   const parsed = parseTargetRef(values.pr, rest[0], values.base);
-  const id = await resolveStateIdentity(parsed, deps);
+  const id = await resolveStateIdentity({ ...parsed, lastBranch: values.base === undefined }, deps);
   const saved = await stateFor(id);
   if (!saved) {
     throw new Error(`no saved review for ${id.label} (run \`secondlook review\` first)`);
@@ -1331,7 +1493,7 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
     if (local.head.endsWith('-dirty')) {
       throw new Error('cannot post from a dirty working tree (commit and push first, or pass --pr)');
     }
-    if (stalenessOf(saved, local.diff).stale) {
+    if (local.head !== saved.result.head || local.base !== saved.target.base || stalenessOf(saved, local.diff).stale) {
       throw new Error('working tree changed since the saved review (run `secondlook review` before posting)');
     }
     const current = await currentBranchPr(deps.gh);
@@ -1345,20 +1507,14 @@ async function postCmd(argv: readonly string[], deps: Deps): Promise<number> {
 
   if (id.pr && (await prHead(id.pr, deps)) !== saved.result.head)
     throw new Error('PR head changed since review. Run sl again before posting.');
-  const selected = openFindings(saved, { includeNotes: values.all });
+  const selected = selectFindings(openFindings(saved, { includeNotes: values.all }), values.select);
   if (mode === 'inline' && selected.length === 0) {
     throw new Error(
       'no open findings to post inline (use `secondlook post summary` to post the score summary, or pass --all for notes)',
     );
   }
 
-  const posted =
-    mode === 'inline'
-      ? await postInline(prTarget, saved.result, saved.diff, deps.gh, {
-          verbose: values.verbose,
-          findings: selected,
-        })
-      : await postSummary(prTarget, saved.result, deps.gh, { verbose: values.verbose });
+  const posted = await postChecked(deps, prTarget, saved.result, mode, values.verbose, saved.diff, selected);
 
   const updated = withPostResult(saved, posted, mode === 'inline' ? selected : []);
   await id.store?.save(id.key, updated);
@@ -1496,7 +1652,11 @@ function fixOptions(settings: { backend: BackendChoice; model?: string }, thinki
 }
 
 /** `secondlook` / `secondlook review`: dashboard, stateful TUI, or direct CLI output. */
-async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: boolean }): Promise<number> {
+async function reviewCmd(
+  argv: readonly string[],
+  deps: Deps,
+  mode: { forceRun: boolean; browse?: boolean },
+): Promise<number> {
   const { values, positionals } = parseArgs({
     args: normalizeArgv(argv),
     allowPositionals: true,
@@ -1514,6 +1674,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       model: { type: 'string' },
       thinking: { type: 'string' },
       'no-tools': { type: 'boolean', default: false },
+      'no-preferences': { type: 'boolean', default: false },
       types: { type: 'string' },
       impact: { type: 'string' },
       context: { type: 'string' },
@@ -1563,14 +1724,10 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
   if (impact !== undefined && impact !== 'signals' && impact !== 'model') {
     throw new Error(`--impact takes signals or model, not "${impact}"`);
   }
-  const {
-    base: settings,
-    fallback,
-    routes,
-  } = reviewPlan(await readDefaults(deps.configPath), values, deps.resolveSettings ?? ((s) => s));
+  const defaults = await readDefaults(deps.configPath);
+  const { base: settings, fallback, routes } = reviewPlan(defaults, values, deps.resolveSettings ?? ((s) => s));
   const { backend, model } = settings;
   if (values.cwd !== undefined) deps = inDirectory(deps, values.cwd);
-  const baseRef = parsed.baseRef;
   const tty = values['no-color'] ? { ...deps.tty, color: false } : deps.tty;
   const explicitState = values.state === undefined ? undefined : resolvePath(deps.cwd, values.state);
   const useTui = deps.tui !== undefined && !values.plain && !values.json && !values.comment && postMode === undefined;
@@ -1588,8 +1745,10 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     }
     parsed.pr.repo = repo;
   }
+  if (mode.browse && (parsed.pr || parsed.prCurrent || values.branch || values.base || !useTui))
+    throw new Error('sl browse requires an interactive terminal and no target; use sl owner/repo#42 --plain instead.');
   if (!parsed.pr && !parsed.prCurrent && !values.branch && values.base === undefined) {
-    if (useTui && !mode.forceRun && !values.sweep) {
+    if (useTui && (mode.browse || (repo && !mode.forceRun && !values.sweep))) {
       const selectedRepo = repo ?? (await checkoutRepo(deps));
       if (!deps.dashboard) throw new Error('PR dashboard unavailable in this host');
       if (deps.signal?.aborted) return 0;
@@ -1610,7 +1769,21 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     }
   }
 
-  const id = await resolveStateIdentity(parsed, deps);
+  const actionPr =
+    explicitState && values.comment && values.base && COMMIT_SHA.test(values.base)
+      ? parsePr(process.env['SECONDLOOK_ACTION_PR'] ?? '', false)
+      : undefined;
+  const automatic = !parsed.pr && !parsed.prCurrent && values.base === undefined ? await localBase(deps) : undefined;
+  const baseRef = automatic?.ref ?? parsed.baseRef;
+  const id = await resolveStateIdentity({ ...parsed, baseRef }, deps);
+  const preferences = values['no-preferences']
+    ? []
+    : await projectPreferences(
+        deps,
+        defaults.preferences,
+        id.pr?.repo ?? actionPr?.repo ?? automatic?.current?.target.repo,
+        !id.pr && !actionPr,
+      );
   const loadedSaved = await loadSavedState(id);
   let saved = loadedSaved.state;
   const warnings: string[] = loadedSaved.corrupt ? [`ignored ${loadedSaved.corrupt}`] : [];
@@ -1633,7 +1806,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     state.options?.endpointHash === endpointHash &&
     JSON.stringify(state.options?.reviewers ?? {}) === JSON.stringify(routes) &&
     (state.options?.thinking ?? DEFAULT_THINKING) === fallback.thinking;
-  const staleWarning = 'files changed while the review ran, so parts of it may be out of date. Run it again.';
+  const staleWarning = id.pr
+    ? 'PR head or base changed during review. Run it again.'
+    : 'files changed while the review ran, so parts of it may be out of date. Run it again.';
 
   const executeReviewPass = async (opts: {
     fresh: boolean;
@@ -1748,7 +1923,11 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         },
       };
 
-      const context = values.context ?? target.context;
+      const localPr = automatic?.current;
+      const context =
+        values.context ??
+        target.context ??
+        ([localPr?.title?.trim(), localPr?.body?.trim()].filter(Boolean).join('\n\n') || undefined);
       const savedMatchesSession =
         saved &&
         matchesSettings(saved) &&
@@ -1795,7 +1974,24 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         host,
       );
       if (signal?.aborted) throw new Error('review cancelled');
+      if (values['no-preferences']) result.preferencesDisabled = true;
+      else if (preferences.length) await addPreferenceNotes(preferences, result, prior, target.diff, host);
+      if (signal?.aborted) throw new Error('review cancelled');
       result.sessions = sessions;
+      const ciPr = actionPr?.repo ? { repo: actionPr.repo, number: actionPr.number } : undefined;
+      const linked = target.pr ?? ciPr ?? localPr?.target ?? postTarget;
+      const baseTip = target.baseTip ?? localPr?.baseRefOid ?? (ciPr ? baseRef : undefined);
+      result.scope = {
+        kind: id.pr || ciPr ? 'pr' : 'local',
+        label: ciPr ? `${ciPr.repo}#${ciPr.number}` : id.label,
+        base: target.base,
+        baseRef: target.baseName ?? localPr?.baseRefName ?? baseRef,
+        ...(baseTip ? { baseTip } : {}),
+        ...(linked ? { pr: `${linked.repo}#${linked.number}` } : {}),
+        untracked: target.untracked,
+        ...(automatic ? { automatic: true } : {}),
+        ...(automatic?.fallback ? { fallback: automatic.fallback } : {}),
+      };
       const broke = result.coverage.failed.length + (result.impact?.error === undefined ? 0 : 1);
       if (result.usage.runs > 0 && broke >= result.usage.runs) {
         throw new Error(`no review ran: ${result.coverage.failed[0]?.error}`);
@@ -1804,6 +2000,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       if (signal?.aborted) throw new Error('review cancelled');
       if (
         saved &&
+        JSON.stringify(saved.result.preferences?.map((p) => p.id)) ===
+          JSON.stringify(result.preferences?.map((p) => p.id)) &&
         !moved &&
         saved.diffHash !== diffHashOf(target.diff) &&
         saved.options?.quick === values.quick &&
@@ -1816,9 +2014,9 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         await writeFile(explicitState, `${JSON.stringify({ ...result, secondlookCacheKey }, null, 2)}\n`);
       }
 
-      let detectedPr = postTarget;
-      let canPostNow = Boolean(postTarget);
-      if (!detectedPr && !moved && useTui) {
+      let detectedPr = linked;
+      let canPostNow = Boolean(postTarget) || localPr?.headRefOid === target.head;
+      if (!detectedPr && !moved && useTui && !automatic) {
         const match = await detectMatchingPr(target.head, deps.gh);
         detectedPr = match.pr;
         canPostNow = match.canPost;
@@ -1855,9 +2053,10 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           ...(values.model !== undefined || values.backend !== undefined ? { explicitRunner: true } : {}),
           ...(values.thinking ? { thinking: values.thinking } : {}),
           ...(values['no-tools'] ? { noTools: true } : {}),
+          ...(values['no-preferences'] ? { noPreferences: true } : {}),
         },
       };
-      if (id.store && !moved) {
+      if (id.store && !moved && !ciPr) {
         await id.store.save(id.key, nextState);
         saved = nextState;
         if (deps.selection)
@@ -1894,12 +2093,16 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       values.model !== undefined ||
       values.thinking !== undefined ||
       values['no-tools'] ||
+      values['no-preferences'] ||
+      preferences.length ||
+      saved?.result.preferences ||
+      saved?.options?.noPreferences ||
       explicitState !== undefined,
     );
     // A saved PR may have moved. Re-check GitHub, the merge base and the rules first.
     // Older branch reviews, like --quick, had only one logic reviewer.
     const initialState =
-      !id.pr && !mode.forceRun && !hasReviewOptions && saved?.options?.quick === false && matchesSettings(saved)
+      values.branch && !mode.forceRun && !hasReviewOptions && saved?.options?.quick === false && matchesSettings(saved)
         ? saved
         : undefined;
     let initialStaleness: Staleness | undefined;
@@ -1930,6 +2133,15 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     }
 
     let activePr: PrTarget | undefined = initialPr;
+    const account = async (): Promise<{ postAs?: string; warning?: string }> => {
+      try {
+        return { postAs: await viewerLogin(deps.gh) };
+      } catch (error) {
+        return { warning: 'Posting disabled: ' + oneLine(message(error)) };
+      }
+    };
+    let identity = initialCanPost ? await account() : {};
+    initialWarning ??= identity.warning;
     let pendingFresh = values.fresh;
     const onReview = async ({
       fresh,
@@ -1953,14 +2165,16 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
             untracked: pass.target.untracked,
           };
         }
-        activePr = pass.postTarget ?? activePr;
+        activePr = pass.postTarget;
+        identity = pass.canPost && !pass.moved ? await account() : {};
         return {
           state: pass.state,
           staleness: { stale: false, changedFiles: 0, empty: false },
           untracked: pass.target.untracked,
           ...(pass.moved ? { movedMessage: staleWarning } : {}),
           ...(pass.prLabel ? { prLabel: pass.prLabel } : {}),
-          canPost: pass.canPost && !pass.moved,
+          ...identity,
+          canPost: Boolean(identity.postAs),
         };
       } finally {
         await pass.target.cleanup();
@@ -1974,7 +2188,8 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       targetLabel: id.label,
       ...(id.kind === 'branch' ? { baseLabel: baseRef } : {}),
       ...(activePr ? { prLabel: `${activePr.repo}#${activePr.number}` } : {}),
-      canPost: initialCanPost,
+      ...(identity.postAs ? { postAs: identity.postAs } : {}),
+      canPost: Boolean(identity.postAs),
       canEditLocal: id.kind === 'branch',
       color: Boolean(tty?.color),
       onReview,
@@ -1997,7 +2212,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         return {
           staleness: nextStale,
           ...(activePr ? { prLabel: `${activePr.repo}#${activePr.number}` } : {}),
-          canPost: match.canPost && !nextStale.stale,
+          canPost: Boolean(identity.postAs) && match.canPost && !nextStale.stale,
         };
       },
       onPost: async (postKind, selected, currentState) => {
@@ -2007,7 +2222,11 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
           if (local.head.endsWith('-dirty')) {
             throw new Error('working tree has uncommitted changes (commit and push first)');
           }
-          if (stalenessOf(currentState, local.diff).stale) {
+          if (
+            local.head !== currentState.result.head ||
+            local.base !== currentState.target.base ||
+            stalenessOf(currentState, local.diff).stale
+          ) {
             throw new Error('files changed since review (press r to re-review before posting)');
           }
           const current = await currentBranchPr(deps.gh);
@@ -2016,18 +2235,20 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
               `local commit ${local.head.slice(0, 12)} differs from PR head ${current.headRefOid.slice(0, 12)} (push first)`,
             );
           }
-          targetPr = current.target;
+          if (
+            !targetPr ||
+            current.target.repo.toLowerCase() !== targetPr.repo.toLowerCase() ||
+            current.target.number !== targetPr.number
+          )
+            throw new Error('PR target changed. Review again before posting.');
           activePr = targetPr;
         }
         if (!targetPr) throw new Error('no pull request target available');
+        if (!identity.postAs || (await viewerLogin(deps.gh)) !== identity.postAs)
+          throw new Error('GitHub account changed. Re-review and confirm again.');
         if (id.pr && (await prHead(id.pr, deps)) !== currentState.result.head)
           throw new Error('PR head changed since review. Re-review before posting.');
-        return postKind === 'inline'
-          ? postInline(targetPr, currentState.result, currentState.diff, deps.gh, {
-              verbose: values.verbose,
-              findings: selected,
-            })
-          : postSummary(targetPr, currentState.result, deps.gh, { verbose: values.verbose });
+        return postChecked(deps, targetPr, currentState.result, postKind, values.verbose, currentState.diff, selected);
       },
       ...(deps.actions
         ? {
@@ -2074,11 +2295,6 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
       deps.write(toText(finalState.result, { ...tty, verbose: values.verbose }));
       if (outcome.lastPost) deps.write(postNotice(outcome.lastPost));
       if (outcome.movedMessage) deps.write(`note: ${outcome.movedMessage}`);
-      if (outcome.untracked && outcome.untracked > 0) {
-        deps.write(
-          `not reviewed: ${outcome.untracked} new ${outcome.untracked === 1 ? 'path' : 'paths'} git does not track yet (git add to include)`,
-        );
-      }
       return min !== undefined && finalState.result.score < min ? 1 : 0;
     }
     if (outcome.emptyMessage) {
@@ -2120,10 +2336,7 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
         state: 'start',
       });
       try {
-        posted =
-          postMode === 'inline'
-            ? await postInline(postTarget, result, target.diff, deps.gh, { verbose: values.verbose })
-            : await postSummary(postTarget, result, deps.gh, { verbose: values.verbose });
+        posted = await postChecked(deps, postTarget, result, postMode, values.verbose, target.diff);
         progress?.emit({ stage: 'post', label: postNotice(posted), state: 'done' });
         if (id.store && pass.state && !moved) {
           await id.store.save(id.key, withPostResult(pass.state, posted, postMode === 'inline' ? result.findings : []));
@@ -2148,7 +2361,6 @@ async function reviewCmd(argv: readonly string[], deps: Deps, mode: { forceRun: 
     if (!values.json && !values.comment) {
       for (const warning of warnings) deps.write(`note: ${warning}`);
     }
-    if (target.untracked > 0 && !values.json && !values.comment) deps.write(leftOut);
     return min !== undefined && result.score < min ? 1 : 0;
   } finally {
     progress?.stop();
@@ -2179,6 +2391,7 @@ export async function main(argv: readonly string[], deps: Deps = realDeps()): Pr
   if (cmd === 'status') return statusCmd(argv.slice(1), deps);
   if (cmd === 'post') return postCmd(argv.slice(1), deps);
   if (cmd === 'fix') return fixCmd(argv.slice(1), deps);
+  if (cmd === 'browse') return reviewCmd(argv.slice(1), deps, { forceRun: false, browse: true });
   if (cmd === 'review') return reviewCmd(argv.slice(1), deps, { forceRun: true });
   return reviewCmd(argv, deps, { forceRun: false });
 }

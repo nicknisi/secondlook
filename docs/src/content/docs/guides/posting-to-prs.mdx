@@ -18,13 +18,15 @@ sl post
 
 # Post open logic findings as deduplicated inline threads + summary
 sl post inline
+sl findings owner/repo#42
+sl post inline owner/repo#42 --select 1,3  # or use the displayed finding IDs
 sl post --inline --all   # also include syntax and style notes
 
 # Or post from a raw v1 Result JSON file (used by CI / GitHub Actions)
 sl post inline --state pr-42.json --base origin/main --pr owner/repo#42
 ```
 
-Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
+Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Open logic findings start checked. Toggle with Space, check the GitHub account and destination, then press `y` to confirm or `n` to cancel. The inline review includes the score but no unchecked finding text. `s` instead publishes the full report. `--post` and `sl post` are explicit approvals, not dry runs. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
 
 ## Sticky summary comments (`--post`)
 
@@ -65,11 +67,13 @@ Resolve an inline thread on GitHub after fixing the issue. If the same problem c
 
 ## Dirty, stale, and unpushed guards
 
-When posting against a local checkout (without `--pr`), secondlook checks these conditions **before spending any model tokens or calling GitHub**:
+When posting against a local checkout (without `--pr`), secondlook checks these conditions before publishing:
 
 1. **Clean working tree:** Refuses if tracked files have uncommitted edits (`-dirty`), so you never post findings referencing lines that do not exist on GitHub.
 2. **Fresh saved state (`sl post`):** Refuses if tracked files changed after the saved review was captured, prompting you to re-review first.
 3. **Matching remote head:** Resolves the current branch's open PR and verifies that local `HEAD` matches the PR's head SHA on GitHub.
+
+Before the write, secondlook rechecks the pushed head and base, including for saved results. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
 
 Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a temporary worktree, so your local working tree can stay dirty while reviewing and posting to any PR.
 

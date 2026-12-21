@@ -11,14 +11,25 @@ const hasJq = spawnSync('jq', ['--version']).status === 0;
 // action.sh is bash, and the stand-in for gh below answers `--jq` with the real jq.
 describe.skipIf(process.platform === 'win32' || !hasJq)('action.sh', () => {
   let dir: string;
+  let sha: string;
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-action-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', args, {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' },
+      }).trim();
+    git('init', '-q');
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'base');
+    sha = git('rev-parse', 'HEAD');
     // gh: logs each call with the token it was given, keeps the posted body, and lists $FAKE_COMMENTS.
     const gh = `#!/usr/bin/env bash
 echo "gh $* token=\${GH_TOKEN:-none}" >> "${dir}/calls.log"
 for a in "$@"; do case "$a" in body=@*) cp "\${a#body=@}" "${dir}/posted.md";; esac; done
 case " $* " in
+  *" pr view "*) echo '{"headRefOid":"${sha}","baseRefOid":"${sha}"}';;
   *" -X "*) ;;
   *) expr=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && expr="$2"; shift; done; echo "\${FAKE_COMMENTS:-[]}" | jq -r "$expr";;
 esac
@@ -29,7 +40,10 @@ echo "cmd $* token=\${GH_TOKEN:-none} gh_token=\${GITHUB_TOKEN:-none}" >> "${dir
 if [ "\${1:-}" = "post" ]; then
   exit 0
 fi
+if [ "\${LAUNCH_FAILED:-}" = true ]; then exit 1; fi
+if [ "$1" = --base ]; then echo '{"head":"${sha}","score":3}' > "$4"; fi
 echo "## Confidence Score: 3/5"
+echo "<sub>Last reviewed commit: ${sha}</sub>"
 echo "args: $*"
 echo "review sees: \${GH_TOKEN:-nothing} \${GITHUB_TOKEN:-nothing}"
 exit "\${FAKE_STATUS:-0}"
@@ -51,11 +65,13 @@ exit "\${FAKE_STATUS:-0}"
   ): { status: number; calls: string[]; cmdCalls: string[]; posted: Promise<string> } => {
     const result = spawnSync('bash', [script], {
       encoding: 'utf8',
+      cwd: dir,
       env: {
         PATH: `${dir}:${process.env['PATH']}`,
         HOME: dir,
         PR: '7',
-        BASE: 'abc123',
+        BASE: sha,
+        PR_HEAD: sha,
         GITHUB_REPOSITORY: 'someone/repo',
         GH_TOKEN: 'ghs_workflowtoken',
         GITHUB_TOKEN: 'ghs_workflowtoken',
@@ -85,7 +101,7 @@ exit "\${FAKE_STATUS:-0}"
     expect(body.startsWith('<!-- secondlook -->\n## Confidence Score: 3/5')).toBe(true);
     expect(body).not.toContain('--quick');
     expect(body).not.toContain('--no-tools');
-    expect(body).toContain(`args: --base abc123 --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
+    expect(body).toContain(`args: --base ${sha} --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --comment`);
   });
 
   it('keeps the workflow token from the review command, and still gives it to gh', async () => {
@@ -159,10 +175,23 @@ exit "\${FAKE_STATUS:-0}"
     expect(run({ BASE: '' }).status).not.toBe(0);
   });
 
+  it('does not start a review for an obsolete event', () => {
+    expect(run({ PR_HEAD: 'a'.repeat(40) })).toMatchObject({ status: 2, cmdCalls: [] });
+  });
+
+  it('does not mistake a launcher failure for a low score, even with matching cached state', () => {
+    const env = { MIN_SCORE: '5', POST: 'inline' };
+    const first = run({ ...env, FAKE_STATUS: '1' });
+    expect(first.status).toBe(1);
+    const failed = run({ ...env, LAUNCH_FAILED: 'true' });
+    expect(failed.status).toBe(2);
+    expect(failed.cmdCalls.filter((line) => line.startsWith('cmd post'))).toHaveLength(1);
+  });
+
   it('posts nothing when the review could not run', async () => {
     const { status, calls, cmdCalls } = run({ FAKE_STATUS: '2' });
     expect(status).toBe(2);
-    expect(calls).toEqual([]);
+    expect(calls).toEqual([expect.stringContaining('gh pr view 7')]);
     expect(cmdCalls).toHaveLength(1);
   });
 
@@ -175,18 +204,24 @@ exit "\${FAKE_STATUS:-0}"
     });
     expect(status).toBe(1);
     // Inline mode delegates posting to `secondlook post inline` instead of issue-comment gh api calls.
-    expect(calls).toEqual([]);
+    expect(calls).toEqual([expect.stringContaining('gh pr view 7'), expect.stringContaining('gh pr view 7')]);
     expect(cmdCalls).toHaveLength(2);
     expect(cmdCalls[0]).toContain('--backend anthropic');
     expect(cmdCalls[0]).toContain('token=none gh_token=none');
     expect(cmdCalls[1]).toContain(
-      `post inline --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --base abc123 --pr someone/repo#7`,
+      `post inline --state ${dir}/.cache/secondlook/someone/repo/pr-7.json --base ${sha} --pr someone/repo#7`,
     );
     expect(cmdCalls[1]).toContain('token=ghs_workflowtoken');
   });
 
   it('forwards no-tools only to the review and isolates its state from tool-enabled runs', () => {
-    const { status, cmdCalls } = run({ BACKEND: 'pi', NO_TOOLS: 'true', POST: 'inline', FAKE_STATUS: '1' });
+    const { status, cmdCalls } = run({
+      BACKEND: 'pi',
+      NO_TOOLS: 'true',
+      POST: 'inline',
+      MIN_SCORE: '5',
+      FAKE_STATUS: '1',
+    });
     expect(status).toBe(1);
     expect(cmdCalls).toHaveLength(2);
     expect(cmdCalls[0]).toContain('--no-tools');
@@ -214,7 +249,7 @@ exit "\${FAKE_STATUS:-0}"
   it('skips post=inline when the review fails with status 2', () => {
     const failed = run({ POST: 'inline', FAKE_STATUS: '2' });
     expect(failed.status).toBe(2);
-    expect(failed.calls).toEqual([]);
+    expect(failed.calls).toEqual([expect.stringContaining('gh pr view 7')]);
     expect(failed.cmdCalls).toHaveLength(1);
   });
 

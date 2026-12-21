@@ -81,8 +81,6 @@
     "extensions": [
       "./src/pi.ts"
     ],
-    "prompts": [
-      "./prompts/high-five.md"
-    ]
+    "prompts": []
   }
 }

@@ -1,5 +1,5 @@
 import { diffSnippet, parseDiff, type ChangedFile } from './diff.js';
-import { deltaLine, findingDetail, findingFingerprint, reviewerLines } from './format.js';
+import { deltaLine, findingDetail, findingFingerprint, reviewerLines, ruleLine, scopeLine } from './format.js';
 import type { PostMode, PostResult } from './post.js';
 import { counts } from './score.js';
 import {
@@ -259,6 +259,8 @@ export interface TuiReviewRun {
   emptyMessage?: string;
   untracked?: number;
   movedMessage?: string;
+  warning?: string;
+  postAs?: string;
   prLabel?: string;
   canPost?: boolean;
 }
@@ -270,6 +272,7 @@ export interface TuiOptions {
   /** Target name shown in the header (e.g. `feat/tui` or `owner/repo#42`). */
   targetLabel: string;
   baseLabel?: string;
+  postAs?: string;
   prLabel?: string;
   canPost?: boolean;
   /** True for local branch checkouts (enables `f` fix with pi and `e` open in editor). */
@@ -324,6 +327,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   let staleness: Staleness | undefined = options.initialStaleness;
   let prLabel: string | undefined =
     options.prLabel ?? (state?.target.pr ? `${state.target.pr.repo}#${state.target.pr.number}` : undefined);
+  let postAs = options.postAs;
   let canPost = Boolean(options.canPost && options.onPost);
   const canEditLocal = options.canEditLocal ?? true;
   let emptyMessage = options.emptyMessage;
@@ -969,7 +973,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 
   const buildConfirmModal = (pending: Extract<TuiMode, { kind: 'confirmPost' }>): string[] => {
     const targetName = prLabel ?? 'the PR';
-    const lines: string[] = [''];
+    const lines: string[] = [postAs ? '  Posting as @' + oneLine(postAs) + ' via gh' : ''];
     if (pending.postMode === 'summary') {
       lines.push(`  ${fg(C.white, `Post or update 1 sticky summary comment on ${targetName}?`, true, '1')}`);
       lines.push(
@@ -979,7 +983,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       lines.push(
         `  ${fg(C.white, `Post ${pending.chosen.length} checked ${pending.chosen.length === 1 ? 'finding' : 'findings'} as inline comments on ${targetName}?`, true, '1')}`,
       );
-      lines.push('');
+      lines.push('  Includes the score and a summary, not unchecked findings.');
       for (const finding of pending.chosen.slice(0, 4)) {
         lines.push(
           `  ${fg(C.sky, '•', true, '36')} ${fg(C.amber, finding.priority, true, '33')} ${fg(C.ice, clip(`${oneLine(finding.path)}:${finding.line}  ${oneLine(finding.title)}`, 58), false, '0')}`,
@@ -1031,9 +1035,10 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
       const impactBadge = state.result.impact
         ? ` ${fg(impactColor, `impact ${state.result.impact.level}/5`, false, '33')}`
         : '';
-      const freshBadge = staleness?.stale
-        ? ` ${pill(`stale · ${staleness.changedFiles}f`, C.amber, C.p1Bg, '33')}`
-        : ` ${fg(C.emerald, '✓ synced', false, '32')}`;
+      const freshBadge =
+        staleness?.stale || movedMessage
+          ? ` ${pill(movedMessage ? 'stale' : `stale · ${staleness?.changedFiles}f`, C.amber, C.p1Bg, '33')}`
+          : ` ${fg(C.emerald, '✓ synced', false, '32')}`;
       rightTop = `${scoreBadge}${impactBadge}${freshBadge}  `;
     } else {
       rightTop = `${fg(C.muted, 'no review yet', false, '2')}  `;
@@ -1081,6 +1086,15 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
     const headerRow2 = joinRow(leftRow2, rightRow2, cols);
 
     const delta = state && mode.kind !== 'reviewing' ? deltaLine(state.result) : undefined;
+    const scope = state?.result.scope;
+    const details =
+      state && scope
+        ? [
+            scopeLine(state.result),
+            ...(untracked ? [`${untracked} untracked skipped`] : []),
+            ruleLine(state.result),
+          ].join(' · ')
+        : '';
     // Staleness takes precedence over the review comparison.
     const headerRow3 =
       staleness?.stale && mode.kind !== 'reviewing'
@@ -1097,7 +1111,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
             )
           : delta
             ? fg(C.sky, '  ' + clip(oneLine(delta), cols - 3))
-            : fg(C.border, '─'.repeat(cols), false, '2');
+            : details && mode.kind !== 'reviewing'
+              ? fg(C.slate, '  ' + clip(details, cols - 3))
+              : fg(C.border, '─'.repeat(cols), false, '2');
 
     // Main body height: total rows - 3 header - 2 footer
     const bodyHeight = Math.max(8, rows - 5);
@@ -1403,6 +1419,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         movedMessage = runResult.movedMessage;
         const pr = runResult.state?.target.pr;
         prLabel = runResult.prLabel ?? (pr ? `${pr.repo}#${pr.number}` : prLabel);
+        postAs = runResult.postAs;
         if (runResult.canPost !== undefined) canPost = runResult.canPost && Boolean(options.onPost);
         if (runResult.staleness !== undefined) staleness = runResult.staleness;
         if (runResult.state) {
@@ -1415,6 +1432,9 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
                 ? `✓ review complete: ${runResult.state.result.score}/5, no findings`
                 : `✓ review complete: ${runResult.state.result.score}/5 (${runResult.state.result.findings.length} ${runResult.state.result.findings.length === 1 ? 'finding' : 'findings'})`,
           };
+          if (runResult.state.result.coverage.failed.length)
+            status = { kind: 'err', text: 'Incomplete review. Press R to retry.' };
+          else if (runResult.warning) status = { kind: 'err', text: runResult.warning };
         } else {
           syncFromState(undefined, true);
         }

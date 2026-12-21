@@ -197,7 +197,9 @@ function rulesSection(paths: readonly string[], rules: ReadonlyMap<string, FileR
   }
   if (docs.size > 0) {
     const lines = [...docs].map(([path, description]) => `- ${path}${description ? `: ${description}` : ''}`);
-    parts.push(`Reference files. Read the ones a rule or finding depends on.\n${lines.join('\n')}`);
+    parts.push(
+      `Reference files. Use only the supplied base versions, never working-tree replacements.\n${lines.join('\n')}`,
+    );
   }
   return parts.join('\n\n');
 }
@@ -388,6 +390,19 @@ export async function review(input: Input, host: Host): Promise<Result> {
     input.skipRules,
   );
   const files = changed.filter((file) => !rules.get(file.path)?.ignored);
+  // Reference documents are guidance too. A checkout under review may have rewritten them.
+  const refs = new Map<string, string | undefined>();
+  for (const file of files) {
+    const applied = rules.get(file.path)!;
+    for (const { path } of applied.docs) {
+      if (!path || path.startsWith('/') || path.split('/').includes('..') || path.includes(':')) continue;
+      if (!refs.has(path)) refs.set(path, await host.readBase(path));
+      const content = refs.get(path);
+      if (content === undefined || applied.sources.includes(path)) continue;
+      applied.sources.push(path);
+      applied.prose.push(`From ${path} (base reference):\n${content}`);
+    }
+  }
   const byPath = new Map(files.map((file) => [file.path, file]));
   const lenses = custom ?? builtIn(types, input.quick, input.sweep);
   const asked = new Set(lenses.map((lens) => lens.name));
@@ -404,7 +419,10 @@ export async function review(input: Input, host: Host): Promise<Result> {
   );
   // A prior Result comes back from disk, so it may be from another version of this shape.
   // Hash misses alone still feed earlier findings into prompts, even from incomplete units.
-  const prior = !input.sweep && input.prior?.version === 1 && !input.prior.sweep ? input.prior : undefined;
+  const previous = !input.sweep && input.prior?.version === 1 && !input.prior.sweep ? input.prior : undefined;
+  const prior = previous?.preferences
+    ? { ...previous, findings: previous.findings.filter((f) => !f.preference) }
+    : previous;
   const before = new Map((prior?.files ?? []).map((file) => [file.path, file.hash]));
   const unchanged = (file: ChangedFile): boolean => before.get(file.path) === keys.get(file.path);
   // A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change
@@ -703,6 +721,10 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
   const impact = await staked;
+  const appliedRules = files.flatMap(({ path }) => {
+    const ids = rules.get(path)?.rules.flatMap((r) => (r.id ? [r.id] : [])) ?? [];
+    return ids.length ? [{ path, ids }] : [];
+  });
 
   return {
     version: 1,
@@ -715,7 +737,11 @@ export async function review(input: Input, host: Host): Promise<Result> {
     files: [...cached, ...reviewed].map(({ path }) => ({ path, hash: keys.get(path) ?? '' })),
     tools: [...host.tools],
     ...(impact ? { impact } : {}),
-    sources: [...new Set(files.flatMap((file) => rules.get(file.path)?.sources ?? []))].sort(),
+    sources: [...new Set(changed.flatMap((file) => rules.get(file.path)?.sources ?? []))].sort(),
+    ...(appliedRules.length ? { appliedRules } : {}),
+    ...(files.length === changed.length
+      ? {}
+      : { ignored: changed.filter((file) => !byPath.has(file.path)).map((file) => file.path) }),
     usage: { ...usage, ms: Math.round(performance.now() - started) },
   };
 }

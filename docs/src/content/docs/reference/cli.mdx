@@ -9,7 +9,8 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 
 | Command | Model calls | What it does |
 | --- | --- | --- |
-| `secondlook [options] [pr]` | None until selection on a TTY | Browse open PRs, or pass a PR to review it directly. Non-interactive runs default to a branch review. |
+| `secondlook [options] [pr]` | Yes (incremental) | Review tracked local changes, or the pushed head of an explicit PR. |
+| `secondlook browse [-R owner/repo]` | None until selection | Browse open PRs in a terminal. |
 | `secondlook doctor [--json]` | None | Check installed CLIs, key presence, and active reviewer assignments without contacting providers. |
 | `secondlook models [reviewer]` | None | Edit an assignment interactively or pass flags. Use `--list` or `--json` to print the lineup. |
 | `secondlook config [--backend name] [--model id]` | None | Show saved and effective settings or update defaults in `$XDG_CONFIG_HOME/secondlook/config.json` (default `~/.config/secondlook/config.json`). |
@@ -56,6 +57,16 @@ sl models verify --reset            # inherit every field
 
 Local reports show reviewer, backend, model, thinking, tokens, and reported USD when available. A requested setting is not a confirmation from the backend. Missing values are labeled, and partially reported totals are not full cost estimates. The JSON `sessions` array describes actual invocations on this run; a cache hit adds no model calls. Posted comments do not include these details.
 
+### Personal preferences
+
+The optional `preferences` array in the same config file adds non-scoring style notes. Each entry needs a unique `id`, a `project` (exact GitHub owner/repo or absolute local root), and an `instruction`. Optional `paths` are repo-relative globs with `!` exclusions. Omit them for a project-wide rule. Set `enabled` to false to disable an entry, or pass `--no-preferences` to skip all entries. For example, this synthetic entry targets one project:
+
+```json
+{ "id": "units", "project": "example/client", "paths": ["src/**"], "instruction": "Flag timeouts whose names omit the unit." }
+```
+
+The default model gets a separate tool-free pass per matching preference and diff batch. Only in-scope, reviewed files are eligible. A saved report includes applied IDs, paths and hashes, not the configuration text. Use `sl status` to detect a settings change, `sl show` for the historical result, or `sl again` to refresh it. A saved opt-out persists on replay. Preference notes can appear in posted summaries, so inspect them before publishing.
+
 ## `secondlook` and `secondlook review`
 
 ```bash
@@ -69,7 +80,8 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 | `-R, --repo <owner/repo>` | `GH_REPO` or a unique GitHub fetch repository | Browse open PRs or qualify a number. A qualified PR or URL works from anywhere. Conflicting explicit repos are rejected. |
 | `--branch` | off | Resume a compatible saved branch review on a TTY, or start one. `--base` also targets the branch. |
 | `--pr [ref]` | none | Review a GitHub PR: number, `owner/repo#number`, PR URL, or omit `ref` to use the current branch's PR. Requires `gh`. Uses the PR title and description as `--context` unless overridden. Cannot be combined with `--base`. |
-| `--base <ref>` | `origin/HEAD` | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
+| `--no-preferences` | off | Omit personal notes without disabling repository rules. |
+| `--base <ref>` | PR base or local Git default | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
 | `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
 | `--inline` | off | Shorthand for `--post inline`. |
 | `--sweep` | off | One thorough pass, no prior findings or cached files. All three logic reviewers per batch plus verification. Cannot combine with `--quick` or notes-only review. |
@@ -104,7 +116,7 @@ Inspects saved branch or PR state with zero model calls. PR freshness compares t
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--pr [ref]` | none | Inspect saved state for a pull request. |
-| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--base <ref>` | latest on this branch | Base ref used by the local branch review. |
 | `--json` | off | Print status as structured JSON. |
 | `--no-color` | off | Disable ANSI colors. |
 | `-h, --help` | - | Print subcommand help. |
@@ -121,8 +133,9 @@ Posts the last saved review to GitHub without running a model, updating `posted`
 | --- | --- | --- |
 | `--inline` | off | Shorthand for `secondlook post inline`. |
 | `--pr [ref]` | none | Post the saved review for a pull request. |
-| `--base <ref>` | `origin/HEAD` | Base ref the local review used (for diff hunk matching in `inline` mode). |
+| `--base <ref>` | saved branch base | Base ref the local review used (for diff hunk matching in `inline` mode). |
 | `--state <file>` | none | Post directly from a raw v1 `Result` JSON file (used by CI / GitHub Action; allows combining `--pr` and `--base`). |
+| `--select <selector>` | all open | Post only the specified finding numbers or IDs from `sl findings` (saved inline reviews only). |
 | `--all` | off | Include syntax/style notes when posting inline (default posts open `logic` findings). |
 | `-v, --verbose` | off | Include full second-look confirmations and note details. |
 | `--json` | off | Print the post result as JSON. |
@@ -143,7 +156,7 @@ Addresses open findings from the last saved review without running a review mode
 | `--editor` | off | Open the finding at `file:line` in `$VISUAL` or `$EDITOR` (falling back to `vi`). |
 | `--all` | off | Include syntax/style notes alongside `logic` findings. |
 | `--pr [ref]` | none | Use saved state for a pull request (supports `--copy` and `--print`). |
-| `--base <ref>` | `origin/HEAD` | Base ref used by the local branch review. |
+| `--base <ref>` | last target | Base ref used by the local branch review. |
 | `--backend <name>` | `auto` | Interactive coding CLI to launch: `pi`, `claude`, or `codex`. |
 | `--model <id>` | CLI default | Model passed to the interactive CLI. |
 | `--thinking <level>` | CLI default | Thinking / effort level passed to the interactive CLI (`pi` and `claude`). |

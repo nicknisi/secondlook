@@ -313,7 +313,7 @@ describe('main', () => {
     const text = fake({ status });
     await main([], text.deps);
     expect(text.out[0]).toContain(`${HEAD.slice(0, 12)}-dirty  `);
-    expect(text.out[1]).toBe('not reviewed: 2 new paths git does not track yet (git add to include)');
+    expect(text.out[0]).toContain('not reviewed: 2 new paths git does not track yet (git add to include)');
 
     const onlyNew = fake({ status: '?? notes.md\n' });
     await main(['--json'], onlyNew.deps);
@@ -865,10 +865,13 @@ describe('secondlook --pr', () => {
     expect(reviewBody.comments[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
   });
 
-  it('never starts a branch review when a bare interactive launch cannot resolve a repo', async () => {
+  it('only opens the dashboard for explicit browsing and defaults to local changes without gh', async () => {
+    const local = fake({ reply: blocker });
+    await main([], { ...local.deps, tui: async (opts) => opts.onReview!({ fresh: false, onProgress: () => {} }) });
+    expect(local.out[0]).toContain('Cancelled job is queued again');
     const run = fake();
     await expect(
-      main([], {
+      main(['browse'], {
         ...run.deps,
         tui: async () => {
           throw new Error('started the report');
@@ -1123,7 +1126,7 @@ describe('secondlook --pr', () => {
         }),
     });
     const openUrl = vi.fn(async (_url: string) => {});
-    await main(['review'], {
+    await main(['review', '--base', 'main'], {
       ...deps,
       actions: { openUrl, openInEditor: vi.fn(), fixWithPi: vi.fn(), copyToClipboard: vi.fn() },
       tui: async (opts) => {
@@ -1333,7 +1336,12 @@ describe('secondlook --pr', () => {
     const postRun = fake({
       gh: (args, stdin) => {
         if (args[0] === 'pr' && args[1] === 'view') {
-          return JSON.stringify({ number: 7, url: 'https://github.com/o/r/pull/7', headRefOid: HEAD });
+          return JSON.stringify({
+            number: 7,
+            url: 'https://github.com/o/r/pull/7',
+            headRefOid: HEAD,
+            baseRefOid: BASE,
+          });
         }
         if (args[1] === 'graphql') {
           return JSON.stringify({
@@ -1484,6 +1492,7 @@ describe('PR entry routes against the explicit URL', () => {
     const run = fake({
       cwd,
       gh: (args, _stdin, directory = cwd) => {
+        if (args[1] === 'user') return 'fixture';
         if (args[1] === 'clone') {
           const repo = repos.find((r) => r.slug === args[2])!;
           checkout = args[3]!;
@@ -1616,7 +1625,7 @@ describe('PR entry routes against the explicit URL', () => {
       if (cwd === repo.cwd) scopes.push([]);
       const choices: { args: string[]; dashboard: boolean }[] = [];
       for (const scope of scopes) {
-        choices.push({ args: scope, dashboard: true });
+        choices.push({ args: ['browse', ...scope], dashboard: true });
         for (const number of ['42', '#42']) refs.push([...scope, number]);
         if (scope[0] !== '--repo') choices.push({ args: [...scope, '--pr'], dashboard: false });
       }
@@ -1740,7 +1749,7 @@ describe('PR entry routes against the explicit URL', () => {
       },
     });
     expect(
-      await main(['-C', cwd], {
+      await main(['browse', '-C', cwd], {
         ...run.deps,
         ghRepo: 'two/jobs',
         dashboard: async () => undefined,
@@ -2081,6 +2090,7 @@ setTimeout(() => {}, 30000);
             data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] } } } },
           });
         }
+        if (args[0] === 'pr') return JSON.stringify({ headRefOid: HEAD, baseRefOid: BASE });
         if (args.includes('repos/someone/repo/pulls/7/reviews') && stdin) {
           postedPayloads.push(stdin);
           return JSON.stringify({ html_url: 'https://github.com/someone/repo/pull/7#pullrequestreview-1' });
@@ -2108,6 +2118,7 @@ setTimeout(() => {}, 30000);
     const cleanPost = fake({
       cwd: dir,
       gh: (args, stdin) => {
+        if (args[0] === 'pr') return JSON.stringify({ headRefOid: HEAD, baseRefOid: BASE });
         if (args.includes('repos/someone/repo/pulls/8/reviews') && stdin) {
           cleanPayloads.push(stdin);
           return JSON.stringify({ html_url: 'https://github.com/someone/repo/pull/8#pullrequestreview-2' });
@@ -2119,6 +2130,21 @@ setTimeout(() => {}, 30000);
       await main(['post', 'inline', '--state', cleanFile, '--base', BASE, '--pr', 'someone/repo#8'], cleanPost.deps),
     ).toBe(0);
     expect(JSON.parse(cleanPayloads[0] ?? '{}')).not.toHaveProperty('comments');
+
+    for (const [headRefOid, baseRefOid] of [
+      [BASE, BASE],
+      [HEAD, 'c'.repeat(40)],
+    ]) {
+      const stale = fake({
+        cwd: dir,
+        git: (args) => (args[0] === 'merge-base' ? args[1]! : ''),
+        gh: (args) => (args[0] === 'pr' ? JSON.stringify({ headRefOid, baseRefOid }) : '[]'),
+      });
+      await expect(
+        main(['post', 'summary', '--state', stateFile, '--pr', 'someone/repo#7'], stale.deps),
+      ).rejects.toThrow(/changed/);
+      expect(stale.ghCalls.some((args) => args.includes('-X'))).toBe(false);
+    }
 
     // Refuses when checked-out commit differs from the state file.
     const mismatch = fake({ cwd: dir, status: ' M src/jobs.ts\n' });

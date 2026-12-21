@@ -53,6 +53,8 @@ export interface Lens {
 }
 
 export interface Finding {
+  /** Non-scoring personal feedback, excluded from the ordinary review cache. */
+  preference?: string;
   /** Stable 12-char code identity. Sweep also uses the normalized title for collisions on one anchor. */
   id?: string;
   priority: Priority;
@@ -123,6 +125,22 @@ export interface ReviewSession extends Usage {
 
 export interface Result {
   version: 1;
+  /** The exact comparison used by the CLI. Older saved results have no scope. */
+  scope?: {
+    kind: 'local' | 'pr';
+    label: string;
+    base: string;
+    baseRef: string;
+    baseTip?: string;
+    pr?: string;
+    untracked: number;
+    automatic?: boolean;
+    fallback?: string;
+  };
+  ignored?: string[];
+  appliedRules?: { path: string; ids: string[] }[];
+  preferences?: { id: string; paths: string[]; hash: string }[];
+  preferencesDisabled?: boolean;
   /** Absent on legacy results and hosts that don't record session metadata. */
   sessions?: ReviewSession[];
   /** Fresh sweep results must not seed incremental reviews. */
