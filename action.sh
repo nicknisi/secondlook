@@ -7,12 +7,38 @@ set -euo pipefail
 state="${STATE_DIR:-$HOME/.cache/secondlook}/$GITHUB_REPOSITORY"
 body="$(mktemp)"
 checkout=''
+install_dir=''
 trap '
   rm -f "$body"
+  if [ -n "$install_dir" ]; then rm -rf -- "$install_dir"; fi
   if [ -n "$checkout" ]; then
     git -C "$workspace" worktree remove --force "$checkout" || true
   fi
 ' EXIT
+
+# Never ask npm to resolve a package in the checkout (including during token-bearing posts).
+resolve_command() {
+  # Also isolate the previous default when a workflow supplied it explicitly.
+  if [ -n "${COMMAND:-}" ] && [ "$COMMAND" != 'npx --yes @nicknisi/secondlook@latest' ]; then
+    # Trusted workflow override: split arguments without expanding checkout globs.
+    read -r -a launcher <<< "$COMMAND"
+    return
+  fi
+  install_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/secondlook.XXXXXXXX") || exit 2
+  (
+    cd "$install_dir" && env -i PATH="$PATH" HOME="$PWD" npm install --prefix "$PWD" \
+      --ignore-scripts --no-audit --no-fund --no-package-lock @nicknisi/secondlook@latest
+  ) || exit 2
+  launcher=("$install_dir/node_modules/.bin/secondlook")
+  [ -x "${launcher[0]}" ] || { echo 'Missing installed secondlook executable.' >&2; exit 2; }
+}
+
+# A full pin needs no checkout in CodeRabbit mode. Named pins are always local refs.
+resolve_base() {
+  if [ -n "${BASE:-}" ] && ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+    BASE=$(git rev-parse --verify --end-of-options "$BASE^{commit}") || exit 2
+  fi
+}
 
 # A base branch can advance even when the PR head and merge base stay the same.
 check_target() {
@@ -20,6 +46,10 @@ check_target() {
   refs=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefOid,baseRefOid) || exit 2
   if [ -z "${PR_HEAD:-}" ]; then
     PR_HEAD=$(jq -er '.headRefOid' <<< "$refs") || exit 2
+  fi
+  # Pin the live tip once per run, never again at publish time.
+  if [ "${SOURCE:-review}" = review ] && [ -z "${BASE:-}" ]; then
+    BASE=$(jq -er '.baseRefOid | select(test("^[0-9a-f]{40}$"))' <<< "$refs") || exit 2
   fi
   if ! [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]] || ! jq -e --arg head "$PR_HEAD" --arg base "${BASE:-}" \
     '.headRefOid == $head and ($base == "" or .baseRefOid == $base)' <<< "$refs" > /dev/null; then
@@ -44,7 +74,10 @@ echo "$marker" > "$body"
 status=0
 case "${SOURCE:-review}" in
   review)
-    : "${BASE:?no base to compare against}"
+    if [ -z "${BASE:-}${EVENT_BASE:-}" ]; then
+      echo 'No base to compare against; supply base outside a pull request event.' >&2
+      exit 2
+    fi
     case "${NO_TOOLS:-false}" in
       true)
         # Auto or saved reviewer routes could select Codex, which cannot disable tools.
@@ -58,8 +91,19 @@ case "${SOURCE:-review}" in
       *) echo "no-tools must be true or false" >&2; exit 2 ;;
     esac
     [[ "$PR" =~ ^[1-9][0-9]*$ ]] || exit 2
-    BASE=$(git rev-parse --verify --end-of-options "$BASE^{commit}") || exit 2
+    resolve_base
     check_target
+    if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+      # Fetch only the validated object, without updating branches or following submodules.
+      if ! git remote get-url origin >/dev/null ||
+        ! GIT_TERMINAL_PROMPT=0 git -c "credential.${GITHUB_SERVER_URL:-https://github.com}.helper=!gh auth git-credential" \
+        fetch --no-tags --no-recurse-submodules --no-write-fetch-head origin "$BASE" ||
+        ! git cat-file -e "$BASE^{commit}"; then
+        echo "Cannot load PR base $BASE from origin; check contents: read and fetch full history." >&2
+        exit 2
+      fi
+    fi
+    resolve_command
     mkdir -p "$state"
     state=$(cd "$state" && pwd)
     # A stable path keeps the CLI cache usable. Never reset or clean the caller's checkout.
@@ -86,10 +130,8 @@ case "${SOURCE:-review}" in
     fi
     # `--context=...` keeps a title or body starting with `-` from looking like another option to parseArgs.
     [ -z "$context" ] || args+=("--context=$context")
-    # COMMAND is split on spaces on purpose: it is a command line written in the workflow file.
-    # It runs without the workflow token: the review reads files a pull request can change, and what it writes is posted below.
-    # shellcheck disable=SC2086
-    env -u GH_TOKEN -u GITHUB_TOKEN SECONDLOOK_ACTION_PR="$GITHUB_REPOSITORY#$PR" $COMMAND "${args[@]}" >> "$body" || status=$?
+    # The review reads files a pull request can change. Only publishing needs the workflow token.
+    env -u GH_TOKEN -u GITHUB_TOKEN SECONDLOOK_ACTION_PR="$GITHUB_REPOSITORY#$PR" "${launcher[@]}" "${args[@]}" >> "$body" || status=$?
     [ "$status" -le 1 ] || exit "$status"
     # Exit 1 can also mean the launcher failed. Never post a previous run's state in that case.
     if ! score=$(jq -er --arg head "$PR_HEAD" --argjson min "${MIN_SCORE:-0}" --argjson status "$status" \
@@ -107,8 +149,9 @@ case "${SOURCE:-review}" in
     # No model runs here and no file of the pull request is read: it asks GitHub for the review threads, which takes the token.
     args=(threads --pr "$PR" --comment)
     [ -z "${MIN_SCORE:-}" ] || args+=(--min-score "$MIN_SCORE")
-    # shellcheck disable=SC2086
-    $COMMAND "${args[@]}" >> "$body" || status=$?
+    resolve_base
+    resolve_command
+    "${launcher[@]}" "${args[@]}" >> "$body" || status=$?
     ;;
   *)
     echo "source must be review or coderabbit, not \"$SOURCE\"" >&2
@@ -121,8 +164,7 @@ esac
 if [ "$post" = "inline" ]; then
   check_target
   # Zero model calls here: posts deduplicated inline hunk comments from the saved Result JSON using the workflow token.
-  # shellcheck disable=SC2086
-  $COMMAND post inline --state "$state/pr-$PR.json" --base "$BASE" --pr "$GITHUB_REPOSITORY#$PR"
+  "${launcher[@]}" post inline --state "$state/pr-$PR.json" --base "$BASE" --pr "$GITHUB_REPOSITORY#$PR"
   exit "$status"
 fi
 

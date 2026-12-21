@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,30 +12,40 @@ const hasJq = spawnSync('jq', ['--version']).status === 0;
 describe.skipIf(process.platform === 'win32' || !hasJq)('action.sh', () => {
   let dir: string;
   let sha: string;
+  let git: (...args: string[]) => string;
 
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-action-'));
-    const git = (...args: string[]) =>
+    git = (...args: string[]) =>
       execFileSync('git', args, {
         cwd: dir,
         encoding: 'utf8',
         env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' },
       }).trim();
     git('init', '-q');
-    git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'base');
+    git('config', 'user.name', 'test');
+    git('config', 'user.email', 'test@example.org');
+    await writeFile(join(dir, '.npmrc'), '# trusted base');
+    git('add', '.npmrc');
+    git('commit', '-qm', 'base');
+    await writeFile(join(dir, '.npmrc'), 'registry=https://sentinel.invalid/');
+    await writeFile(join(dir, 'package.json'), '{}');
+    git('add', '.npmrc', 'package.json');
+    git('commit', '-qm', 'change package configuration');
     sha = git('rev-parse', 'HEAD');
     // gh: logs each call with the token it was given, keeps the posted body, and lists $FAKE_COMMENTS.
     const gh = `#!/usr/bin/env bash
 echo "gh $* token=\${GH_TOKEN:-none}" >> "${dir}/calls.log"
 for a in "$@"; do case "$a" in body=@*) cp "\${a#body=@}" "${dir}/posted.md";; esac; done
 case " $* " in
-  *" pr view "*) echo '{"headRefOid":"${sha}","baseRefOid":"${sha}"}';;
+  *" pr view "*) jq -nc --arg h '${sha}' --arg b "\${LIVE_BASE:-${sha}}" '{headRefOid:$h,baseRefOid:$b}';;
   *" -X "*) ;;
   *) expr=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && expr="$2"; shift; done; echo "\${FAKE_COMMENTS:-[]}" | jq -r "$expr";;
 esac
 `;
     // The review command: logs each invocation with its token visibility, prints args, and exits with $FAKE_STATUS on review runs.
     const review = `#!/usr/bin/env bash
+echo "$0" >> "${dir}/executables"
 echo "cmd $* token=\${GH_TOKEN:-none} gh_token=\${GITHUB_TOKEN:-none}" >> "${dir}/cmd.log"
 if [ "\${1:-}" = "post" ]; then
   exit 0
@@ -43,7 +53,7 @@ fi
 if [ "\${LAUNCH_FAILED:-}" = true ]; then exit 1; fi
 if [ "$1" = --base ]; then echo '{"head":"${sha}","score":3}' > "$4"; fi
 echo "## Confidence Score: 3/5"
-echo "<sub>Last reviewed commit: ${sha}</sub>"
+echo "<sub>Last reviewed commit: \${REVIEWED_HEAD:-${sha}}</sub>"
 echo "args: $*"
 echo "review sees: \${GH_TOKEN:-nothing} \${GITHUB_TOKEN:-nothing}"
 exit "\${FAKE_STATUS:-0}"
@@ -60,12 +70,10 @@ exit "\${FAKE_STATUS:-0}"
     await rm(dir, { recursive: true, force: true });
   });
 
-  const run = (
-    env: Record<string, string> = {},
-  ): { status: number; calls: string[]; cmdCalls: string[]; posted: Promise<string> } => {
+  const run = (env: Record<string, string> = {}, cwd = dir) => {
     const result = spawnSync('bash', [script], {
       encoding: 'utf8',
-      cwd: dir,
+      cwd,
       env: {
         PATH: `${dir}:${process.env['PATH']}`,
         HOME: dir,
@@ -87,11 +95,48 @@ exit "\${FAKE_STATUS:-0}"
       .filter(Boolean);
     return {
       status: result.status ?? -1,
+      stderr: result.stderr,
       calls,
       cmdCalls,
       posted: readFile(join(dir, 'posted.md'), 'utf8').catch(() => ''),
     };
   };
+
+  it.each(['inline', 'coderabbit'])('isolates default package resolution for %s', async (mode) => {
+    const manager = `#!/usr/bin/env bash
+set -eu
+echo "$*" >> '${dir}/installs'
+if [ -e .npmrc ] || [ -e package.json ] || ! [ "$HOME" -ef "$PWD" ] || [ -n "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${OPENAI_API_KEY:-}" ]; then
+  echo sentinel >> '${dir}/unsafe'
+  exit 2
+fi
+mkdir -p node_modules/.bin
+cp '${dir}/review' node_modules/.bin/secondlook
+`;
+    for (const name of ['npm', 'npx']) await writeFile(join(dir, name), manager, { mode: 0o755 });
+    const base = git('rev-parse', 'HEAD^');
+    if (mode === 'inline') git('checkout', '-q', '--detach', base);
+    const result = run({
+      BASE: base,
+      LIVE_BASE: base,
+      COMMAND: mode === 'inline' ? '' : 'npx --yes @nicknisi/secondlook@latest',
+      OPENAI_API_KEY: 'secret',
+      STATE_DIR: join(dir, 'state'),
+      ...(mode === 'inline' ? { POST: 'inline' } : { SOURCE: 'coderabbit' }),
+    });
+    await expect(readFile(join(dir, 'unsafe'))).rejects.toThrow('ENOENT');
+    expect(result.status, result.stderr).toBe(0);
+    const installs = (await readFile(join(dir, 'installs'), 'utf8')).trim().split('\n');
+    expect(installs).toHaveLength(1);
+    expect(installs[0]).toContain('@nicknisi/secondlook@latest');
+    expect(installs[0]).toContain('--ignore-scripts');
+    const paths = (await readFile(join(dir, 'executables'), 'utf8')).trim().split('\n');
+    expect(new Set(paths).size).toBe(1);
+    expect(paths[0]).toMatch(/^\/.*\/node_modules\/\.bin\/secondlook$/);
+    expect(paths[0]).not.toContain(dir);
+    expect(result.cmdCalls).toHaveLength(mode === 'inline' ? 2 : 1);
+    expect(result.cmdCalls.at(-1)).toContain('token=ghs_workflowtoken');
+  });
 
   it('posts a first comment that starts with its marker', async () => {
     const { status, calls, posted } = run();
@@ -173,6 +218,59 @@ exit "\${FAKE_STATUS:-0}"
   it('refuses a source it does not know, and a review with no base', async () => {
     expect(run({ SOURCE: 'greptile' })).toMatchObject({ status: 2, calls: [] });
     expect(run({ BASE: '' }).status).not.toBe(0);
+  });
+
+  it('refreshes only the event default on rerun, fetching the exact missing tip from origin', () => {
+    const remote = join(dir, 'remote');
+    git('clone', '-q', '.', remote);
+    git(
+      '-C',
+      remote,
+      '-c',
+      'user.name=test',
+      '-c',
+      'user.email=test@example.org',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      'advance',
+    );
+    const live = git('-C', remote, 'rev-parse', 'HEAD');
+    git('remote', 'add', 'origin', remote);
+    const event = { EVENT_BASE: sha, LIVE_BASE: live };
+    for (const BASE of [sha, 'HEAD']) {
+      expect(run({ ...event, BASE })).toMatchObject({ status: 2, cmdCalls: [] });
+    }
+    const result = run({ ...event, BASE: '', POST: 'inline' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.cmdCalls).toHaveLength(2);
+    for (const call of result.cmdCalls) expect(call).toContain(`--base ${live}`);
+    expect(git('rev-parse', 'HEAD')).toBe(sha);
+    expect(git('rev-parse', `${live}^{commit}`)).toBe(live);
+  });
+
+  it('fails clearly when the live base is unavailable', () => {
+    const live = 'b'.repeat(40);
+    const result = run({ EVENT_BASE: sha, BASE: '', LIVE_BASE: live });
+    expect(result).toMatchObject({ status: 2, cmdCalls: [] });
+    expect(result.stderr).toContain(live);
+  });
+
+  it('checks CodeRabbit output against the live head without a checkout or an event base pin', async () => {
+    const empty = join(dir, 'empty');
+    await mkdir(empty);
+    const env = { SOURCE: 'coderabbit', BASE: '', EVENT_BASE: 'b'.repeat(40), GIT_CEILING_DIRECTORIES: dir };
+    expect(run({ ...env, REVIEWED_HEAD: 'a'.repeat(40) }, empty).status).toBe(2);
+    expect(run({ ...env, BASE: env.EVENT_BASE }, empty).status).toBe(2);
+    expect(run(env, empty).status).toBe(0);
+    expect(run({ ...env, BASE: sha }, empty).status).toBe(0);
+  });
+
+  it('resolves an explicit CodeRabbit base ref and rejects a stale tip', () => {
+    git('branch', 'target');
+    const env = { SOURCE: 'coderabbit', BASE: 'target' };
+    expect(run({ ...env, LIVE_BASE: 'a'.repeat(40) }).status).toBe(2);
+    expect(run(env).status).toBe(0);
   });
 
   it('does not start a review for an obsolete event', () => {

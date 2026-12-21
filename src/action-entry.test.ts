@@ -15,7 +15,7 @@ set -eu
 case "$*" in
   'pr view 7 -R someone/repo --json headRefOid,baseRefOid')
     if [ -e "$HOME/moved" ]; then exec head -1 "$HOME/moved"; fi
-    echo "{\\"headRefOid\\":\\"$PR_HEAD\\",\\"baseRefOid\\":\\"$BASE\\"}" ;;
+    echo "{\\"headRefOid\\":\\"$PR_HEAD\\",\\"baseRefOid\\":\\"$LIVE_BASE\\"}" ;;
   'api graphql '*)
     if [ -e "$HOME/review" ]; then
       jq '{data:{repository:{pullRequest:{reviewThreads:{pageInfo:{hasNextPage:false},nodes:[.comments[] | {isResolved:false,comments:{nodes:[{body}]}}]}}}}}' "$HOME/review"
@@ -101,12 +101,14 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
       expect(step.env).toMatchObject({
         PR_HEAD: '${{ github.event.pull_request.head.sha }}',
         BASE: '${{ inputs.base }}',
+        EVENT_BASE: '${{ github.event.pull_request.base.sha }}',
         PR: '${{ inputs.pr }}',
         GH_TOKEN: '${{ github.token }}',
         POST: '${{ inputs.post }}',
         MIN_SCORE: '${{ inputs.min-score }}',
       });
-      expect(action.inputs.base.default).toBe('${{ github.event.pull_request.base.sha }}');
+      expect(action.inputs.base.default).toBe('');
+      expect(action.inputs.command.default).toBe('');
       const run = (post: string, status: number, extra = {}) => {
         const result = spawnSync('bash', ['-c', step.run], {
           cwd: repo,
@@ -120,7 +122,9 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
             GITHUB_REPOSITORY: 'someone/repo',
             GH_REPO: 'someone/repo',
             PR: '7',
-            BASE: base,
+            BASE: '',
+            EVENT_BASE: git('rev-parse', `${base}^`),
+            LIVE_BASE: base,
             PR_HEAD: head,
             COMMAND: `node ${home}/dist/bin.js`,
             BACKEND: 'pi',

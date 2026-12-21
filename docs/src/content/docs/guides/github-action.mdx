@@ -52,7 +52,7 @@ jobs:
 ```
 
 - **How it works:** On `ubuntu-latest`, `backend` defaults to `auto`, detects `ANTHROPIC_API_KEY` (or `OPENAI_API_KEY`), and runs secondlook's built-in direct API backend with strictly repo-confined `read`, `grep`, and `find` tools.
-- **What gets reviewed:** With `fetch-depth: 0`, the default checkout can be GitHub's synthetic merge. The Action creates a separate, clean Git worktree at the pushed PR head. It compares that commit to the merge base with the event's base SHA and reads guidance from that merge base, not from PR edits or the runner's working files. Both commits and their history must be available locally.
+- **What gets reviewed:** With `fetch-depth: 0`, the default checkout can be GitHub's synthetic merge. The Action creates a separate, clean Git worktree at the pushed PR head. It compares that commit to the merge base with the **live PR base tip** and reads guidance from that merge base, not from PR edits or the runner's working files. Keep full history and the pushed head available locally. If the live base commit is missing, the Action tries to fetch that exact SHA from `origin` and stops if it cannot.
 - **Incremental re-reviews:** The cache can carry unchanged files forward across pushes. GitHub only saves this cache on successful jobs. Even without a cache, inline mode checks unresolved threads on GitHub for matching finding markers before posting. Keep the per-PR concurrency group to avoid overlapping publishers.
 - **OpenAI or compatible providers:** Swap `ANTHROPIC_API_KEY` for `OPENAI_API_KEY` (and optionally set `OPENAI_BASE_URL` and `model` for OpenRouter or another OpenAI-compatible gateway).
 - **Sticky summary instead of inline threads:** Omit `post: inline` (or set `post: summary`) to keep a single `<!-- secondlook -->` issue comment updated on every push.
@@ -110,7 +110,7 @@ Choose `pi`, `claude`, `anthropic`, or `openai` explicitly. Codex's read-only sa
 
 ## CodeRabbit mode (`ubuntu-latest`, no model)
 
-No model sessions run and no PR files are read, so this runs on `ubuntu-latest` with zero API keys:
+No model sessions run and no PR files are read, so this runs on `ubuntu-latest` without a checkout or model API keys. Before posting, the reviewed commit must match the live PR head and any event head. A base branch advance alone does not invalidate thread scoring. If you explicitly supply `base`, it must match the live base tip too. Use a full SHA without a checkout; a named ref requires a checkout where Git can resolve it.
 
 ```yaml
 name: score
@@ -140,7 +140,7 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 | `source` | `review` | `review` runs secondlook's own review. `coderabbit` scores CodeRabbit's unresolved threads instead. |
 | `post` | `summary` | `summary` upserts one sticky `<!-- secondlook -->` issue comment. `inline` posts deduplicated inline hunk review threads plus a review summary (`source: review` only). |
 | `pr` | Event pull request number | Pull request number, for workflows triggered by events without one. |
-| `base` | Event pull request base SHA | Commit or local ref that resolves to the current PR base tip. Without a PR event, supply `pr` and `base`; the Action reads the head SHA from GitHub. |
+| `base` | Live PR base tip for PR reviews; none for CodeRabbit | Pin a commit or local ref to the exact current PR base tip. Explicit pins are never refreshed. For reviews without a PR event, supply `pr` and `base`; the Action reads the head SHA from GitHub. |
 | `backend` | `auto` (empty) | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. Empty auto-detects installed CLIs then `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. |
 | `model` | Backend default | Model id for the review sessions (for example `claude-sonnet-4-6` or `gpt-5.4`). |
 | `thinking` | CLI default (`medium`) | Thinking level for the review sessions. |
@@ -150,17 +150,18 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 | `min-score` | none | Fail the job when the score is below this (1 to 5). The comment/review is still posted either way. |
 | `impact` | none | `signals` or `model`, to include the impact level in the PR comment. |
 | `context` | PR title and description | Passed as `--context` on every review run (sets reviewer scope and enables Alignment when `impact` is `model`). |
-| `command` | `npx --yes @nicknisi/secondlook@latest` | Command used to invoke `secondlook`. Point it at a preinstalled binary on your runner to skip `npx`. |
+| `command` | empty | The default installs the latest package once per run outside the checkout. Override only with a trusted installed command, preferably an absolute path. |
 | `state-dir` | `~/.cache/secondlook` | Directory for incremental re-review state (`pr-<number>.json`). Pair with `actions/cache` on `ubuntu-latest`, or keep on disk on self-hosted runners. |
 
 ## Exit behavior
 
 - Exit code `0` or `1` (under `min-score`): the Action still posts the sticky comment or inline review, then exits with that status so branch protection sees the failure.
-- Exit code `2` (review could not run, stale review, or CodeRabbit check is not complete): the Action exits without posting or overwriting an existing comment. Review mode checks GitHub's head and base SHAs before starting and again before publishing. If either changed, run on the latest event rather than retrying the old one.
+- Exit code `2` (review could not run, stale review, or CodeRabbit check is not complete): the Action exits without posting or overwriting an existing comment. Review mode checks GitHub's head and base SHAs before starting and again before publishing. Both tips must still match exactly, even if the merge base is unchanged. If only the base advanced, rerun the same event with `base` omitted: each run pins the live tip at startup. Update any explicit pin yourself. If the head changed, use the event for the new head.
 
 ## Security notes
 
 - **Restrict fork PRs on public repos:** Keep `if: github.event.pull_request.head.repo.full_name == github.repository` (and do not use `pull_request_target` with untrusted checkout) so outside forks cannot spend your API key or run untrusted code with repository secrets.
+- **Command resolution:** The default (and the former `npx --yes @nicknisi/secondlook@latest` command) uses an isolated `npm install` with lifecycle scripts disabled, a temporary home and only the runner's `PATH` inherited. Neither the checkout's `.npmrc` nor its local packages select the executable. Review, inline posting and CodeRabbit use the absolute installed executable. Custom commands bypass this isolation and can receive the workflow token during posting or thread scoring.
 - **Token separation (both `summary` and `inline`):** `action.sh` strips `GH_TOKEN` and `GITHUB_TOKEN` (`env -u GH_TOKEN -u GITHUB_TOKEN`) while running the review. Posting runs in a separate zero-model step (`gh api` for `summary`, or `secondlook post inline --state ...` for `inline`) only after all model sessions exit.
 - **Strict comment ownership:** In `summary` mode, `action.sh` updates only comments authored by `github-actions[bot]` that start with `<!-- secondlook -->`.
 - **Self-hosted runner OS isolation:** When using CLI backends on a self-hosted runner, run as a dedicated OS user without access to unrelated sensitive files. (On `ubuntu-latest` with direct `anthropic` or `openai` API backends, `read`/`grep`/`find` are strictly confined inside the repository root.)
