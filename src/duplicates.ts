@@ -1,6 +1,7 @@
 import { counts } from './score.js';
 import type { Finding, Result } from './types.js';
 
+export const VERIFIED_DUPLICATE = 'verifier confirmed the same root cause as finding';
 export const OVERLAP = 'overlapping evidence and suggested repair';
 
 const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));

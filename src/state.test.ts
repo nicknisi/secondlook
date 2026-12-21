@@ -225,6 +225,12 @@ describe('review follow-ups', () => {
 });
 
 describe('formatFixPrompt and formatRelativeAge', () => {
+  it('marks downgraded claims clearly and asks to investigate counterevidence before acting', () => {
+    const prompt = formatFixPrompt([{ ...F1, priority: 'P2', was: 'P1', check: 'Reopening triggers a new workflow.' }]);
+    expect(prompt).toContain('[P2, downgraded from P1]');
+    expect(prompt).toContain('Second look: Reopening triggers a new workflow.');
+    expect(prompt).toContain('Do not change code for a disproven claim.');
+  });
   it('formats a clean fix prompt and strips control characters from untrusted model text', () => {
     const dirty: Finding = {
       ...F1,

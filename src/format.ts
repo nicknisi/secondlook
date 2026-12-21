@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { OVERLAP } from './duplicates.js';
+import { OVERLAP, VERIFIED_DUPLICATE } from './duplicates.js';
 import { counts } from './score.js';
 import type { Finding, Impact, Result } from './types.js';
 
@@ -191,11 +191,16 @@ export function ruleLine(result: Result): string {
   const named = result.appliedRules?.length
     ? ' · ' + [...new Set(result.appliedRules.flatMap((r) => r.ids.map(oneLine)))].join(', ')
     : '';
+  const limited = result.files.some((file) => file.guidanceTruncated)
+    ? ' · base guidance truncated (check the full base files)'
+    : '';
   const skipped = result.ignored?.length ? ' · ignored: ' + result.ignored.map(oneLine).join(', ') : '';
   const preferences = result.preferencesDisabled
     ? 'off'
-    : result.preferences?.map((p) => `${oneLine(p.id)}: ${p.paths.map(oneLine).join(', ')}`).join('; ');
-  return `rules from: ${result.sources.map(oneLine).join(', ') || 'built-in checks only'}${named}${skipped}${preferences ? ' · preferences: ' + preferences : ''}`;
+    : result.preferences
+        ?.map((p) => `${oneLine(p.id)}: ${p.error ? 'skipped: ' + oneLine(p.error) : p.paths.map(oneLine).join(', ')}`)
+        .join('; ');
+  return `rules from: ${result.sources.map(oneLine).join(', ') || 'built-in checks only'}${named}${limited}${skipped}${preferences ? ' · preferences: ' + preferences : ''}`;
 }
 
 /** A Result as plain (or ANSI-colored) text, for a terminal. */
@@ -281,9 +286,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   for (const { finding, reason: why } of result.dropped) {
     if (
       !verbose &&
-      (why === OVERLAP ||
-        why === 'duplicate finding at the same line' ||
-        why.startsWith('verifier confirmed the same root cause'))
+      (why === OVERLAP || why === 'duplicate finding at the same line' || why.startsWith(VERIFIED_DUPLICATE))
     ) {
       duplicates++;
       continue;

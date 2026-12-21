@@ -33,6 +33,14 @@ For every changed file, secondlook walks directories from the repository root do
 - CodeRabbit `path_filters` apply across the repository: if any positive filter is present, only matching files are reviewed, and `!` patterns always exclude.
 - Invalid JSON or YAML in a config file stops the review with an error rather than silently skipping rules.
 
+When a prompt reviews several files together, guidance that applies to only some of them names those files. For example, a reference scoped to `api/**` does not govern a `web/` change in the same prompt. Different descriptions for the same document keep their own scopes.
+
+## Guidance limits
+
+Each review prompt includes up to 8,000 characters from each rule, guide, instruction, reference document or reference listing. The repository guidance section has a 32,000-character total budget, including headings and file scopes. The prompt marks shortened entries and reports when additional entries were omitted. It tells the reviewer not to fill gaps from the working tree.
+
+The report flags truncated guidance, including on cache hits. In JSON, `files[].guidanceTruncated` identifies files from a batch with shortened guidance. The cache still uses the full applicable base guidance. Editing even an omitted passage invalidates the cached review of files it applies to.
+
 ## Skipping CI-enforced rules
 
 In the TypeScript library, pass `skipRules: ['rule-id']` in `Input` to exclude specific `.greptile/` rule IDs that your linter or CI checks already enforce.

@@ -449,6 +449,113 @@ describe('review', () => {
     }
   });
 
+  it.each([false, true])(
+    'compares same-defect reports across verification batches without extra calls (sweep=%s)',
+    async (sweep) => {
+      const calls: RunRequest[] = [];
+      const host: Host = {
+        tools: [],
+        readBase: async () => undefined,
+        run: async (req) => {
+          calls.push(req);
+          const first = req.prompt.includes('+++ b/src/a.ts');
+          const findings = first
+            ? [
+                p1('src/a.ts', 11, 'Codex preference pass can read excluded files'),
+                p1('src/a.ts', 12, 'Immediate posts include personal notes'),
+              ]
+            : [
+                p1('src/b.ts', 2, 'Preference notes are not diff-only on Codex'),
+                { ...p1('src/b.ts', 3, 'Private notes leak through --inline'), priority: 'P0' },
+                p1('src/b.ts', 4, 'Different permissions bug'),
+              ];
+          if (req.lens === 'verify') {
+            const verdicts = first
+              ? [
+                  { n: 1, keep: true, why: 'Codex still has tools' },
+                  { n: 2, keep: true, why: 'posts everything' },
+                ]
+              : [
+                  { n: 1, keep: true, why: 'same inline post', duplicateOfOtherBatch: 'B1.2' },
+                  { n: 2, keep: true, why: 'same Codex session', duplicateOfOtherBatch: 'B1.1' },
+                  { n: 3, keep: true, why: 'independent' },
+                ];
+            return { text: JSON.stringify({ verdicts }) };
+          }
+          return { text: JSON.stringify({ findings: req.lens === 'general' ? findings : [] }) };
+        },
+      };
+      const result = await review({ diff: A + B, head: 'abc', unitChars: 1, sweep }, host);
+      const verification = calls.filter((c) => c.lens === 'verify');
+      expect(verification).toHaveLength(2);
+      expect(verification[1]?.prompt).toContain('Codex preference pass can read excluded files');
+      expect(verification[1]?.prompt).toContain('B1.2');
+      expect(verification[1]?.prompt).not.toContain('+++ b/src/a.ts');
+      expect(result.findings.map((f) => f.title)).toEqual([
+        'Private notes leak through --inline',
+        'Codex preference pass can read excluded files',
+        'Different permissions bug',
+      ]);
+      expect(result.dropped.filter((d) => d.reason.includes('same root cause'))).toHaveLength(2);
+      expect(result.coverage).toMatchObject({ reviewed: 2, failed: [] });
+      expect(result.usage.runs).toBe(8);
+    },
+  );
+
+  it('rechecks the other side of a duplicate after an unchanged cache hit and removal of the first report', async () => {
+    const host: Host = {
+      tools: [],
+      readBase: async () => undefined,
+      run: async (req) => {
+        const first = req.prompt.includes('+++ b/src/a.ts');
+        const reply =
+          req.lens !== 'verify'
+            ? { findings: [first ? p1('src/a.ts', 11) : p1('src/b.ts', 2)] }
+            : {
+                verdicts: [
+                  { n: 1, keep: true, why: 'same defect', ...(!first ? { duplicateOfOtherBatch: 'B1.1' } : {}) },
+                ],
+              };
+        return { text: JSON.stringify(reply) };
+      },
+    };
+    const input = { diff: A + B, head: 'abc', unitChars: 1 };
+    const prior = await bugs(input, host);
+    expect(prior.score).toBe(3);
+    const cached = await bugs({ ...input, prior }, host);
+    expect(cached.usage.runs).toBe(0);
+    const next = await bugs({ diff: B, head: 'def', prior: cached }, host);
+    expect(next.findings).toMatchObject([{ path: 'src/b.ts', priority: 'P1' }]);
+    expect(next.score).toBe(3);
+  });
+
+  it.each(['unknown', 'downgrade', 'failed', 'no link'])(
+    'retains both cross-batch reports for %s evidence',
+    async (mode) => {
+      const host: Host = {
+        tools: [],
+        readBase: async () => undefined,
+        run: async (req) => {
+          const first = req.prompt.includes('+++ b/src/a.ts');
+          if (req.lens !== 'verify')
+            return { text: JSON.stringify({ findings: [first ? p1('src/a.ts', 11) : p1('src/b.ts', 2)] }) };
+          if (first && mode === 'failed') throw new Error('verifier failed');
+          const vote = {
+            n: 1,
+            keep: !first || mode !== 'downgrade',
+            why: 'independent',
+            ...(!first && mode !== 'no link' ? { duplicateOfOtherBatch: mode === 'unknown' ? 'B1.8' : 'B1.1' } : {}),
+          };
+          return { text: JSON.stringify({ verdicts: [vote] }) };
+        },
+      };
+      const result = await bugs({ diff: A + B, head: 'abc', unitChars: 1 }, host);
+      expect(result.findings).toHaveLength(2);
+      expect(result.dropped).toEqual([]);
+      expect(result.score).toBe(mode === 'downgrade' ? 3 : 2);
+    },
+  );
+
   it('combines verified cross-file reports in normal mode without losing the more serious blocker', async () => {
     const { host, calls } = fake({
       general: { findings: [p1('src/a.ts', 11, 'Caller misses write')] },
@@ -760,6 +867,74 @@ describe('review', () => {
     const result = await bugs({ diff: A + B, head: 'abc' }, host);
     expect(result).toMatchObject({ score: 5, coverage: { files: 0, reviewed: 0, cached: 0 } });
     expect(calls).toHaveLength(0);
+  });
+
+  it('names the exact files for each guide, instruction, reference and description in a mixed unit', async () => {
+    const web = B.replaceAll('src/b.ts', 'web/b.ts');
+    const { host, calls } = fake(
+      {},
+      {
+        'web/AGENTS.md': 'Keep UI accessible.',
+        'src/.greptile/rules.md': 'Validate payloads.',
+        '.greptile/files.json': JSON.stringify({
+          files: [
+            { path: 'policy.md', scope: ['src/**'], description: 'API policy' },
+            { path: 'policy.md', scope: ['web/**'], description: 'UI policy' },
+          ],
+        }),
+        'policy.md': 'Shared policy.',
+      },
+    );
+    await bugs({ diff: A + web + B.replaceAll('src/b.ts', 'other/c.ts'), head: 'abc' }, host);
+    expect(calls).toHaveLength(1);
+    const prompt = calls[0]?.prompt;
+    expect(prompt).toContain('(applies to: web/b.ts)\nFrom web/AGENTS.md:\nKeep UI accessible.');
+    expect(prompt).toContain('(applies to: src/a.ts)\nValidate payloads.');
+    expect(prompt).toContain('(applies to: src/a.ts, web/b.ts)\nFrom policy.md (base reference):\nShared policy.');
+    expect(prompt).toContain('(applies to: src/a.ts)\n- policy.md: API policy');
+    expect(prompt).toContain('(applies to: web/b.ts)\n- policy.md: UI policy');
+  });
+
+  it('bounds each base excerpt and still invalidates the matching file on omitted edits', async () => {
+    const long = 'x'.repeat(100_000);
+    const base = {
+      'AGENTS.md': `Guide start ${long} guide end`,
+      '.greptile/rules.md': `Instructions start ${long} instructions end`,
+      '.greptile/files.json': JSON.stringify({ files: [{ path: 'policy.md', scope: ['src/a.ts'] }] }),
+      'policy.md': `Policy start ${long} policy end`,
+    };
+    const { host, calls } = fake({}, base);
+    const prior = await bugs({ diff: A + B, head: 'abc' }, host);
+    const prompt = calls[0]?.prompt ?? '';
+    for (const source of ['Guide', 'Instructions', 'Policy']) {
+      expect(prompt).toContain(`${source} start`);
+      expect(prompt).not.toContain(`${source.toLowerCase()} end`);
+    }
+    expect(prompt.match(/\[remaining base text omitted\]/g)).toHaveLength(3);
+    expect(prior.files.every((file) => file.guidanceTruncated)).toBe(true);
+    const cached = await bugs({ diff: A + B, head: 'abc', prior }, host);
+    expect(cached.files).toEqual(prior.files);
+    expect(cached.usage.runs).toBe(0);
+    expect(prompt).toContain('never working-tree replacements');
+    base['policy.md'] += ' changed';
+    const next = await bugs({ diff: A + B, head: 'abc', prior }, host);
+    expect(next.coverage).toMatchObject({ reviewed: 1, cached: 1 });
+  });
+
+  it('bounds aggregate guidance including reference descriptions', async () => {
+    const files = Array.from({ length: 80 }, (_, i) => ({ path: `docs/${i}.md`, description: 'd'.repeat(1000) }));
+    const { host, calls } = fake(
+      {},
+      {
+        '.greptile/files.json': JSON.stringify({ files }),
+        ...Object.fromEntries(files.map(({ path }) => [path, 'p'.repeat(250)])),
+      },
+    );
+    await bugs({ diff: A, head: 'abc' }, host);
+    const prompt = calls[0]?.prompt ?? '';
+    expect(prompt.length).toBeLessThan(40_000);
+    expect(prompt).toContain('[additional base guidance omitted]');
+    expect(prompt).toContain('[NEW:11] +const b = 2;');
   });
 
   it('reads scoped reference docs from the base and invalidates cached guidance', async () => {

@@ -139,7 +139,7 @@ export interface Result {
   };
   ignored?: string[];
   appliedRules?: { path: string; ids: string[] }[];
-  preferences?: { id: string; paths: string[]; hash: string }[];
+  preferences?: { id: string; paths: string[]; hash: string; error?: string }[];
   preferencesDisabled?: boolean;
   /** Absent on legacy results and hosts that don't record session metadata. */
   sessions?: ReviewSession[];
@@ -154,7 +154,7 @@ export interface Result {
   dropped: { finding: Finding; reason: string }[];
   coverage: Coverage;
   /** Files fully reviewed or carried over. The hash covers a file's hunks, its rules, the lenses and the tools. Pass the Result back as `prior` to skip the files where none of those moved. */
-  files: { path: string; hash: string }[];
+  files: { path: string; hash: string; guidanceTruncated?: true }[];
   /** The tools the reviewers had. */
   tools: Tool[];
   /** Present only when the host asked for it. It does not change the score. */
