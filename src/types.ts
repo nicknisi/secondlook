@@ -11,6 +11,15 @@ export type FindingType = 'logic' | 'syntax' | 'style';
 export interface Usage {
   tokens?: number;
   usd?: number;
+  /** Complete session counts. Tool calls are assistant requests, not confirmed executions. */
+  breakdown?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    turns: number;
+    toolCalls: number;
+  };
 }
 
 export interface RunRequest {

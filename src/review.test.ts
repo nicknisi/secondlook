@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findingFingerprint } from './format.js';
+import { findingFingerprint, toComment } from './format.js';
 import { review } from './review.js';
 import type { Host, Lens, Result, RunRequest } from './types.js';
 
@@ -306,6 +306,34 @@ describe('review', () => {
       expect(check.calls).toHaveLength(4);
     });
 
+    it('preserves the verifier explanation and counts a repeated same-line repair once', async () => {
+      const repair = 'options.port === undefined ? 8080 : options.port';
+      const first = {
+        ...p1('src/a.ts', 11, 'An explicit null port now becomes 8080'),
+        priority: 'P2',
+        why: 'An explicit null options.port no longer passes through when only undefined should default to 8080.',
+        fix: 'Go back to `' + repair + '`, or check for undefined explicitly.',
+      };
+      const second = {
+        ...p1('src/a.ts', 11, 'Explicit null ports now silently default to 8080'),
+        why: 'The port setting defaults null to 8080 instead of preserving explicit input other than undefined.',
+        fix: 'Restore the `' + repair + '` check.',
+      };
+      const check = async (fix: string) =>
+        review(
+          input,
+          fake({
+            'edge-cases': { findings: [first] },
+            integration: { findings: [{ ...second, fix }] },
+            verify: { verdicts: [{ n: 1, keep: false, why: 'null is not a supported port' }] },
+          }).host,
+        );
+      const found = await check(second.fix);
+      expect(found.findings).toMatchObject([{ priority: 'P2', was: 'P1', check: 'null is not a supported port' }]);
+      expect(found.dropped).toMatchObject([{ finding: { title: first.title } }]);
+      expect((await check('Reject invalid ports with an exception.')).findings).toHaveLength(2);
+    });
+
     it('recognizes a nearby paraphrase that cites an indexed access to the same field', async () => {
       const why =
         'An unresolved thread with missing comments is treated as having an empty body instead of aborting the lookup.';
@@ -506,9 +534,43 @@ describe('review', () => {
       { stage: 'review', label: 'reviewing 1 file (general)', state: 'start' },
       { stage: 'review', label: 'reviewed 1 file (general)', state: 'done' },
       { stage: 'verify', label: 'verifying 1 blocking finding', state: 'start' },
-      { stage: 'verify', label: 'verified 1 blocking finding (0 kept)', state: 'done' },
+      { stage: 'verify', label: 'verified 1 blocker report (0 confirmed before deduplication)', state: 'done' },
     ]);
   });
+
+  it.each([
+    ['pre-existing', '[OLD:10,NEW:10]  const a = 1;'],
+    ['disproved', '[NEW:11] +const b = 2;'],
+  ])('sets aside %s claims only with explicit counterevidence from the same file', async (rejectAs, evidence) => {
+    const { host, calls } = fake({
+      general: { findings: [p1('src/a.ts', 11, 'Incorrect claim')] },
+      verify: { verdicts: [{ n: 1, keep: false, rejectAs, evidence, why: 'The cited line contradicts this claim.' }] },
+    });
+    const result = await bugs({ diff: A, head: 'abc' }, host);
+    expect(calls[1]?.prompt).toContain('rejectAs');
+    expect(result.findings).toEqual([]);
+    expect(result.dropped).toMatchObject([
+      {
+        finding: { title: 'Incorrect claim', check: 'The cited line contradicts this claim.' },
+        reason: expect.stringContaining(rejectAs),
+      },
+    ]);
+    expect(toComment(result)).not.toContain('Incorrect claim');
+    const hit = await bugs({ diff: A, head: 'abc', prior: result }, host);
+    expect(hit.usage.runs).toBe(0);
+    expect(hit.dropped).toEqual(result.dropped);
+  });
+
+  it.each(['[NEW:11] +const b = 2;', '[OLD:10,NEW:10]  made up', '[OLD:1,NEW:1]  export const x = 1;', undefined])(
+    'keeps a downgrade visible without matching old-side evidence: %s',
+    async (evidence) => {
+      const { host } = fake({
+        general: { findings: [p1('src/a.ts', 11)] },
+        verify: { verdicts: [{ n: 1, keep: false, why: 'probably there before', rejectAs: 'pre-existing', evidence }] },
+      });
+      expect((await bugs({ diff: A + B, head: 'abc' }, host)).findings).toMatchObject([{ priority: 'P2', was: 'P1' }]);
+    },
+  );
 
   it('leaves the batch unchecked instead of downgrading a blocker the verifier skipped', async () => {
     const { host } = fake({
@@ -581,7 +643,12 @@ describe('review', () => {
           return { text: JSON.stringify({ findings: req.lens === 'general' ? findings : [] }) };
         },
       };
-      const result = await review({ diff: A + B, head: 'abc', unitChars: 1, sweep }, host);
+      const progress: string[] = [];
+      const result = await review(
+        { diff: A + B, head: 'abc', unitChars: 1, sweep },
+        { ...host, progress: (e) => progress.push(e.label) },
+      );
+      expect(progress.at(-1)).toBe('3 distinct blockers after deduplication');
       const verification = calls.filter((c) => c.lens === 'verify');
       expect(verification).toHaveLength(2);
       expect(verification[1]?.prompt).toContain('Codex preference pass can read excluded files');
@@ -905,6 +972,21 @@ describe('review', () => {
       files: [],
       coverage: { failed: [{ lens: 'verify', error: 'overloaded' }] },
     });
+  });
+
+  it('rechecks transitive callers even when the import is only in the base, including reverted dependencies', async () => {
+    const base = { 'src/b.ts': "import {a} from './a.js';" };
+    const c = B.replaceAll('src/b.ts', 'client.ts').replace('export const y = 2;', "const y = require('./src/b');");
+    const other = B.replaceAll('src/b.ts', 'other.ts');
+    const prior = await bugs({ diff: A + B + c + other, head: 'one' }, fake({}, base).host);
+    for (const dependency of [A.replace('b = 2', 'b = 3'), '']) {
+      const { host, calls } = fake({}, base);
+      const result = await bugs({ diff: dependency + B + c + other, head: 'two', prior }, host);
+      expect(calls[0]?.prompt).toContain('+++ b/src/b.ts');
+      expect(calls[0]?.prompt).toContain('+++ b/client.ts');
+      expect(calls[0]?.prompt).not.toContain('+++ b/other.ts');
+      expect(result.coverage.cached).toBe(1);
+    }
   });
 
   it('reviews only what changed since the prior result and carries the rest over', async () => {

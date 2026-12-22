@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 // Run the installed entry point with a real terminal. Wait for each frame, never sleep between keystrokes.
 const terminal = `
@@ -153,15 +153,21 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     writeFileSync(join(cwd, 'new.txt'), 'untracked\n');
     return cwd;
   }
+  let build: string;
   beforeAll(() => {
+    build = mkdtempSync(join(tmpdir(), 'sl-build-'));
+    execFileSync(resolve('node_modules/.bin/tsgo'), ['-p', 'tsconfig.build.json', '--outDir', join(build, 'dist')]);
+    symlinkSync(resolve('node_modules'), join(build, 'node_modules'), 'dir');
+    writeFileSync(join(build, 'package.json'), '{"type":"module"}');
+    chmodSync(join(build, 'dist/bin.js'), 0o755);
+  });
+  afterAll(() => {
+    if (build) rmSync(build, { recursive: true, force: true });
+  });
+  beforeEach(() => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'sl-entry-')));
     symlinkSync(process.execPath, file('node'));
-    execFileSync(resolve('node_modules/.bin/tsgo'), ['-p', 'tsconfig.build.json', '--outDir', file('dist')]);
-    symlinkSync(resolve('node_modules'), file('node_modules'), 'dir');
-    writeFileSync(file('package.json'), '{"type":"commonjs"}');
-    writeFileSync(file('dist/package.json'), '{"type":"module"}');
-    symlinkSync(file('dist/bin.js'), file('sl'));
-    chmodSync(file('sl'), 0o755);
+    symlinkSync(join(build, 'dist/bin.js'), file('sl'));
     for (const [name, source] of Object.entries({ gh, pi: model })) {
       writeFileSync(file(name), `#!/usr/bin/env node\nconst fs=require('node:fs'), home=process.env.HOME;\n${source}`, {
         mode: 0o755,
@@ -171,7 +177,7 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     local = makeRepo('one');
     dirty = makeRepo('two');
   });
-  afterAll(() => {
+  afterEach(() => {
     if (home) rmSync(home, { recursive: true, force: true });
   });
 
@@ -369,6 +375,54 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       rmSync(config);
     }
   }, 20000);
+
+  it.each([false, true])(
+    'rechecks changes, prior findings and affected callers only after a fast-forward (raw=%s)',
+    (raw) => {
+      const name = raw ? 'raw-history' : 'saved-history';
+      const cwd = makeRepo(name);
+      const g = (...args: string[]) => git(cwd, ...args);
+      const target = 'garen/' + name + '#42';
+      const publish = (head: string, base = g('rev-parse', 'release')) => {
+        g('update-ref', 'refs/pull/42/head', head);
+        writeFileSync(
+          cwd + '.json',
+          JSON.stringify({ ...JSON.parse(read('garen/' + name + '.json')), headRefOid: head, baseRefOid: base }),
+        );
+      };
+      const review = (...flags: string[]) =>
+        JSON.parse(run(home, [target, '--json', ...(raw ? ['--state', file('history.json')] : []), ...flags]));
+      writeFileSync(join(cwd, 'dep.ts'), 'export const value = 1;\n');
+      writeFileSync(join(cwd, 'caller.ts'), "export {value} from './dep.js';\n");
+      writeFileSync(join(cwd, 'unrelated.ts'), 'export const x = 4;\n');
+      g('add', 'dep.ts', 'caller.ts', 'unrelated.ts');
+      g('commit', '-qam', 'initial change');
+      publish(g('rev-parse', 'HEAD'));
+      expect(review().coverage.cached).toBe(0);
+      writeFileSync(join(cwd, 'dep.ts'), 'export const value = 2;\n');
+      g('commit', '-qam', 'update dependency');
+      const next = g('rev-parse', 'HEAD');
+      publish(next);
+      const start = read('prompts').length;
+      const updated = review();
+      const prompts = read('prompts').slice(start);
+      expect(updated.head).toBe(next);
+      expect(prompts).toContain('+++ b/dep.ts');
+      expect(prompts).toContain('+++ b/caller.ts');
+      expect(prompts).toContain('An earlier review');
+      expect(prompts).not.toContain('+++ b/unrelated.ts');
+      expect(updated.coverage).toMatchObject({ reviewed: 4, cached: 4, failed: [] });
+      expect(review().usage.runs).toBe(0);
+      expect(review('--fresh').coverage.cached).toBe(0);
+      const rewritten = g('commit-tree', 'HEAD^{tree}', '-p', 'release', '-m', 'force push');
+      publish(rewritten);
+      expect(review().coverage.cached).toBe(0);
+      const tip = g('commit-tree', 'release^{tree}', '-p', 'release', '-m', 'advance base');
+      publish(rewritten, tip);
+      expect(review().coverage.cached).toBe(0);
+    },
+    40000,
+  );
 
   it('retains explicit browsing and a Git-only path with neither gh nor origin/HEAD', () => {
     run(local, ['browse'], [['Remote queue', 'q']]);

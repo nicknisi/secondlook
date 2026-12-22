@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { OVERLAP, VERIFIED_DUPLICATE } from './duplicates.js';
 import { counts, priorityCounts } from './score.js';
-import type { Finding, Impact, Result } from './types.js';
+import type { Finding, Impact, Result, Usage } from './types.js';
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
@@ -21,6 +21,7 @@ export function findingDetail(finding: Finding): string {
   return fix ? `${finding.why} Fix: ${fix}`.trim() : finding.why;
 }
 
+export const REJECTED = 'verifier rejected: ';
 export const NOT_REPORTED = 'not reported again after the change moved';
 const NOTES = 'on syntax and style, not counted in the score';
 
@@ -172,22 +173,45 @@ export function deltaLine(result: Result): string | undefined {
 /** Keep runner names and costs local, not in posted review comments. */
 export function reviewerLines(result: Result): string[] {
   if (!Array.isArray(result.sessions)) return [];
-  const totals = new Map<string, { runs: number; tokens: number | undefined; usd: number | undefined }>();
+  const totals = new Map<
+    string,
+    { runs: number; tokens: number | undefined; usd: number | undefined; details: Usage['breakdown'] }
+  >();
   for (const s of result.sessions) {
     if (!s || typeof s.lens !== 'string' || typeof s.backend !== 'string') continue;
     const model = s.reportedModel || (s.model ? s.model + ' (requested)' : 'backend default');
     const thinking = s.reportedThinking || (s.thinking ? s.thinking + ' (requested)' : 'unknown');
     const label = oneLine(`${s.lens} · ${s.backend} · ${model} · ${thinking}${s.failed ? ' · failed' : ''}`);
-    const row = totals.get(label) ?? { runs: 0, tokens: 0, usd: 0 };
+    const row = totals.get(label) ?? {
+      runs: 0,
+      tokens: 0,
+      usd: 0,
+      details: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, toolCalls: 0 },
+    };
+    // Never mix a partial breakdown with totals for the entire reviewer group.
+    if (row.details && s.breakdown) {
+      for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'toolCalls'] as const) {
+        const value = s.breakdown[field];
+        if (!Number.isSafeInteger(value) || value < 0) {
+          row.details = undefined;
+          break;
+        }
+        row.details[field] += value;
+      }
+    } else row.details = undefined;
     row.runs++;
     row.tokens = row.tokens !== undefined && typeof s.tokens === 'number' ? row.tokens + s.tokens : undefined;
     row.usd = row.usd !== undefined && typeof s.usd === 'number' ? row.usd + s.usd : undefined;
     totals.set(label, row);
   }
-  return [...totals].map(
-    ([label, { runs, tokens, usd }]) =>
-      `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`,
-  );
+  return [...totals].flatMap(([label, { runs, tokens, usd, details }]) => {
+    const summary = `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`;
+    if (!details) return [summary];
+    return [
+      summary,
+      `  ${details.input} input · ${details.output} output · ${details.cacheRead} cache read · ${details.cacheWrite} cache write · ${plural(details.turns, 'turn')} · ${plural(details.toolCalls, 'tool request')}`,
+    ];
+  });
 }
 
 export function scopeLine(result: Result): string {
@@ -456,7 +480,14 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
   if (result.sources.length > 0 || result.scope) {
     // User configuration and private preference identifiers are not part of a published summary.
     const { preferences: _preferences, preferencesDisabled: _disabled, ...publicResult } = result;
-    parts.push(`<sub>${cell(capital(ruleLine(publicResult)))}</sub>`);
+    const rules = cell(capital(ruleLine(publicResult)));
+    const sources = result.sources
+      .slice(0, 5)
+      .map((p) => cell(p.slice(0, 80)))
+      .join(', ');
+    parts.push(
+      `<sub>${rules.length <= 4096 ? rules : `Rules from: ${sources || 'built-in checks'} · ${result.ignored?.length ?? 0} ignored paths · full list in local report`}</sub>`,
+    );
   }
   return parts;
 }
@@ -470,7 +501,8 @@ export function toComment(result: Result, options: CommentOptions = {}): string 
   const verbose = options.verbose ?? false;
   const findings = result.findings.filter((finding) => finding.preference === undefined);
   const dropped = result.dropped.filter(
-    ({ finding, reason }) => finding.preference === undefined && reason !== NOT_REPORTED,
+    ({ finding, reason }) =>
+      finding.preference === undefined && reason !== NOT_REPORTED && !reason.startsWith(REJECTED),
   );
   const parts = commentHeaderAndImpact({ ...result, findings });
   const counted = findings.filter(counts);

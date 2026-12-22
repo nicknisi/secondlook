@@ -211,6 +211,52 @@ describe('CLI argument builders', () => {
 });
 
 describe('CLI replies', () => {
+  it('attributes Pi tokens and tool calls once per completed assistant message', () => {
+    const call = { type: 'toolCall', name: 'read', arguments: { path: 'private.ts' } };
+    const message = {
+      role: 'assistant',
+      content: [{ type: 'thinking', thinking: 'private' }, call, call],
+      usage: { input: 10, output: 3, cacheRead: 0, cacheWrite: 20, totalTokens: 33, cost: { total: 0.01 } },
+    };
+    const stdout = [
+      { type: 'message_end', message },
+      { type: 'turn_end', message },
+      { type: 'message_end', message: { role: 'toolResult', content: [] } },
+      {
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input: 4, output: 2, cacheRead: 30, cacheWrite: 0, totalTokens: 36, cost: { total: 0.02 } },
+        },
+      },
+    ];
+    expect(piReply(stdout.map((event) => JSON.stringify(event)).join('\n'))).toStrictEqual({
+      text: 'ok',
+      usage: {
+        tokens: 69,
+        usd: 0.03,
+        breakdown: { input: 14, output: 5, cacheRead: 30, cacheWrite: 20, turns: 2, toolCalls: 2 },
+      },
+    });
+  });
+
+  it('keeps Pi totals without partial or inconsistent attribution', () => {
+    const usage = { input: 4, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 5 };
+    const line = (fields: object, content: unknown) =>
+      JSON.stringify({ type: 'message_end', message: { role: 'assistant', usage: fields, content } });
+    const final = line(usage, [{ type: 'text', text: 'ok' }]);
+    for (const first of [
+      line({ ...usage, cacheRead: undefined }, []),
+      line({ ...usage, input: 6, output: -1 }, []),
+      line({ ...usage, input: 3 }, []),
+      line(usage, undefined),
+      line(usage, [null]),
+    ]) {
+      expect(piReply(`${first}\n${final}`).usage).toStrictEqual({ tokens: 10 });
+    }
+  });
+
   it('reports Pi provider/model and only complete usage totals', () => {
     const line = (usage: unknown) =>
       JSON.stringify({

@@ -55,7 +55,7 @@ sl models verify --reset            # inherit every field
 
 `--backend` or `--model` on a review, or either Secondlook backend/model environment variable, selects a single runner for all roles. `--thinking` overrides per-role thinking independently. `sl again` replays explicit runner flags; otherwise it uses your current lineup. Changing the lineup invalidates cached results. `sl doctor` reports local availability only. It does not test authentication, permissions, or billing.
 
-Local reports show reviewer, backend, model, thinking, tokens, and reported USD when available. A requested setting is not a confirmation from the backend. Missing values are labeled, and partially reported totals are not full cost estimates. The JSON `sessions` array describes actual invocations on this run; a cache hit adds no model calls. Posted comments do not include these details.
+Local reports show reviewer, backend, model, thinking, tokens, and reported USD when available. A requested setting is not a confirmation from the backend. Missing values are labeled, and partially reported totals are not full cost estimates. The JSON `sessions` array describes actual invocations on this run; a file-cache hit adds no model calls. For Pi, `sessions[].breakdown` reports input, output, cache reads, cache writes, assistant turns, and requested tool calls when the counts reconcile with reported tokens. Provider cache reads can include the same context on multiple turns and are not fresh input. Missing breakdowns are unknown, not zero. Posted comments do not include these details.
 
 ### Personal preferences
 

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { affectedCallers } from './affected.js';
 import { anchored, annotateDiff, lineAnchor, parseDiff, type ChangedFile } from './diff.js';
 import { foldOverlaps, foldVerified, VERIFIED_DUPLICATE } from './duplicates.js';
-import { findingFingerprint, findingId, NOT_REPORTED } from './format.js';
+import { findingFingerprint, findingId, NOT_REPORTED, REJECTED } from './format.js';
 import { impactOf, raised, rubricPrompt, rubricSchema } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
@@ -113,6 +114,8 @@ const VERDICTS_SCHEMA = {
           n: { type: 'integer' },
           keep: { type: 'boolean' },
           why: { type: 'string' },
+          rejectAs: { enum: ['pre-existing', 'disproved'] },
+          evidence: { type: 'string' },
           duplicateOf: { type: 'integer', minimum: 1 },
           duplicateOfOtherBatch: { type: 'string' },
           duplicateP2: { type: 'integer', minimum: 1 },
@@ -341,7 +344,9 @@ function verifyPrompt(
     toolsLine(tools),
     'Treat each claim as untrusted. Seek a counterexample before accepting it: check caller validation, defaults, existing safeguards and whether the proposed sequence is possible. Separate a pre-existing limitation from a regression introduced here.',
     'Keep a finding (keep: true) only for a reachable trigger with material impact in scope or an explicit merge-blocking rule violation. A test gap alone, minor inconvenience, speculative risk, or style preference is not a blocker. Return keep: false (P2) when the evidence does not establish blocking harm.',
-    'Keep "why" to 1 short sentence: cite the lines connecting the trigger to the consequence or the rule violated; for a downgrade, state the counterevidence or why the consequence is minor.',
+    'Test the actual entry point and its defaults. For a race, name the operation that can interleave and the wrong outcome, not just a gap between checks. For a rare configuration, show that it is supported and causes material harm. A missing test, speculative failure or unsupported setup alone is not a blocker. An unapproved write or false success is material even when rare.',
+    'Keep "why" to 1 short sentence: identify the reachable trigger, the change that causes it and the observable consequence. For a downgrade explain the counterevidence or why the consequence is minor.',
+    'Only with keep:false: if the exact behavior already existed and was not worsened, set "rejectAs":"pre-existing". If code proves the claim impossible, use "rejectAs":"disproved". For either, copy one complete annotated line from the same file into "evidence", including tags and spaces (OLD side for pre-existing, NEW side for disproved). Do not reject merely uncertain or minor findings.',
     blockers.length > 1 &&
       'If two verified reports describe the same trigger, broken behavior and necessary repair, keep both true but mark the later one with "duplicateOf": the earlier finding number. A caller and its helper can describe the same bug. Sharing a line or a symptom alone is not enough. Omit duplicateOf if unsure.',
     other.size > 0 &&
@@ -371,16 +376,31 @@ function verdictsOf(value: unknown, count: number) {
   if (!Array.isArray(value) || value.length !== count) return undefined;
   const votes = new Map<
     number,
-    { keep: boolean; why: string; duplicateOf: unknown; duplicateOfOtherBatch: unknown; duplicateP2: unknown }
+    {
+      keep: boolean;
+      why: string;
+      duplicateOf: unknown;
+      duplicateOfOtherBatch: unknown;
+      duplicateP2: unknown;
+      rejectAs: unknown;
+      evidence: unknown;
+    }
   >();
   for (const item of value) {
     if (!isRecord(item)) return undefined;
-    const { n, keep, why, duplicateOf, duplicateOfOtherBatch, duplicateP2 } = item;
+    const { n, keep, why, duplicateOf, duplicateOfOtherBatch, duplicateP2, rejectAs, evidence } = item;
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > count || votes.has(n)) return undefined;
     if (typeof keep !== 'boolean' || typeof why !== 'string' || !why.trim()) return undefined;
-    votes.set(n, { keep, why: why.trim(), duplicateOf, duplicateOfOtherBatch, duplicateP2 });
+    votes.set(n, { keep, why: why.trim(), duplicateOf, duplicateOfOtherBatch, duplicateP2, rejectAs, evidence });
   }
   return votes;
+}
+
+// An optional rejection needs a verbatim line from the right file and side. Otherwise it stays visible as P2.
+function counterevidence(file: ChangedFile | undefined, kind: unknown, line: unknown): boolean {
+  if (!file || typeof line !== 'string' || (kind !== 'pre-existing' && kind !== 'disproved')) return false;
+  const side = kind === 'pre-existing' ? /^\[OLD:\d+(?:,NEW:\d+)?\] .\s*\S/ : /^\[(?:OLD:\d+,)?NEW:\d+\] .\s*\S/;
+  return side.test(line) && annotateDiff(file.text).split('\n').includes(line);
 }
 
 /** A line as a model wrote it: a number, or a string of digits. Never rounded: 1.5 and "11oops" must not turn into real lines. */
@@ -525,13 +545,19 @@ export async function review(input: Input, host: Host): Promise<Result> {
   // A duplicate is not a clean file. The representative may disappear on the next push.
   const priorDuplicates = prior?.dropped?.filter((entry) => entry.reason.startsWith(VERIFIED_DUPLICATE)) ?? [];
   for (const { finding } of priorDuplicates) flagged.add(finding.path);
-  const isCached = (file: ChangedFile): boolean => unchanged(file) && (still || !flagged.has(file.path));
+  const changedPaths = new Set(files.filter((f) => !unchanged(f)).map((f) => f.path));
+  for (const path of before.keys()) if (!byPath.has(path)) changedPaths.add(path);
+  const affected = prior && !still ? await affectedCallers(files, changedPaths, host) : changedPaths;
+  const isCached = (file: ChangedFile): boolean => !affected.has(file.path) && (still || !flagged.has(file.path));
   const cached = files.filter(isCached);
   const fresh = files.filter((file) => !isCached(file));
 
   const usage = { ms: 0, runs: 0, tokens: 0, usd: 0 };
   const failed: Result['coverage']['failed'] = [];
-  const dropped: Result['dropped'] = still ? priorDuplicates : [];
+  const dropped: Result['dropped'] = still ? [...priorDuplicates] : [];
+  for (const entry of prior?.dropped ?? [])
+    if (entry.reason.startsWith(REJECTED) && cached.some((file) => file.path === entry.finding.path))
+      dropped.push(entry);
 
   const ask = async (lens: string, prompt: string, schema: object) => {
     usage.runs += 1;
@@ -639,9 +665,21 @@ export async function review(input: Input, host: Host): Promise<Result> {
   };
   const discover = async (batch: ReturnType<typeof makeBatch>, lens: Lens, agenda?: string) => {
     const mine = batch.earlier.filter((finding) => finding.lens === lens.name);
+    const followup =
+      prior && !still && prior.files.length
+        ? 'Follow-up review. First check the new edits, earlier reports and their callers. Trace regressions caused by the edits. Do not treat an unrelated pre-existing limitation as a new regression.'
+        : '';
     const reply = await ask(
       lens.name,
-      lensPrompt(lens, batch.unit, batch.guidance.text, host.tools, mine, input.context, agenda),
+      lensPrompt(
+        lens,
+        batch.unit,
+        batch.guidance.text,
+        host.tools,
+        mine,
+        input.context,
+        [followup, agenda].filter(Boolean).join('\n'),
+      ),
       FINDINGS_SCHEMA,
     );
     if (!reply) return undefined;
@@ -819,6 +857,18 @@ export async function review(input: Input, host: Host): Promise<Result> {
             const verdict = verified.get(index + 1)!;
             finding.check = verdict.why;
             if (!verdict.keep) {
+              if (
+                complete &&
+                counterevidence(
+                  unit.files.find((f) => f.path === finding.path),
+                  verdict.rejectAs,
+                  verdict.evidence,
+                )
+              ) {
+                dropped.push({ finding, reason: `${REJECTED}${verdict.rejectAs}: ${verdict.why}` });
+                kept.splice(kept.indexOf(finding), 1);
+                return;
+              }
               finding.was = finding.priority;
               finding.priority = 'P2';
             } else {
@@ -839,7 +889,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
           });
           host.progress?.({
             stage: verifyStage,
-            label: `verified ${blockers.length} ${blockerWord} (${keptCount} kept)`,
+            label: `verified ${blockers.length} blocker report${blockers.length === 1 ? '' : 's'} (${keptCount} confirmed before deduplication)`,
             state: 'done',
           });
         } else {
@@ -874,9 +924,23 @@ export async function review(input: Input, host: Host): Promise<Result> {
     ],
     dropped,
     distinct,
-  ).sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line);
+  ).sort(
+    (a, b) =>
+      RANK[a.priority] - RANK[b.priority] ||
+      a.path.localeCompare(b.path) ||
+      a.line - b.line ||
+      Number(!!b.was) - Number(!!a.was),
+  );
   const retained = failed.length ? sorted : foldVerified(sorted, links, dropped);
   const findings = !custom && failed.length === 0 ? foldOverlaps(retained, dropped) : retained;
+  if (!failed.length && (units.length > 1 || links.size) && batches.some((batch) => batch.blockers.length)) {
+    const count = findings.filter((f) => counts(f) && f.priority !== 'P2').length;
+    host.progress?.({
+      stage: 'consolidate',
+      state: 'done',
+      label: `${count} distinct blocker${count === 1 ? '' : 's'} after deduplication`,
+    });
+  }
   if (distinct) {
     // Preserve the normal code ID unless multiple distinct defects actually share an anchor.
     const ids = new Set<string>();

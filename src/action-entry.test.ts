@@ -158,12 +158,13 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
       rmSync(join(repo, 'untracked'));
       write('other.ts', 'export const unrelated = true;');
       head = commit();
+      const beforePush = read('prompts').length;
       run('inline', 1);
       const second = JSON.parse(read('review'));
       expect(second.commit_id).toBe(head);
       expect(second.comments ?? []).toEqual([]);
       expect(second.body).toContain('3/5');
-      const nextPrompt = read('prompts').slice(prompt.length);
+      const nextPrompt = read('prompts').slice(beforePush);
       expect(nextPrompt).toContain('An earlier review');
       expect(nextPrompt).toContain('export const unrelated');
       expect(nextPrompt).not.toContain('diff --git a/AGENTS.md');

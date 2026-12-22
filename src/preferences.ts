@@ -54,17 +54,25 @@ export async function addPreferenceNotes(
       types: ['style'] as const,
       instructions: `Report only concrete examples of this personal preference as non-blocking style notes. Do not invent other findings or repeat repository guidance.\n${pref.instruction}`,
     };
-    const notes = await review(
-      {
-        head: result.head,
-        diff: changed
-          .filter((file) => paths.includes(file.path))
-          .map((file) => file.text)
-          .join(''),
-        lenses: [lens],
-      },
-      { ...host, tools: [] },
-    );
+    let notes: Result;
+    try {
+      notes = await review(
+        {
+          head: result.head,
+          diff: changed
+            .filter((file) => paths.includes(file.path))
+            .map((file) => file.text)
+            .join(''),
+          lenses: [lens],
+        },
+        { ...host, tools: [] },
+      );
+    } catch (error) {
+      // Base reads can throw before the engine has a session failure to report.
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      entry.error = 'Preference session failed. Retry with sl again.';
+      continue;
+    }
     for (const key of ['ms', 'runs', 'tokens', 'usd'] as const) result.usage[key] += notes.usage[key];
     if (notes.coverage.failed.length) {
       entry.error = 'Preference session failed. Retry with sl again.';

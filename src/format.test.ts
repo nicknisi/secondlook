@@ -42,6 +42,7 @@ describe('toText', () => {
       reportedThinking: 'medium',
       tokens: 200,
       usd: 0.04,
+      breakdown: { input: 10, output: 30, cacheRead: 150, cacheWrite: 10, turns: 2, toolCalls: 3 },
     };
     const report = result({
       sessions: [
@@ -56,7 +57,11 @@ describe('toText', () => {
     expect(text).toContain('model-alias (requested)');
     expect(text).toContain('100 tokens · cost n/a');
     expect(text).toContain('$0.08 reported (partial)');
+    expect(text).toContain('20 input · 60 output · 300 cache read · 20 cache write · 4 turns · 6 tool requests');
     expect(toComment(report)).not.toContain('private/');
+    expect(toComment(report)).not.toContain('cache read');
+    const { breakdown: _details, ...legacy } = session;
+    expect(toText(result({ sessions: [session, legacy] }))).not.toContain('cache read');
   });
 
   it('shows a clean review', () => {
@@ -275,6 +280,19 @@ describe('toComment', () => {
     expect(toText(report)).toContain('1 duplicate report combined');
     expect(toText(report)).not.toContain('Other wording');
     expect(toText(report, { verbose: true })).toContain('Other wording');
+  });
+
+  it('bounds the public guidance footer even for thousands of ignored files', () => {
+    const sample = result({
+      sources: ['AGENTS.md'],
+      ignored: Array.from({ length: 8000 }, (_, i) => 'generated/long/path/file-' + i + '.ts'),
+    });
+    expect(toText(sample, { width: 0 })).toContain('file-7999.ts');
+    for (const body of [toComment(sample), toReviewSummary(sample, 0, 0, [])]) {
+      expect(body.length).toBeLessThan(8000);
+      expect(body).toContain('8000 ignored');
+      expect(body).toContain('AGENTS.md');
+    }
   });
 
   it('lists failed sessions and what was set aside', () => {

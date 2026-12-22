@@ -30,7 +30,13 @@ describe.skipIf(process.platform === 'win32' || !hasJq)('action.sh', () => {
     git('commit', '-qm', 'base');
     await writeFile(join(dir, '.npmrc'), 'registry=https://sentinel.invalid/');
     await writeFile(join(dir, 'package.json'), '{}');
-    git('add', '.npmrc', 'package.json');
+    await mkdir(join(dir, 'dist'));
+    await writeFile(
+      join(dir, 'dist/bin.js'),
+      `require('node:fs').appendFileSync(process.env.HOME + '/unsafe', process.argv[2] + '\\n');
+require('node:child_process').execFileSync(process.env.HOME + '/review', process.argv.slice(2), {stdio:'inherit'});`,
+    );
+    git('add', '.npmrc', 'package.json', 'dist/bin.js');
     git('commit', '-qm', 'change package configuration');
     sha = git('rev-parse', 'HEAD');
     // gh: logs each call with the token it was given, keeps the posted body, and lists $FAKE_COMMENTS.
@@ -144,6 +150,21 @@ cp '${dir}/review' node_modules/.bin/secondlook
     expect(result.cmdCalls).toHaveLength(mode === 'inline' ? 2 : 1);
     expect(result.cmdCalls.at(-1)).toContain('token=ghs_workflowtoken');
   });
+
+  it.each(['node ./dist/bin.js', `${process.execPath} dist/bin.js`, 'npx secondlook', 'npm exec secondlook'])(
+    'rejects checkout-dependent command %s before review or inline posting',
+    async (COMMAND) => {
+      for (const name of ['npm', 'npx']) {
+        await writeFile(join(dir, name), '#!/bin/sh\necho manager >> "$HOME/unsafe"\n', { mode: 0o755 });
+      }
+      const base = git('rev-parse', 'HEAD^');
+      git('checkout', '-q', '--detach', base);
+      const result = run({ COMMAND, BASE: base, LIVE_BASE: base, POST: 'inline' });
+      await expect(readFile(join(dir, 'unsafe'))).rejects.toThrow('ENOENT');
+      expect(result).toMatchObject({ status: 2, cmdCalls: [] });
+      expect(result.stderr).toContain('absolute');
+    },
+  );
 
   it('leaves an existing PR worktree alone and reuses only the saved review', async () => {
     const state = join(dir, '.cache/secondlook/someone/repo');

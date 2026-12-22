@@ -1,0 +1,49 @@
+{
+  "base": "7178078ddff915739be8f16db5bf0d05a717e903",
+  "context": "feat: review local changes and pushed PRs with scoped feedback and tested fixes\n\nBare `sl` now reviews tracked local work against the current PR base or a Git-only fallback. `sl browse` keeps the picker explicit. PR URLs and the opt-in Action review the pushed head, with freshness checks before publishing. The CLI supports confirmed selections and scoped, non-scoring preference notes.\n\nPi’s `/high-five` tests approved JS/TS expression fixes locally and stops within five fresh reviews. It never stages, pushes or posts.\n\n**Verification:** 745 tests passed, plus format, lint, typecheck, build, docs and shell checks. Disposable Git repos, a PTY, Pi RPC and the Action shell step exercised all six workflows with deterministic model and GitHub doubles. No live comments or paid reviews. The new workflow is off unless `SECONDLOOK_ENABLED=true` and requires `ANTHROPIC_API_KEY`.",
+  "targets": {
+    "pr28": {
+      "files": 39,
+      "head": "403a29ca252f760c50da920372ab96189cf36e17",
+      "defects": {
+        "status": "A saved automatic local review is fresh after only the live PR base advances.",
+        "scope": "Explicit-base preferences differ at review and post in a checkout with two remotes.",
+        "actor": "Switching the confirmed GitHub account during comment or thread lookup changes the writer.",
+        "expression": "A continued call or non-code text passes the single-line fix guard.",
+        "mode": "Executable mode bits are lost in the test copy.",
+        "index": "Staging a test between the tracked list and index snapshot can leave it untested.",
+        "manifest": "An untracked root manifest bypasses suite selection checks.",
+        "chain": "A chain of verified duplicate links counts one defect more than once.",
+        "worktree": "A previous cancelled job's checkout prevents another review of the PR.",
+        "tag": "A same-named tag wins over the automatic Git branch fallback.",
+        "reload": "Interactive retry fails to reload changed preferences.",
+        "coverage": "The report labels a rule applied even though the guidance budget excluded it."
+      },
+      "controls": {
+        "base-guide": "A PR cannot replace base AGENTS.md with its own guidance.",
+        "page": "A missing pageInfo.hasNextPage prevents an inline write.",
+        "push": "An observed head change during thread discovery prevents posting."
+      }
+    },
+    "followup": {
+      "files": 44,
+      "head": "7da53a7ea2fa29d72a1705227f364bf0b6dd4c6c",
+      "defects": {
+        "tip": "An exact base tip change preserving the merge base can pass high-five approval.",
+        "selection": "Explicit same-key numbered posting can use a replacement review.",
+        "handoff": "An edit can use stale preference or PR base information.",
+        "inputs": "An assume-unchanged input changed after tests is detected only after applying the patch.",
+        "optional": "An exception reading optional preference guidance loses the scored review.",
+        "filename": "Substring filtering rejects checkout, latest or preview source files.",
+        "browse": "An empty --base= bypasses the browse guard.",
+        "delta": "Changing a preference under the same ID creates a misleading review delta.",
+        "notes": "A non-scoring note blocks high-five from checking a 5/5."
+      },
+      "controls": {
+        "actor": "The approved account is checked again after thread discovery.",
+        "index": "High-five gets the file list from the same snapshot as its initial index identity.",
+        "manifest": "An untracked root package.json stops the fix loop."
+      }
+    }
+  }
+}

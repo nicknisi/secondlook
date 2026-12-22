@@ -21,12 +21,35 @@ trap '
   fi
 ' EXIT
 
+# Both review and token-bearing inline posting run from the PR worktree.
+# Accept only a trusted executable or Node with one absolute script, not arbitrary argv.
+resolve_override() {
+  local executable script
+  [[ "$COMMAND" != *$'\n'* && "$COMMAND" != *$'\r'* ]] || return 1
+  read -r executable script <<< "$COMMAND"
+  case "$executable" in
+    node|secondlook) executable=$(type -P "$executable") || return 1 ;;
+  esac
+  [[ "$executable" = /* && -f "$executable" && -x "$executable" ]] || return 1
+  launcher=("$executable")
+  case "${executable##*/}" in
+    npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx) return 1 ;;
+    node)
+      [[ "$script" = /* && "$script" != *[[:space:]]* && -f "$script" ]] || return 1
+      launcher+=("$script")
+      ;;
+    *) [ -z "$script" ] || return 1 ;;
+  esac
+}
+
 # Never ask npm to resolve a package in the checkout (including during token-bearing posts).
 resolve_command() {
   # Also isolate the previous default when a workflow supplied it explicitly.
   if [ -n "${COMMAND:-}" ] && [ "$COMMAND" != 'npx --yes @nicknisi/secondlook@latest' ]; then
-    # Trusted workflow override: split arguments without expanding checkout globs.
-    read -r -a launcher <<< "$COMMAND"
+    if ! resolve_override; then
+      echo 'Unsafe or missing command. Leave it empty, use a trusted absolute executable, or use node /absolute/path/to/bin.js (no package managers or extra arguments).' >&2
+      exit 2
+    fi
     return
   fi
   install_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/secondlook.XXXXXXXX") || exit 2

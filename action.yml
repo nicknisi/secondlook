@@ -41,7 +41,7 @@ inputs:
     description: What the pull request is meant to do (sets reviewer scope, and adds Alignment when impact is model). Defaults to the pull request title and description
     default: ''
   command:
-    description: The default installs latest once outside the checkout. Override only with a trusted installed command.
+    description: Installs latest outside the checkout by default. Use only a trusted absolute executable, installed secondlook, or node with one trusted absolute script path.
     default: ''
   state-dir:
     description: Where results are kept between runs, so a new push reviews only what moved. Needs a runner that keeps its disk

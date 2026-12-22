@@ -15,7 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
-import { localBaseRef, main, type Deps } from './cli.js';
+import { checkoutPr, localBaseRef, main, samePr, type Deps } from './cli.js';
 import { readDefaults } from './config.js';
 import { diffSnippet, parseDiff } from './diff.js';
 import { ruleLine, scopeLine } from './format.js';
@@ -57,6 +57,33 @@ async function review(base: string, deps: Deps) {
   });
   if (code || !result || !saved || saved.target.kind !== 'branch') throw new Error('No current local review');
   return { result, saved };
+}
+
+async function verifyCheckoutPr(deps: Deps, saved: ReviewState) {
+  const { scope } = saved.result;
+  const { pr } = saved.target;
+  if (!scope?.automatic || !pr) return;
+  // The automatic ref is an immutable SHA, not the checkout's current PR association.
+  const current = await checkoutPr(deps);
+  if (
+    current.state !== 'OPEN' ||
+    !samePr(current.target, pr) ||
+    current.baseRefName !== scope.baseRef ||
+    current.baseRefOid !== scope.baseTip
+  )
+    throw new Error('Checkout PR changed');
+}
+
+function sourcePath(path: string) {
+  if (!/^(?:(?:src|lib)\/(?:[\w-]+\/)*)?[\w-]+\.[cm]?[jt]s$/.test(path)) return false;
+  // Split path segments and kebab, snake and camel case names, not words like checkout or latest.
+  const tokens = path
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1-$2')
+    .split(/[/_.-]+/);
+  const reserved =
+    /^(?:tests?|testing|specs?|configs?|configuration|checks?|lint|setup|builds?|fixtures?|reviews?|scripts?|tools?|tooling|vitest|jest|eslint|oxlint|tsconfig|jsconfig|webpack|rollup|esbuild|vite|prettier|babel)$/i;
+  return !tokens.some((token) => reserved.test(token));
 }
 
 function candidate(finding: Finding, original: string, reply: string, isExpression: Controls['isExpression']) {
@@ -156,12 +183,15 @@ function checkManifest(root: string, tracked: Map<string, string>) {
     throw new Error('Untracked package.json; track or remove it before running checks');
 }
 
-// Fingerprint the exact inputs copied for checks, not a fresh Git diff observed after apply.
+type Patch = { path: string; updated: string };
+
+// Fingerprint the tested bytes, including files Git may hide from a diff.
 async function trackedInputs(
   root: string,
   tracked: Map<string, string>,
   signal?: AbortSignal,
-  copy?: { cwd: string; patch: { path: string; updated: string } | undefined },
+  patch?: Patch,
+  copyTo?: string,
 ) {
   const hash = createHash('sha256');
   checkManifest(root, tracked);
@@ -192,20 +222,19 @@ async function trackedInputs(
       continue;
     }
     const { mode } = regular(source);
-    const data =
-      copy?.patch?.path === name ? Buffer.from(copy.patch.updated) : await readFile(source, { flag: noFollow });
+    const data = patch?.path === name ? Buffer.from(patch.updated) : await readFile(source, { flag: noFollow });
     hash.update(JSON.stringify([name, mode, data.length])).update(data);
-    if (copy) {
-      const destination = join(copy.cwd, name);
+    if (copyTo) {
+      const destination = join(copyTo, name);
       await mkdir(dirname(destination), { recursive: true });
       await writeFile(destination, data, { flag: 'wx' });
       await chmod(destination, mode & 0o777);
     }
   }
   // Create links last, so no copied path can write through one.
-  if (copy) {
+  if (copyTo) {
     for (const [name, target] of links) {
-      const destination = join(copy.cwd, name);
+      const destination = join(copyTo, name);
       await mkdir(dirname(destination), { recursive: true });
       await symlink(target, destination, 'file');
     }
@@ -215,16 +244,10 @@ async function trackedInputs(
 }
 
 // Only run a fixed test command, never package hooks or model-supplied commands.
-async function checks(
-  root: string,
-  tracked: Map<string, string>,
-  suite: Suite,
-  signal?: AbortSignal,
-  patch?: { path: string; updated: string },
-) {
+async function checks(root: string, tracked: Map<string, string>, suite: Suite, signal?: AbortSignal, patch?: Patch) {
   const cwd = await mkdtemp(join(tmpdir(), 'high-five-'));
   try {
-    const inputs = await trackedInputs(root, tracked, signal, { cwd, patch });
+    const inputs = await trackedInputs(root, tracked, signal, patch, cwd);
     const vitest = suite === 'vitest run';
     if (vitest) await symlink(join(root, 'node_modules'), join(cwd, 'node_modules'), 'dir');
     const reportPath = join(cwd, randomUUID() + '.json');
@@ -305,11 +328,18 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
     const identity = async (entries: string) =>
       JSON.stringify([await git('rev-parse', 'HEAD'), entries, await readDefaults(deps.configPath)]);
     let mergeBase: string | undefined;
+    let baseTip: string | undefined;
     let resolvedBase = base;
     const initial = await identity(initialIndex);
     const snapshot = async () => {
       if ((await identity(await index())) !== initial) throw new Error('HEAD, index or settings changed');
-      if (mergeBase && (!resolvedBase || (await git('merge-base', resolvedBase, 'HEAD')).trim() !== mergeBase))
+      if (
+        mergeBase &&
+        (!baseTip ||
+          !resolvedBase ||
+          (await git('rev-parse', '--verify', `${resolvedBase}^{commit}`)).trim() !== baseTip ||
+          (await git('merge-base', baseTip, 'HEAD')).trim() !== mergeBase)
+      )
         throw new Error('Base changed');
       const hash = diffHashOf(await git('diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD'));
       checkManifest(root, tracked);
@@ -321,18 +351,20 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       ready();
     };
     let testedInputs: string | undefined;
-    const verifyInputs = async () => {
-      if ((await trackedInputs(root, tracked, deps.signal)) !== testedInputs) throw new Error('Working tree changed');
+    const verifyInputs = async (patch?: Patch) => {
+      if ((await trackedInputs(root, tracked, deps.signal, patch)) !== testedInputs)
+        throw new Error('Working tree changed');
       ready();
     };
     const seen = new Set([expected]);
     let basis: string | undefined;
-    let previous: Result | undefined;
+    let previous: { score: number; count: number } | undefined;
     for (let round = 1; round <= 5; round++) {
       ui.status(`/high-five · review ${round}/5`);
       const { result, saved } = await review(base, deps);
       const { score, findings, coverage, files } = result;
-      const current = JSON.stringify([saved.target, saved.options, result.tools]);
+      baseTip = result.scope?.baseTip;
+      const current = JSON.stringify([saved.target, baseTip, result.scope?.baseRef, saved.options, result.tools]);
       if (basis && basis !== current) throw new Error('Review basis or settings changed');
       basis = current;
       resolvedBase = localBaseRef(saved.target.baseRef ?? base, result.scope?.automatic);
@@ -355,28 +387,19 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
         `Review ${round}: ${score}/5 · ${findings.length} finding${findings.length === 1 ? '' : 's'} · ${coverage.reviewed} fresh file${coverage.reviewed === 1 ? '' : 's'}`,
       );
       const ordered = orderedFindings(findings);
-      const finding = ordered.find(counts);
+      const counted = ordered.filter(counts);
+      const finding = counted[0];
       for (const item of ordered) log.push(clean(`${item.priority} ${item.path}:${item.line} ${item.title}`));
-      const done = score === 5 && !findings.length;
+      const done = score === 5 && !finding;
       if (!done && round === 5) throw new Error('Five-review limit reached');
-      if (
-        previous &&
-        (score < previous.score || (score === previous.score && findings.length >= previous.findings.length))
-      )
+      if (previous && (score < previous.score || (score === previous.score && counted.length >= previous.count)))
         throw new Error('No review progress');
       const file = changed.find((f) => f.path === finding?.path);
       const added =
         file && finding
           ? diffSnippet(file, finding.line, 0).find((row) => row.isTarget && row.kind === 'add')
           : undefined;
-      if (
-        !done &&
-        (!finding ||
-          !added ||
-          !tracked.has(finding.path) ||
-          !/^(?:(?:src|lib)\/(?:[\w-]+\/)*)?[\w-]+\.[cm]?[jt]s$/.test(finding.path) ||
-          /test|spec|config|check|lint|setup|build|fixture|review/i.test(finding.path))
-      )
+      if (!done && (!finding || !added || !tracked.has(finding.path) || !sourcePath(finding.path)))
         throw new Error('No safe changed source line');
       if (!tests) {
         const basePackage = await git('ls-tree', '--name-only', '-z', mergeBase, '--', 'package.json');
@@ -407,6 +430,7 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
         if (done && baseline.failed) throw new Error('Tests failed despite the review score');
       }
       if (done) {
+        await verifyCheckoutPr(deps, saved);
         await verifyInputs();
         await unchanged();
         log.push('Clean 5/5. Next: inspect the local diff and run any other project checks.');
@@ -425,16 +449,19 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
         throw new Error('Patch declined');
       await unchanged();
       ui.status('/high-five · ' + suite);
-      const validated = await checks(root, tracked, suite, deps.signal, { path: finding.path, updated: patch.updated });
+      const proposed = { path: finding.path, updated: patch.updated };
+      const validated = await checks(root, tracked, suite, deps.signal, proposed);
       log.push(validated.summary);
       if (validated.failed || validated.total < tests) throw new Error('Tests failed or test count decreased');
       tests = validated.total;
+      testedInputs = validated.inputs;
+      await verifyCheckoutPr(deps, saved);
       await unchanged();
+      await verifyInputs(proposed);
       apply(path, original, patch.updated);
       log.push(`Applied ${label}: ${patch.after}`);
-      previous = result;
+      previous = { score, count: counted.length };
       const next = await snapshot();
-      testedInputs = validated.inputs;
       await verifyInputs();
       if (seen.has(next)) throw new Error('No tracked progress');
       seen.add(next);

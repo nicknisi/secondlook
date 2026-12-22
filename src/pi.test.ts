@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   chmodSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -10,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as cli from './cli.js';
@@ -64,18 +65,19 @@ describe('/high-five', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  function repo(count = 1, repeat = false, script?: string | Record<string, string>) {
+  function repo(count = 1, repeat = false, script?: string | Record<string, string>, filename = 'math.cjs') {
     const cwd = mkdtempSync(join(tmpdir(), 'high-five-test-'));
     roots.push(cwd);
     const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
     git('init', '-q', '-b', 'main');
-    const source = join(cwd, 'math.cjs');
+    const source = join(cwd, filename);
+    mkdirSync(dirname(source), { recursive: true });
     const write = (text: string) => writeFileSync(source, text);
     const read = () => readFileSync(source, 'utf8');
     write('// math\n');
     writeFileSync(
       join(cwd, 'math.test.cjs'),
-      `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('addition', () => assert.equal(require('./math.cjs').add1(2, 3), 5));\n`,
+      `const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('addition', () => assert.equal(require('./${filename}').add1(2, 3), 5));\n`,
     );
     if (typeof script === 'object') writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: script }));
     if (typeof script === 'string') {
@@ -101,7 +103,7 @@ describe('/high-five', () => {
       'fixture',
     );
     write('// staged work\n');
-    git('add', 'math.cjs');
+    git('add', filename);
     write(
       read() +
         Array.from({ length: count }, (_, i) => `exports.add${i + 1} = (a, b) => a - b;\n`).join('') +
@@ -115,7 +117,7 @@ describe('/high-five', () => {
         line.includes('a - b')
           ? [
               {
-                path: 'math.cjs',
+                path: filename,
                 line: i + 1,
                 title: `Subtracts in add${i}`,
                 why: 'Returns a difference instead of a sum.',
@@ -128,7 +130,10 @@ describe('/high-five', () => {
       return { text: JSON.stringify(prompt.includes('"verdicts"') ? { verdicts } : { findings }) };
     });
     const runGit = vi.fn(cli.realDeps(cwd).git);
-    const pi = setup(runGit, { session, configPath: join(cwd, 'absent.json') });
+    const gh = vi.fn<Deps['gh']>(async () => '');
+    const confirm = vi.fn(async (_message: string) => true);
+    const configPath = join(cwd, 'absent.json');
+    const pi = setup(runGit, { session, gh, configPath });
     const complete = vi.fn(async () => {
       const line = read()
         .split('\n')
@@ -144,7 +149,7 @@ describe('/high-five', () => {
         ...ctx,
         cwd,
         isProjectTrusted: () => true,
-        ui: { ...ctx.ui, confirm: async () => true },
+        ui: { ...ctx.ui, confirm: (_title: string, message: string) => confirm(message) },
         model: {},
         modelRegistry: { complete },
       });
@@ -155,7 +160,7 @@ describe('/high-five', () => {
       expect(readFileSync(join(cwd, 'private.txt'), 'utf8')).toBe('untouched');
       return pi.sent[0]?.content ?? '';
     };
-    return { cwd, run, read, write, session, complete, git, runGit };
+    return { cwd, run, read, write, session, complete, git, runGit, gh, confirm, configPath };
   }
 
   it('reproduces the bug, checks a fix, then runs all reviewers afresh', async () => {
@@ -301,6 +306,149 @@ describe('/high-five', () => {
     }
     expect(await run()).toMatch(/Stopped: .*extra\.txt/);
   });
+
+  it('rejects a base tip advance with the same merge base during patch approval', async () => {
+    const { git, read, run, confirm } = repo();
+    git('branch', 'target');
+    const before = read();
+    confirm.mockImplementation(async (message) => {
+      if (message.startsWith('Test and apply')) {
+        const tip = git(
+          '-c',
+          'user.name=Test',
+          '-c',
+          'user.email=test@example.org',
+          'commit-tree',
+          'HEAD^{tree}',
+          '-p',
+          'HEAD',
+          '-m',
+          'other branch',
+        );
+        git('update-ref', 'refs/heads/target', tip.trim());
+        expect(git('merge-base', 'target', 'HEAD')).toBe(git('rev-parse', 'HEAD'));
+      }
+      return true;
+    });
+    expect(await run('target')).toContain('Base changed');
+    expect(read()).toBe(before);
+  });
+
+  it.each(['identity', 'base name', 'base tip', 'final check', 'unchanged'])(
+    'rechecks the automatic checkout PR: %s',
+    async (change) => {
+      const { cwd, git, read, write, run, gh, confirm, runGit } = repo();
+      const realGit = runGit.getMockImplementation()!;
+      runGit.mockImplementation(async (args, dir) => {
+        if (args[0] === 'remote') return 'origin\thttps://github.com/example/math.git (fetch)\n';
+        if (args[0] === 'fetch') throw new Error('Unexpected fetch');
+        return realGit(args, dir);
+      });
+      if (change === 'final check') write(read().replace('a - b', 'a + b'));
+      const before = read();
+      const pr = { number: 1, baseRefName: 'main', baseRefOid: git('rev-parse', 'HEAD').trim(), state: 'OPEN' };
+      gh.mockImplementation(async () =>
+        JSON.stringify({ ...pr, url: `https://github.com/example/math/pull/${pr.number}` }),
+      );
+      confirm.mockImplementation(async (message) => {
+        if (change === 'final check') pr.number++;
+        if (message.startsWith('Test and apply')) {
+          if (change === 'identity') pr.number++;
+          if (change === 'base name') pr.baseRefName = 'release';
+          if (change === 'base tip') pr.baseRefOid = 'a'.repeat(40);
+        }
+        return true;
+      });
+      const report = await run('');
+      expect(gh.mock.calls.every(([, , dir]) => dir === cwd)).toBe(true);
+      if (change === 'unchanged') expect(report).toContain('Clean 5/5');
+      else {
+        expect(read()).toBe(before);
+        expect(report).toContain('PR changed');
+        expect(report).not.toContain('Clean 5/5');
+      }
+    },
+  );
+
+  it('rejects an assume-unchanged input edited after candidate checks, before writing', async () => {
+    const { cwd, run, git, read, runGit, confirm } = repo();
+    git('update-index', '--assume-unchanged', 'math.test.cjs');
+    const before = read();
+    const realGit = runGit.getMockImplementation()!;
+    let snapshots = 0;
+    runGit.mockImplementation(async (args, dir) => {
+      const result = await realGit(args, dir);
+      if (confirm.mock.calls.length === 2 && args[0] === 'diff' && ++snapshots === 2)
+        appendFileSync(join(cwd, 'math.test.cjs'), '\n// concurrent edit');
+      return result;
+    });
+    expect(await run()).toContain('Working tree changed');
+    expect(read()).toBe(before);
+  });
+
+  it.each(['checkout.ts', 'latest.js', 'src/contest.ts', 'lib/preview.ts'])('allows source named %s', async (name) => {
+    const { run, confirm } = repo(1, false, undefined, name);
+    confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    expect(await run()).toContain('Patch declined');
+  });
+
+  it.each([
+    'test.js',
+    'src/__tests__/math.ts',
+    'lib/fixtures/math.js',
+    'src/build/math.ts',
+    'mathSpec.ts',
+    'check_math.ts',
+    'review-helper.js',
+    'vitest.ts',
+    'eslint.js',
+    'src/tools/math.ts',
+    'tsconfig.js',
+  ])('blocks reserved source %s', async (name) => {
+    const { run, complete } = repo(1, false, undefined, name);
+    expect(await run()).toContain('No safe changed source line');
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it.each(['passing', 'failing', 'after a logic P2'])(
+    'shows personal notes without skipping checks: %s',
+    async (scenario) => {
+      const { git, configPath, run, read, write, session, complete } = repo();
+      if (scenario === 'passing') write(read().replace('a - b', 'a + b'));
+      const project = git('rev-parse', '--show-toplevel').trim();
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          backend: 'pi',
+          preferences: [{ project, id: 'naming', instruction: 'Prefer descriptive names' }],
+        }),
+      );
+      const note = {
+        path: 'math.cjs',
+        line: 2,
+        priority: 'P2',
+        title: 'Use descriptive names',
+        why: 'Clarify the operands.',
+      };
+      const fix = scenario === 'after a logic P2';
+      session.mockImplementation(async ({ prompt }) => {
+        const bug = fix && read().includes('a - b');
+        const findings = prompt.includes('Prefer descriptive names')
+          ? bug
+            ? []
+            : [note]
+          : bug
+            ? [{ ...note, title: 'Subtracts instead of adding' }]
+            : [];
+        return { text: JSON.stringify({ findings }) };
+      });
+      const report = await run();
+      expect(report).toContain(note.title);
+      expect(report).toContain('node --test:');
+      expect(report).toContain(scenario === 'failing' ? 'Tests failed despite the review score' : 'Clean 5/5');
+      expect(complete).toHaveBeenCalledTimes(fix ? 1 : 0);
+    },
+  );
 
   it('does not adopt another tracked edit into the post-apply snapshot', async () => {
     const { cwd, run, read, runGit } = repo();

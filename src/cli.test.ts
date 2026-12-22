@@ -133,6 +133,47 @@ describe('publication identity and selection', () => {
     return { deps, store, current, posts, run };
   }
 
+  it('counts only public findings in the approval for a summary post', async () => {
+    const { deps, posts } = await setup();
+    await configure(deps);
+    const approvePost = vi.fn(async (_message: string) => true);
+    await main(['--post', 'summary'], { ...deps, approvePost });
+    expect(approvePost).toHaveBeenCalledWith(expect.stringContaining('1 finding)'));
+    expect(posts[0]!.body).not.toContain('Personal comment');
+  });
+
+  it('refuses a renumbered selection after another session changes triage without replacing the report', async () => {
+    const { deps, posts } = await setup();
+    const other = { ...deps };
+    deps.selection = {};
+    await configure(deps);
+    await main(['--plain'], deps);
+    await main(['findings', '--all'], deps);
+    await main(['dismiss', '1'], other);
+    await expect(main(['post', 'inline', '--select', '1', '--all'], deps)).rejects.toThrow('saved review changed');
+    expect(posts).toEqual([]);
+    await main(['findings', '--all'], deps);
+    await main(['post', 'inline', '--select', '1', '--all'], deps);
+    expect(posts[0]?.body).toContain('Personal comment');
+  });
+
+  it('does not overwrite FETCH_HEAD to resolve a missing automatic base', async () => {
+    const { deps } = await setup();
+    const git = deps.git;
+    let fetched = false;
+    deps.git = async (args, cwd) => {
+      if (args[0] === 'rev-parse' && args[2] === BASE + '^{commit}' && !fetched) throw Error('missing');
+      if (args[0] === 'fetch') {
+        expect(args).toContain('--no-write-fetch-head');
+        fetched = true;
+        return '';
+      }
+      return git(args, cwd);
+    };
+    await main(['--plain'], deps);
+    expect(fetched).toBe(true);
+  });
+
   it('checks automatic status against the live PR without fetching and reports unknown offline', async () => {
     const { deps, current, run } = await setup();
     await main(['--plain'], deps);
@@ -163,6 +204,164 @@ describe('publication identity and selection', () => {
       }),
     );
   const retry = { fresh: false, onProgress: () => {} };
+
+  it.each([
+    ['post', 'inline', '--select', '1'],
+    ['fix', '1'],
+    ['dismiss', '1'],
+  ])('checks matching explicit Pi pins for %s', async (...command) => {
+    const { deps, store, posts } = await setup();
+    deps.selection = {};
+    await main(['--plain', '--base', 'release'], deps);
+    const key = branchStateKey('HEAD', 'release');
+    const saved = (await store.load(key))!;
+    await store.save(key, { ...saved, reviewedAt: new Date(0).toISOString() });
+    await expect(main([...command, '--base', 'release'], { ...deps, onFixPrompt: vi.fn() })).rejects.toThrow(
+      'saved review changed',
+    );
+    expect(posts).toEqual([]);
+    expect((await store.load(key))!.triage).toEqual({});
+  });
+
+  it.each(['revision', 'preferences', 'PR base', 'repository', 'local tip', 'merge base'])(
+    'rechecks %s at delayed Pi handoff',
+    async (change) => {
+      const { deps, store, current } = await setup();
+      deps.selection = {};
+      await configure(deps);
+      await main(['--plain'], deps);
+      const key = branchStateKey('HEAD', BASE);
+      const saved = (await store.load(key))!;
+      let check!: () => Promise<void>;
+      deps.onFixPrompt = (_, validate) => {
+        check = validate;
+      };
+      await main(['fix', 'all', '--all'], deps);
+      await check();
+      if (change === 'revision') await store.save(key, { ...saved, reviewedAt: new Date(0).toISOString() });
+      if (change === 'preferences') await writeFile(deps.configPath!, '{"backend":"pi"}');
+      if (change === 'PR base') current.baseRefOid = 'd'.repeat(40);
+      if (change === 'repository') current.repo = 'two/jobs';
+      const git = deps.git;
+      deps.git = async (args) => {
+        if (change === 'local tip' && args[2] === BASE + '^{commit}') return 'd'.repeat(40);
+        if (change === 'merge base' && args[0] === 'merge-base') return 'd'.repeat(40);
+        return git(args);
+      };
+      await expect(check()).rejects.toThrow(/changed/i);
+      if (change !== 'revision') expect(await main(['fix', 'all', '--all', '--print'], deps)).toBe(0);
+    },
+  );
+
+  it('does not block fixes for scored findings when an unrelated preference is removed', async () => {
+    const { deps } = await setup();
+    await configure(deps);
+    await main(['--plain'], deps);
+    await writeFile(deps.configPath!, '{"backend":"pi"}');
+    const actions = { openInEditor: vi.fn(), fixWithPi: vi.fn(), copyToClipboard: vi.fn() };
+    await main(['fix', '1', '--editor'], { ...deps, actions });
+    expect(actions.openInEditor).toHaveBeenCalledOnce();
+    await expect(main(['fix', 'all', '--all', '--editor'], { ...deps, actions })).rejects.toThrow(
+      'Preferences changed',
+    );
+    await main(['fix', 'all', '--all', '--copy'], { ...deps, actions });
+    expect(actions.copyToClipboard).toHaveBeenCalledOnce();
+  });
+
+  it('checks both qualified PR tips at delayed Pi handoff', async () => {
+    const { deps, current } = await setup();
+    const git = deps.git;
+    deps.git = async (args) => (args[0] === 'remote' ? 'origin\tgit@github.com:one/jobs.git (fetch)\n' : git(args));
+    await main(['--plain', '--pr', 'one/jobs#7'], deps);
+    let check!: () => Promise<void>;
+    await main(['fix', '1', '--pr', 'one/jobs#7'], {
+      ...deps,
+      onFixPrompt: (_, validate) => {
+        check = validate;
+      },
+    });
+    await check();
+    current.baseRefOid = 'd'.repeat(40);
+    await expect(check()).rejects.toThrow(/base changed/i);
+  });
+
+  it('checks the live comparison before TUI edits but permits copying', async () => {
+    const { deps, current } = await setup();
+    const actions = { openInEditor: vi.fn(), fixWithPi: vi.fn(), copyToClipboard: vi.fn() };
+    await configure(deps);
+    await main([], {
+      ...deps,
+      actions,
+      tui: async (opts) => {
+        const pass = await opts.onReview!(retry);
+        current.baseRefOid = 'd'.repeat(40);
+        const findings = pass.state!.result.findings;
+        await opts.onCopy!(findings, 'prompt');
+        await expect(opts.onFix!(findings, 'prompt')).rejects.toThrow(/changed/i);
+        await expect(opts.onEdit!(findings[0]!)).rejects.toThrow(/changed/i);
+        return pass;
+      },
+    });
+    expect(actions.copyToClipboard).toHaveBeenCalledOnce();
+    expect(actions.fixWithPi).not.toHaveBeenCalled();
+  });
+
+  it('rejects browse --base= before opening the picker', async () => {
+    const { deps, run } = await setup();
+    await expect(main(['browse', '--base='], { ...deps, tui: vi.fn() })).rejects.toThrow('sl browse requires');
+    expect(run.ghCalls).toEqual([]);
+  });
+
+  it('keeps a scored review if only the optional base read throws', async () => {
+    const { deps, store } = await setup();
+    await configure(deps);
+    const git = deps.git;
+    let reads = 0;
+    deps.git = async (args) => {
+      if (args[0] === 'cat-file' && args[2] === BASE + ':AGENTS.md' && ++reads > 1) throw new Error('read failed');
+      return git(args);
+    };
+    await main(['--plain'], deps);
+    expect((await store.load(branchStateKey('HEAD', BASE)))?.result).toMatchObject({
+      score: 3,
+      preferences: [{ error: expect.stringMatching(/retry/i) }],
+    });
+    await expect(main(['--plain', '--fresh'], deps)).rejects.toThrow('read failed');
+  });
+
+  it('does not save a review cancelled during the optional base read', async () => {
+    const { deps, store } = await setup();
+    await configure(deps);
+    const controller = new AbortController();
+    const git = deps.git;
+    let reads = 0;
+    deps.git = async (args) => {
+      if (args[0] === 'cat-file' && args[2] === BASE + ':AGENTS.md' && ++reads > 1) {
+        controller.abort();
+        throw new Error('read interrupted');
+      }
+      return git(args);
+    };
+    await expect(main(['--plain'], { ...deps, signal: controller.signal })).rejects.toThrow('review cancelled');
+    expect(await store.load(branchStateKey('HEAD', BASE))).toBeUndefined();
+  });
+
+  it('compares scored work without treating rewritten preference notes as fixed or new', async () => {
+    const { deps, store } = await setup();
+    await configure(deps);
+    await main(['--plain'], deps);
+    const git = deps.git;
+    deps.git = async (args) => (args.includes('diff') ? DIFF.replace('push', 'enqueue') : git(args));
+    await writeFile(
+      deps.configPath!,
+      (await readFile(deps.configPath!, 'utf8')).replace('SYNTHETIC NOTE', 'SYNTHETIC NOTE amended'),
+    );
+    await main(['--plain'], deps);
+    const result = (await store.load(branchStateKey('HEAD', BASE)))!.result;
+    expect(result.delta?.notReported).not.toContainEqual(expect.stringContaining('Personal comment'));
+    expect(result.delta?.added).not.toContain(result.findings.find((f) => f.preference)!.id);
+    expect(result.delta).toBeDefined();
+  });
 
   it.each([true, false])(
     'plans explicit-base preferences for the associated remote (immediate: %s)',
@@ -543,7 +742,11 @@ describe('main', () => {
         text: blocker(s),
         reportedModel: 'vendor/snapshot',
         reportedThinking: 'medium',
-        usage: { tokens: 111, usd: 0.5 },
+        usage: {
+          tokens: 111,
+          usd: 0.5,
+          breakdown: { input: 30, output: 1, cacheRead: 70, cacheWrite: 10, turns: 2, toolCalls: 1 },
+        },
       }),
     };
     await main(['review', '--quick', '--model', 'vendor/latest', '--backend', 'pi', '--json'], deps);
@@ -557,9 +760,11 @@ describe('main', () => {
       reportedThinking: 'medium',
       tokens: 111,
       usd: 0.5,
+      breakdown: { input: 30, output: 1, cacheRead: 70, cacheWrite: 10, turns: 2, toolCalls: 1 },
     });
     await main(['show'], deps);
     expect(run.out.at(-1)).toContain('vendor/snapshot');
+    expect(run.out.at(-1)).toContain('70 cache read');
     await main(['again', '--json'], deps);
     expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ sessions: [], usage: { runs: 0, tokens: 0, usd: 0 } });
   });
@@ -795,7 +1000,7 @@ describe('main', () => {
       { stage: 'review', label: 'reviewing 1 file (general, edge-cases, integration)', state: 'start' },
       { stage: 'review', label: 'reviewed 1 file (general, edge-cases, integration)', state: 'done' },
       { stage: 'verify', label: 'verifying 1 blocking finding', state: 'start' },
-      { stage: 'verify', label: 'verified 1 blocking finding (1 kept)', state: 'done' },
+      { stage: 'verify', label: 'verified 1 blocker report (1 confirmed before deduplication)', state: 'done' },
     ]);
     expect(stopped).toBeGreaterThanOrEqual(1);
     expect(compact.out[0]).toContain('[verified]');
@@ -980,6 +1185,26 @@ describe('secondlook threads', () => {
     expect(out[0]).toContain('Cancelled job is queued again.');
   });
 
+  it('posts thread scores to the same qualified repository gh resolved for a fork', async () => {
+    const writes: string[] = [];
+    const { deps } = fake({
+      git: () => 'origin\tgit@github.com:me/app.git (fetch)\nupstream\tgit@github.com:org/app.git (fetch)\n',
+      gh: (args) => {
+        if (args[1] === 'graphql') {
+          const reply = JSON.parse(answer('SUCCESS', []));
+          reply.data.repository.nameWithOwner = 'org/app';
+          return JSON.stringify(reply);
+        }
+        if (args[0] === 'pr') return JSON.stringify({ headRefOid: HEAD, baseRefOid: BASE });
+        if (args[1] === 'user') return 'me';
+        if (args.includes('-X')) writes.push(args[3]!);
+        return '[]';
+      },
+    });
+    await main(['threads', '7', '--post'], deps);
+    expect(writes).toEqual(['repos/org/app/issues/7/comments']);
+  });
+
   it("takes the current branch's pull request when none is named", async () => {
     const { deps, out, ghCalls } = fake({ gh: (args) => (args[0] === 'pr' ? '42\n' : answer('SUCCESS', [])) });
     expect(await main(['threads'], deps)).toBe(0);
@@ -1082,7 +1307,15 @@ describe('secondlook --pr', () => {
       '--json',
       'number,title,body,baseRefName,baseRefOid,headRefOid,url',
     ]);
-    expect(git).toContainEqual(['fetch', '--no-tags', 'origin', BASE, 'refs/pull/42/head']);
+    expect(git).toContainEqual([
+      'fetch',
+      '--no-tags',
+      '--no-write-fetch-head',
+      '--no-recurse-submodules',
+      'origin',
+      BASE,
+      'refs/pull/42/head',
+    ]);
     const wtAdd = git.find((args) => args[0] === 'worktree' && args[1] === 'add');
     const wtRemove = git.find((args) => args[0] === 'worktree' && args[1] === 'remove');
     expect(wtAdd?.[2]).toBe('--detach');
@@ -2512,6 +2745,17 @@ setTimeout(() => {}, 30000);
     expect(payload.commit_id).toBe(HEAD);
     expect(payload.comments?.[0]).toMatchObject({ path: 'src/jobs.ts', line: 11 });
     expect(postRun.out[0]).toContain('posted 1 inline comment');
+
+    const git = postRun.deps.git;
+    const conflicting = {
+      ...postRun.deps,
+      git: async (args: readonly string[]) =>
+        args[0] === 'rev-parse' && args[2] === 'stale^{commit}' ? 'd'.repeat(40) : git(args),
+    };
+    await expect(
+      main(['post', 'inline', '--state', stateFile, '--base', 'stale', '--pr', 'someone/repo#7'], conflicting),
+    ).rejects.toThrow(/base changed/i);
+    expect(postedPayloads).toHaveLength(1);
 
     // Clean 5/5 state file still posts a review summary without throwing.
     const cleanFile = join(dir, 'pr-8.json');

@@ -52,6 +52,7 @@ function evidence(f: Finding) {
     title: words(f.title),
     why: words(f.why),
     fix: words(f.fix ?? ''),
+    repairs: new Set((f.fix ?? '').match(/`[^`\n]{16,}`/g)),
     symbols: new Set(
       Array.from(`${f.title} ${f.why} ${f.fix}`.matchAll(/`([\w.]+)(?:\[\d+\][\w.]*)?`/g), (m) => m[1]!),
     ),
@@ -65,7 +66,6 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
   return sorted.filter((finding) => {
     if (
       !counts(finding) ||
-      finding.was ||
       typeof finding.fix !== 'string' ||
       !finding.fix.trim() ||
       typeof finding.why !== 'string' ||
@@ -76,6 +76,7 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
     const peers = byFile.get(finding.path) ?? [];
     if (
       finding.priority === 'P2' &&
+      !finding.was &&
       peers.some(
         (other) =>
           other.finding.lens !== finding.lens &&
@@ -83,8 +84,10 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
           compatible(item.symbols, other.symbols) &&
           compatible(item.numbers, other.numbers) &&
           shared(item.title, other.title) >= 2 &&
-          similar(item.why, other.why, 6) &&
-          similar(item.fix, other.fix, 4),
+          ((similar(item.why, other.why, 6) && similar(item.fix, other.fix, 4)) ||
+            (other.finding.line === finding.line &&
+              shared(item.repairs, other.repairs) > 0 &&
+              shared(item.why, other.why) >= 4)),
       )
     ) {
       dropped.push({ finding, reason: OVERLAP });

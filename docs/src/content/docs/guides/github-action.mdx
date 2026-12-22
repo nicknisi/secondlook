@@ -89,7 +89,7 @@ jobs:
           min-score: 5
 ```
 
-Keep `state-dir` outside the repository. Each run creates its own temporary worktree and copy of the PR's cached review there. After posting, it atomically replaces `pr-<number>.json`. On exit it removes only its own scratch files and worktree. A checkout left behind by an interrupted run won't block the next run. If you override `command`, use an installed command or an absolute path: it runs in that worktree.
+Keep `state-dir` outside the repository. Each run creates its own temporary worktree and copy of the PR's cached review there. After posting, it atomically replaces `pr-<number>.json`. On exit it removes only its own scratch files and worktree. A checkout left behind by an interrupted run won't block the next run.
 
 The Action doesn't publish personal preference notes or preference settings. Treat cached review JSON as private: it can include both notes and preference metadata.
 
@@ -152,7 +152,7 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 | `min-score` | none | Fail the job when the score is below this (1 to 5). The comment/review is still posted either way. |
 | `impact` | none | `signals` or `model`, to include the impact level in the PR comment. |
 | `context` | PR title and description | Passed as `--context` on every review run (sets reviewer scope and enables Alignment when `impact` is `model`). |
-| `command` | empty | The default installs the latest package once per run outside the checkout. Override only with a trusted installed command, preferably an absolute path. |
+| `command` | empty | The default installs the latest package once per run outside the checkout. Use a trusted absolute executable, `secondlook` on `PATH`, or `node /absolute/path/to/bin.js`. |
 | `state-dir` | `~/.cache/secondlook` | Directory for incremental re-review state (`pr-<number>.json`). Pair with `actions/cache` on `ubuntu-latest`, or keep on disk on self-hosted runners. |
 
 ## Exit behavior
@@ -163,7 +163,8 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 ## Security notes
 
 - **Restrict fork PRs on public repos:** Keep `if: github.event.pull_request.head.repo.full_name == github.repository` (and do not use `pull_request_target` with untrusted checkout) so outside forks cannot spend your API key or run untrusted code with repository secrets.
-- **Command resolution:** The default (and the former `npx --yes @nicknisi/secondlook@latest` command) uses an isolated `npm install` with lifecycle scripts disabled, a temporary home and only the runner's `PATH` inherited. Neither the checkout's `.npmrc` nor its local packages select the executable. Review, inline posting and CodeRabbit use the absolute installed executable. Custom commands bypass this isolation and can receive the workflow token during posting or thread scoring.
+- **Command resolution:** The default (and the former `npx --yes @nicknisi/secondlook@latest` command) uses an isolated `npm install` with lifecycle scripts disabled, a temporary home and only the runner's `PATH` inherited. Neither the checkout's `.npmrc` nor its local packages select the executable. Review, inline posting and CodeRabbit use the absolute installed executable. Custom commands bypass this isolation. Review and inline posting both run from the PR worktree, and inline posting and CodeRabbit scoring receive the workflow token.
+- **Command overrides:** Use only a trusted runner `PATH` and code installed outside the PR or built from a separately checked-out trusted base. The Action resolves `secondlook` or `node` on `PATH` before switching directories. You can also supply the absolute executable path. Node requires one absolute script path. Relative paths, package managers, extra arguments and paths containing whitespace are unsupported. An absolute path into a PR or merge checkout is **not** safe: the Action checks the command form, not the origin of the files or what a wrapper runs.
 - **Token separation (both `summary` and `inline`):** `action.sh` strips `GH_TOKEN` and `GITHUB_TOKEN` (`env -u GH_TOKEN -u GITHUB_TOKEN`) while running the review. Posting runs in a separate zero-model step (`gh api` for `summary`, or `secondlook post inline --state ...` for `inline`) only after all model sessions exit.
 - **Strict comment ownership:** In `summary` mode, `action.sh` updates only comments authored by `github-actions[bot]` that start with `<!-- secondlook -->`.
 - **Self-hosted runner OS isolation:** When using CLI backends on a self-hosted runner, run as a dedicated OS user without access to unrelated sensitive files. (On `ubuntu-latest` with direct `anthropic` or `openai` API backends, `read`/`grep`/`find` are strictly confined inside the repository root.)
