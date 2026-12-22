@@ -19,7 +19,7 @@ Each state file stores:
 
 ### Triage behavior across re-runs
 
-- **`dismissed`** persists across re-runs if the finding is still reported. A replacement PR on the same branch starts with fresh triage and posting history.
+- **`dismissed`** persists across re-runs if the finding is still reported. An automatic local comparison keeps dismissals and posting history across a base advance on the same PR, without reusing the old base for review. A replacement PR on the same branch starts with fresh triage and posting history.
 - **`addressed`** resets back to **`open`** if the re-run still flags the same finding (meaning the fix did not fully resolve it).
 - **`posted`** fingerprints persist for still-present findings so you can see what is already on GitHub.
 
@@ -45,14 +45,14 @@ Inside `Result.files`, each reviewed file stores a SHA-256 hash covering:
 3. **The active lenses** (names, instructions, and types).
 4. **The host tools** granted to sessions (`read`, `grep`, `find`, `ast_search`).
 
-If any of those four inputs change for a file, that file is reviewed fresh. Switching between the default review and `--quick` changes the logic reviewers, so a quick pass cannot satisfy a default review. In quick mode, the general reviewer rechecks earlier findings from both specialist reviewers.
+If guidance was omitted because the batch hit its total budget, its cache key also includes the eligible files and batch size limit. If any of these inputs change for a file, that file is reviewed fresh. Switching between the default review and `--quick` changes the logic reviewers, so a quick pass cannot satisfy a default review. In quick mode, the general reviewer rechecks earlier findings from both specialist reviewers.
 
 ## How earlier findings are handled
 
 A bug reported in file `A` can depend on code in file `B` (for example, a caller you fixed in a follow-up commit). secondlook accounts for that:
 
 - **Nothing in the diff moved:** Every cached file carries over untouched, and no review sessions run.
-- **At least one file moved:** Recheck the changed files and any paths with scored findings or verified duplicates. For JS/TS files in the diff, follow static relative imports, re-exports and literal `require()` calls back to callers, including chains and dependencies removed from the change. Only unrelated clean files can stay cached.
+- **At least one file moved:** Recheck the changed files and any paths with scored findings, verified duplicates, rejected blockers or guidance omitted because the combined batch hit its budget. A rejection can depend on a safeguard elsewhere, and a smaller batch can make room for previously omitted guidance. For JS/TS files in the diff, follow static relative imports, re-exports and literal `require()` calls back to callers, including chains and dependencies removed from the change. Only unrelated clean files can stay cached.
 - **Limits:** Import matching is conservative text matching, not full module resolution. It can recheck too much or miss dependencies through aliases, dynamic loading, configuration, code outside the diff or other languages. Use `--fresh` when these matter. Cached coverage is reported separately from fresh review.
 - **Unscored notes:** Syntax and style notes do not force an unchanged file to re-run. Personal preference notes are excluded from change deltas; editing a preference is not a code fix.
 - **Context on earlier findings:** Lenses reviewing a file with earlier findings are shown those findings and asked to report them again at their current lines if they still apply. Earlier findings a lens omits after completing its pass move into `Result.dropped`.

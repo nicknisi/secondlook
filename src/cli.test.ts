@@ -90,7 +90,7 @@ describe('publication identity and selection', () => {
   async function setup() {
     dir = await mkdtemp(join(tmpdir(), 'sl-post-identity-'));
     const store = fileStateStore(dir);
-    const current = { number: 7, repo: 'one/jobs', baseRefOid: BASE, title: 'First version' };
+    const current = { number: 7, repo: 'one/jobs', baseRefOid: BASE, baseRefName: 'release', title: 'First version' };
     const posts: { api: string; body: string }[] = [];
     const run = fake({
       gh: (args, stdin) => {
@@ -99,7 +99,6 @@ describe('publication identity and selection', () => {
             ...current,
             url: `https://github.com/${current.repo}/pull/${current.number}`,
             headRefOid: HEAD,
-            baseRefName: 'release',
           });
         if (args[1] === 'user') return 'me';
         if (args[1] === 'graphql')
@@ -132,6 +131,299 @@ describe('publication identity and selection', () => {
     };
     return { deps, store, current, posts, run };
   }
+
+  it('uses the explicit local comparison for fixes but requires the PR base for posting', async () => {
+    const { deps, posts } = await setup();
+    const git = deps.git;
+    let tip = 'c'.repeat(40);
+    deps.git = async (args) => (args[2] === 'main^{commit}' ? tip : git(args));
+    await main(['--base', 'main', '--plain'], deps);
+    let check!: () => Promise<void>;
+    await main(['fix', '1', '--base', 'main'], {
+      ...deps,
+      onFixPrompt: (_, validate) => {
+        check = validate;
+      },
+    });
+    await check();
+    await expect(main(['post', 'inline', '--base', 'main'], deps)).rejects.toThrow('PR base changed');
+    expect(posts).toEqual([]);
+    tip = 'd'.repeat(40);
+    await expect(check()).rejects.toThrow(/base or branch changed/);
+  });
+
+  it.each(['summary', 'inline'])(
+    'pins the viewer before Pi %s approval and checks it again before writing',
+    async (mode) => {
+      const { deps, posts } = await setup();
+      const gh = deps.gh;
+      let login = 'me';
+      let message = '';
+      deps.gh = async (...args) => (args[0][1] === 'user' ? login : gh(...args));
+      deps.approvePost = async (prompt) => {
+        message = prompt;
+        login = 'someone-else';
+        return true;
+      };
+      await expect(main(['--post', mode], deps)).rejects.toThrow('account changed');
+      expect(message).toContain('@me');
+      expect(posts).toEqual([]);
+    },
+  );
+
+  it.each(['saved', 'immediate'])(
+    'rejects %s publication if another session dismisses during approval',
+    async (kind) => {
+      const { deps, posts, store } = await setup();
+      const key = branchStateKey('HEAD', BASE);
+      if (kind === 'saved') await main(['--plain'], deps);
+      const approvePost = async () => {
+        await main(['dismiss', '1'], deps);
+        return true;
+      };
+      await expect(
+        main(kind === 'saved' ? ['post', 'inline'] : ['--inline'], { ...deps, approvePost }),
+      ).rejects.toThrow(/saved review changed/i);
+      expect(posts).toEqual([]);
+      expect(Object.values((await store.load(key))!.triage)).toEqual(['dismissed']);
+    },
+  );
+
+  it.each(['triage', 'review'])('does not overwrite concurrent %s when recording a completed post', async (kind) => {
+    const { deps, posts, store } = await setup();
+    await main(['--plain'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const state = (await store.load(key))!;
+    const gh = deps.gh;
+    const latest =
+      kind === 'triage'
+        ? { ...state, triage: { other: 'dismissed' as const } }
+        : { ...state, reviewedAt: new Date(0).toISOString() };
+    deps.gh = async (...args) => {
+      if (args[0].includes('-X')) await store.save(key, latest);
+      return gh(...args);
+    };
+    await main(['post', 'inline'], deps);
+    expect(posts).toHaveLength(1);
+    const saved = await store.load(key);
+    if (kind === 'review') expect(saved).toEqual(latest);
+    else expect(saved).toMatchObject({ triage: latest.triage, lastPost: { mode: 'inline' } });
+  });
+
+  it('respects a dismissal made while an immediate review is still running', async () => {
+    const { deps, posts, store } = await setup();
+    await main(['--plain'], deps);
+    const session = deps.session;
+    let dismissed = false;
+    deps.session = async (request) => {
+      if (!dismissed) {
+        dismissed = true;
+        await main(['dismiss', '1'], deps);
+      }
+      return session(request);
+    };
+    await expect(main(['--fresh', '--inline'], deps)).rejects.toThrow(/no open findings|saved review changed/i);
+    expect(posts).toEqual([]);
+    expect(Object.values((await store.load(branchStateKey('HEAD', BASE)))!.triage)).toEqual(['dismissed']);
+  });
+
+  it.each(['--fresh', '--sweep'])(
+    'retains a previously shared anchor ID on %s without sending prior hints',
+    async (flag) => {
+      const { deps, store } = await setup();
+      const issue = { path: 'src/jobs.ts', line: 11, priority: 'P2', title: 'Wrong actor', why: 'Owner is wrong.' };
+      let findings = [issue, { ...issue, title: 'Stale target', why: 'Wrong destination.' }];
+      deps.session = async ({ prompt }) => {
+        expect(prompt).not.toContain('An earlier review');
+        return { text: JSON.stringify({ findings }) };
+      };
+      const key = branchStateKey('HEAD', BASE);
+      await main(['--plain'], deps);
+      const state = (await store.load(key))!;
+      const actor = state.result.findings.find((f) => f.title === issue.title)!.id!;
+      const triage = { [actor]: 'dismissed' as const };
+      await store.save(key, { ...state, triage, posted: [actor] });
+      findings = [{ ...issue, title: 'Wrong actor.' }];
+      await main(['--plain', flag], deps);
+      const next = (await store.load(key))!;
+      expect(next.result.findings.map((f) => f.id)).toEqual([actor]);
+      expect(next).toMatchObject({ triage, posted: [actor] });
+    },
+  );
+
+  it('keeps dismissals and posting history across a base-only fast-forward without restoring the old review', async () => {
+    const { deps, store, current, posts } = await setup();
+    await main(['--inline'], deps);
+    const old = (await store.load(branchStateKey('HEAD', BASE)))!;
+    const triage = { [old.posted[0]!]: 'dismissed' as const };
+    await store.save(branchStateKey('HEAD', BASE), { ...old, triage });
+    current.baseRefOid = 'd'.repeat(40);
+    await expect(main(['--inline'], deps)).rejects.toThrow('no open findings');
+    expect(await store.load(branchStateKey('HEAD', current.baseRefOid))).toMatchObject({
+      result: { scope: { baseTip: current.baseRefOid }, coverage: { reviewed: 1 } },
+      triage,
+      posted: old.posted,
+      lastPost: old.lastPost,
+    });
+    expect(posts).toHaveLength(1);
+  });
+
+  it.each(['baseRefOid', 'baseRefName', 'number'] as const)(
+    'does not save an automatic review if %s changes during discovery',
+    async (field) => {
+      const { deps, store, current, run } = await setup();
+      const session = deps.session;
+      deps.session = async (request) => {
+        if (field === 'number') current.number = 8;
+        else current[field] = field === 'baseRefOid' ? 'd'.repeat(40) : 'main';
+        return session(request);
+      };
+      await main(['--plain'], deps);
+      expect(run.out.at(-1)).toMatch(/changed.*review/i);
+      expect(await store.load(branchStateKey('HEAD', BASE))).toBeUndefined();
+    },
+  );
+
+  it('reports an unavailable PR check after discovery without saving or losing the local report', async () => {
+    const { deps, run, store } = await setup();
+    const gh = deps.gh;
+    deps.gh = async (...args) => {
+      if (run.sessions.length) throw Error('offline');
+      return gh(...args);
+    };
+    await main(['--plain'], deps);
+    expect(run.out[0]).toContain('Cancelled job is queued again');
+    expect(run.out.at(-1)).toContain('could not confirm the checkout PR: offline');
+    expect(await store.load(branchStateKey('HEAD', BASE))).toBeUndefined();
+  });
+
+  it('does not restore an explicit main tag comparison as an automatic main branch review', async () => {
+    const { deps } = await setup();
+    const git = deps.git;
+    deps.git = async (args) => {
+      if (args[0] === 'remote') return '';
+      if (args[0] === 'rev-parse' && args[2]?.startsWith('refs/remotes/')) return '';
+      if (args[2] === 'refs/heads/main^{commit}') return BASE;
+      if (args[2] === 'main^{commit}') return 'c'.repeat(40);
+      return git(args);
+    };
+    await main(['--plain', '--base', 'main'], deps);
+    await main(['--branch'], {
+      ...deps,
+      tui: async (opts) => {
+        expect(opts.initialState).toBeUndefined();
+        const pass = await opts.onReview!(retry);
+        expect(pass.state!.result.scope).toMatchObject({ baseTip: BASE, automatic: true });
+        return pass;
+      },
+    });
+  });
+
+  it('rebuilds the paid reviewer plan, cache eligibility and fix runner on a TUI retry', async () => {
+    const { deps, run } = await setup();
+    const actions = { openInEditor: vi.fn(), copyToClipboard: vi.fn(), fixWithPi: vi.fn() };
+    await configure(deps);
+    await main([], {
+      ...deps,
+      actions,
+      tui: async (opts) => {
+        await opts.onReview!(retry);
+        run.sessions.length = 0;
+        await writeFile(
+          deps.configPath!,
+          JSON.stringify({
+            backend: 'codex',
+            model: 'new',
+            reviewers: { verify: { backend: 'claude', model: 'check' } },
+            preferences: [{ project: 'one/jobs', id: 'units', instruction: 'SYNTHETIC NOTE v2' }],
+          }),
+        );
+        const second = await opts.onReview!(retry);
+        expect(second.state!.result.coverage.reviewed).toBe(1);
+        expect(second.state!.result.sessions?.map((s) => [s.backend, s.model])).toEqual([
+          ['codex', 'new'],
+          ['codex', 'new'],
+          ['codex', 'new'],
+          ['claude', 'check'],
+        ]);
+        expect(run.sessions.some((s) => s.prompt.includes('SYNTHETIC NOTE v2'))).toBe(false);
+        await opts.onFix!(second.state!.result.findings, 'prompt');
+        expect(actions.fixWithPi).toHaveBeenCalledWith('/repo', 'prompt', { backend: 'codex', model: 'new' });
+        return second;
+      },
+    });
+  });
+
+  it('does not save a TUI dismissal on a report rejected for PR movement', async () => {
+    const { deps, store, current } = await setup();
+    const key = prStateKey('one/jobs', '7');
+    await main(['one/jobs#7', '--plain'], deps);
+    const previous = await store.load(key);
+    const session = deps.session;
+    deps.session = async (request) => {
+      current.baseRefOid = 'd'.repeat(40);
+      return session(request);
+    };
+    await main(['one/jobs#7', '--fresh'], {
+      ...deps,
+      tui: async (opts) => {
+        const pass = await opts.onReview!(retry);
+        expect(pass.movedMessage).toBeTruthy();
+        await expect(opts.onSaveState!({ ...pass.state!, triage: { example: 'dismissed' } })).rejects.toThrow(
+          /review again/i,
+        );
+        return pass;
+      },
+    });
+    expect(await store.load(key)).toEqual(previous);
+  });
+
+  it('posts an immediate inline summary with no threads on a clean review', async () => {
+    const { deps, posts } = await setup();
+    await main(['--inline'], { ...deps, session: async () => ({ text: clean() }) });
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0]!.body)).toMatchObject({
+      commit_id: HEAD,
+      event: 'COMMENT',
+      body: expect.stringContaining('5/5'),
+    });
+    expect(JSON.parse(posts[0]!.body)).not.toHaveProperty('comments');
+  });
+
+  it('requires a matching in-memory list before accepting numbered post selectors', async () => {
+    const { deps, posts, store } = await setup();
+    await main(['--plain'], deps);
+    const id = (await store.load(branchStateKey('HEAD', BASE)))!.result.findings[0]!.id!;
+    await expect(main(['post', 'inline', '--select', '1'], deps)).rejects.toThrow(/ID/);
+    await expect(main(['post', 'inline', '--select', id + ',1'], { ...deps, selection: {} })).rejects.toThrow(/ID/);
+    expect(posts).toEqual([]);
+    await main(['post', 'inline', '--select', id], deps);
+    expect(posts).toHaveLength(1);
+  });
+
+  it.each([[], ['one/jobs#7']])('rejects same-commit retargeting at final approval (%j)', async (...target) => {
+    const { deps, posts, current } = await setup();
+    await main([...target, '--plain'], deps);
+    const approvePost = async () => {
+      current.baseRefName = 'main';
+      return true;
+    };
+    await expect(main(['post', 'inline', ...target], { ...deps, approvePost })).rejects.toThrow(/base changed/i);
+    expect(posts).toEqual([]);
+  });
+
+  it('only checks preferences actually selected for publication', async () => {
+    const { deps, posts } = await setup();
+    await configure(deps);
+    await main(['--plain'], deps);
+    await writeFile(deps.configPath!, '{"backend":"pi"}');
+    await main(['post', 'summary'], deps);
+    await main(['post', 'inline'], deps);
+    expect(posts).toHaveLength(2);
+    expect(posts.every((post) => !post.body.includes('Personal comment'))).toBe(true);
+    await expect(main(['post', 'inline', '--all'], deps)).rejects.toThrow('Preferences changed');
+    expect(posts).toHaveLength(2);
+  });
 
   it('counts only public findings in the approval for a summary post', async () => {
     const { deps, posts } = await setup();
@@ -529,7 +821,7 @@ describe('publication identity and selection', () => {
     await store.save(prStateKey(pr.repo, pr.number), state);
     await main(['findings'], deps);
     expect(run.out.at(-1)).toContain('Selected PR issue');
-    await main(['post', 'inline', '--select', '1'], deps);
+    await main(['post', 'inline', '--select', state.result.findings[0]!.id!], deps);
     expect(posts).toEqual([
       { api: 'repos/two/jobs/pulls/9/reviews', body: expect.stringContaining('Selected PR issue') },
     ]);

@@ -91,7 +91,7 @@ function benchmark() {
   let falseBlockers = 0,
     duplicates = 0;
   for (const { id, priority } of findings) {
-    const grade = grades[id];
+    const grade = grades[id] === false ? 'false' : grades[id];
     if (!id || typeof grade !== 'string') throw new Error(`Missing grade for ${id}`);
     if (Object.hasOwn(defects, grade)) {
       if (found.has(grade)) duplicates++;

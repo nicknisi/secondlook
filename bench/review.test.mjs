@@ -46,6 +46,22 @@ it('lists the answer key offline and counts distinct matches, duplicates and fal
   expect(run('pr28', path, write('missing.json', { a: 'status' })).status).toBe(1);
 });
 
+it('accepts boolean and string false grades and counts only P0/P1 as false blockers', () => {
+  const path = write('result.json', {
+    ...report,
+    findings: [
+      { id: 'a', priority: 'P1' },
+      { id: 'b', priority: 'P2' },
+      { id: 'c', priority: 'P0' },
+    ],
+  });
+  const grades = write('labels.json', { a: false, b: false, c: 'false' });
+  const output = run('pr28', path, grades);
+  expect(output.status, output.stderr).toBe(0);
+  expect(JSON.parse(output.stdout)).toMatchObject({ falseAlarms: 3, falseBlockers: 2 });
+  expect(run('pr28', path, write('bad.json', { a: true, b: false, c: 'false' })).status).toBe(1);
+});
+
 it('refuses to compare other snapshots, incomplete reports, non-default modes or cache hits', () => {
   for (const changes of [
     { head: targets.followup.head },

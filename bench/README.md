@@ -15,10 +15,10 @@ pnpm build && pnpm bench:review pr28 --live     # one paid review, never posts
 
 ## Grade by behavior, not wording
 
-Read the full evidence and compare it to the code and tests. Create a separate JSON object keyed by **each finding's full ID in that run**. Use a defect key for a match, a control key for a warning contradicting that control, `false` for another verified false alarm, and `other` for an unclassified finding. To count repeated out-of-set concerns, give them the same `other:short-name` label. Don't reuse an earlier run's grades: different bugs can occupy the same code anchor.
+Read the full evidence and compare it to the code and tests. Create a separate JSON object keyed by **each finding's full ID in that run**. Use a defect key for a match, a control key for a warning contradicting that control, the JSON boolean `false` for another verified false alarm (the string `"false"` also works), and `"other"` for an unclassified finding. To count repeated out-of-set concerns, give them the same `other:short-name` label. Don't reuse an earlier run's grades: different bugs can occupy the same code anchor.
 
 ```json
-{ "0123456789ab": "actor", "123456789abc": "other", "abcdef123456": "page" }
+{ "0123456789ab": "actor", "123456789abc": "other", "abcdef123456": "page", "abcdef123457": false }
 ```
 
 ```sh

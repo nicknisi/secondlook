@@ -132,7 +132,7 @@ export function openFindings(
 }
 
 /** Indices apply to the displayed, open list. A short fingerprint survives reordering. */
-export function selectFindings(candidates: Finding[], selector?: string): Finding[] {
+export function selectFindings(candidates: Finding[], selector?: string, allowNumbers = true): Finding[] {
   if (selector === undefined || selector === 'all') return candidates;
   const picked = new Set<Finding>();
   for (const part of selector.split(',')) {
@@ -150,6 +150,8 @@ export function selectFindings(candidates: Finding[], selector?: string): Findin
     } else {
       if (!/^[1-9]\d*$/.test(token))
         throw new Error(`invalid finding selector "${token}": use 1, 1,3, P1, an ID or all`);
+      if (!allowNumbers)
+        throw new Error('Use a finding ID from `sl findings` for posting. Numbers can change between commands.');
       const finding = candidates[Number(token) - 1];
       if (!finding) throw new Error(`finding #${token} does not exist (${candidates.length} open findings)`);
       picked.add(finding);

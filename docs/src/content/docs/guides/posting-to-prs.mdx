@@ -9,21 +9,22 @@ secondlook can publish its review directly to GitHub pull requests using your au
 
 ## Posting a saved review (`secondlook post`)
 
-After a review, post the saved result without calling a model again. Name the PR explicitly for a PR review, or omit it for the current branch. With `--select` and no target, `sl post inline` uses the latest report here, just like `sl findings`. Use a qualified PR and finding IDs to avoid ambiguity.
+Posting a saved result makes no model calls. Name the PR explicitly to post a saved PR review. Without a target, `sl post` uses the current branch’s saved review, even if `sl show` or `sl again` just used a different PR. The exception is `sl post inline --select`, which defaults to the latest review here, like `sl findings`.
+
+Use finding IDs for `--select` in the standalone CLI. List numbers can change between commands. In Pi, `/review post inline --select 1,3` can use numbers when the session has pinned the same review and open list with `/review findings`.
 
 ```bash
-# Upsert one sticky summary comment from saved state
-sl post owner/repo#42
-sl post
+sl findings --pr owner/repo#42 --all
+sl post inline --pr owner/repo#42 --select a1b2c3d4,e5f6abcd  # substitute displayed logic finding IDs
+```
 
-# Post open logic findings as deduplicated inline threads + summary
-sl post inline
-sl findings owner/repo#42
-sl post inline owner/repo#42 --select 1,3  # or use the displayed finding IDs
-sl post --inline --all   # also publish syntax, style, and personal preference notes
+Other saved-review commands (choose one):
 
-# Or post from a raw v1 Result JSON file (used by CI / GitHub Actions)
-sl post inline --state pr-42.json --base origin/main --pr owner/repo#42
+```bash
+sl post --pr owner/repo#42                                 # upsert the PR summary
+sl post inline --pr owner/repo#42 --all --select abc123de  # one selected note
+sl post inline --pr owner/repo#42 --all                    # all open findings and notes
+sl post inline --state pr-42.json --base origin/main --pr owner/repo#42  # raw v1 Result, e.g. in CI
 ```
 
 Inside the interactive TUI, press `s` (sticky summary) or `i` (checked `[x]` inline comments) to review the target PR and selected findings in a confirmation modal before posting. Open logic findings start checked. Toggle with Space, check the GitHub account and destination, then press `y` to confirm or `n` to cancel. The inline review includes the score but no unchecked finding text. `s` instead publishes the summary, including repository notes but excluding personal preference notes. `--post` and `sl post` are explicit approvals, not dry runs. Successful posts update `posted` fingerprints and `lastPost` in the saved review so the inspector tags posted findings immediately.
@@ -58,7 +59,7 @@ secondlook --pr 42 --post inline
 Inline posting submits a single GitHub PR review (`event: "COMMENT"`) pinned to `result.head`:
 
 - **Strict hunk matching:** Findings whose line sits strictly inside a diff hunk on `side: "RIGHT"` are posted as inline review threads.
-- **Automatic deduplication:** Every inline comment includes a hidden `<!-- secondlook:<hash> -->` fingerprint derived from the finding's path, line, and title. Before posting, secondlook queries unresolved review threads via GraphQL and skips any finding that already has an open thread with the same fingerprint. If GitHub returns an incomplete thread list, an invalid resolution flag, or an unreadable first comment on an unresolved thread, secondlook stops without submitting the review.
+- **Automatic deduplication:** Every inline comment includes a hidden `<!-- secondlook:<id> -->` marker. Its fingerprint is the stable finding ID, falling back to a hash of path, line, and title if no valid ID exists. Before posting, secondlook queries unresolved review threads via GraphQL and skips matches on either the current ID or the legacy hash. If GitHub returns an incomplete thread list, an invalid resolution flag, or an unreadable first comment on an unresolved thread, secondlook stops without submitting the review.
 - **Out-of-hunk fallback:** Findings anchored within +/-10 lines of a hunk (or on deleted files) cannot be attached to a `RIGHT`-side diff line by GitHub's API. secondlook folds them into the review's summary body so GitHub never rejects the batch with a `422`.
 
 <PrCommentMock mode="inline" />
@@ -75,7 +76,9 @@ When posting against a local checkout (without `--pr`), secondlook checks these 
 2. **Fresh saved state (`sl post`):** Refuses if tracked files changed after the saved review was captured, prompting you to re-review first.
 3. **Matching remote head:** Resolves the current branch's open PR and verifies that local `HEAD` matches the PR's head SHA on GitHub.
 
-Before the write, secondlook rechecks the destination, pushed head and exact base tip, including for saved results. A local `--base` must resolve to the PR base tip, not just a commit with the same merge base. Immediate `--inline` posts, like saved inline posts, exclude preference and other non-scoring notes. Select notes explicitly in the TUI or use `sl post inline --all` to include them. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
+Before the write, secondlook rechecks the destination, pushed head and exact base tip, including for saved results. A local `--base` must resolve to the PR base tip, not just a commit with the same merge base. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
+
+Immediate `--inline` and default saved inline posts exclude non-scoring notes. If you choose to publish a preference note, secondlook checks that its preference still applies and is unchanged. A change to an unrelated preference does not block posting. Summaries never include personal notes.
 
 Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a temporary worktree, so your local working tree can stay dirty while reviewing and posting to any PR.
 

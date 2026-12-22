@@ -13,7 +13,7 @@ const gh = `#!/usr/bin/env bash
 set -eu
 [ "$GH_TOKEN" = workflow ]
 case "$*" in
-  'pr view 7 -R someone/repo --json headRefOid,baseRefOid')
+  'pr view 7 -R someone/repo --json headRefOid,baseRefOid'|'pr view 7 -R someone/repo --json headRefOid,baseRefOid,baseRefName')
     if [ -e "$HOME/moved" ]; then exec head -1 "$HOME/moved"; fi
     echo "{\\"headRefOid\\":\\"$PR_HEAD\\",\\"baseRefOid\\":\\"$LIVE_BASE\\"}" ;;
   'api graphql '*)

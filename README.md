@@ -70,8 +70,9 @@ sl dismiss 2                    # local triage only
 sl history                      # recent targets
 sl again                        # same target and review settings, never reposts
 sl fix                          # launches pi, claude, or codex (or --copy / --print / --editor)
-sl post inline                  # deduplicated inline PR threads + summary
-sl post inline owner/repo#42 --select 1,3  # IDs or numbers from sl findings owner/repo#42
+sl post inline                  # post the saved local review for this branch
+sl findings owner/repo#42        # look up IDs for a saved PR review
+sl post inline owner/repo#42 --select a1b2c3d4,e5f6abcd  # replace with the displayed IDs
 
 # Triage unresolved CodeRabbit threads with no model
 sl threads --pr 42
@@ -79,7 +80,9 @@ sl threads --pr 42
 
 Bare `sl` reviews the local working tree, including unpushed commits, staged changes, and unstaged tracked edits. It uses the current open PR’s base and context when available, then falls back to `origin/HEAD`, remote or local `main`/`master`, or `HEAD` for working changes only. Use `--base ref` to override. Untracked paths are skipped. `sl --json` and `sl --plain` work without a TTY.
 
-`sl https://github.com/owner/repo/pull/42` reviews the pushed head from any directory. In the TUI, use Space to toggle findings (open logic findings start checked), `i` to preview inline comments, then `y` to confirm or `n` to cancel. Check the displayed `gh` account and target. `s` posts a full summary instead. An explicit `sl post` or `--post` authorizes a headless post. Personal notes are private by default, including in summaries; select them in the TUI or use `sl post inline --all` to share them. A changed PR head or base requires re-review.
+`sl https://github.com/owner/repo/pull/42` reviews the pushed head from any directory. In the TUI, use Space to toggle findings (open logic findings start checked), `i` to preview inline comments, then `y` to confirm or `n` to cancel. Check the displayed `gh` account and target. `s` posts a full summary instead. A changed PR head or base requires re-review.
+
+`sl post` and `--post` authorize a headless post. Without a target, `sl post` uses the current branch’s saved review, even if `sl show` displayed a different PR. The exception is `sl post inline --select`, which uses the same latest review as `sl findings` and accepts finding IDs instead of list numbers. For a saved PR review, name the PR explicitly. Personal notes stay out of summaries and default inline posts. Check them in the TUI or use `sl post inline --pr owner/repo#42 --all` to publish **all** open findings and notes.
 
 Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
 
@@ -114,7 +117,7 @@ Add a `preferences` array to your existing `~/.config/secondlook/config.json` (o
 }
 ```
 
-Use an exact GitHub repository or absolute checkout root. Omit `paths` for the whole project. Each matching preference adds a separate diff-only pass on eligible files with the default runner. Its notes do not change the logic review or score. Codex cannot disable tools, so matching preferences are skipped with a warning when it is the default runner. If a preference pass fails, `sl again` can retry it without losing the scored review. `sl config` lists scopes, `sl findings --all` includes notes. Set `"enabled": false` or use `sl --no-preferences` for one review. `sl show` is a historical snapshot. `sl again` re-evaluates the current config, preserving an explicit opt-out.
+Use an exact GitHub repository or absolute checkout root. Omit `paths` for the whole project. Each matching preference adds a separate diff-only pass on eligible files with the default runner. Its notes do not change the logic review or score. Codex cannot disable tools, so matching preferences are skipped with a warning when it is the default runner. If a preference pass fails, `sl again` can reuse the scored review on compatible incremental runs. Replaying a sweep runs the full review again. `sl config` lists scopes, `sl findings --all` includes notes. Set `"enabled": false` or use `sl --no-preferences` for one review. `sl show` is a historical snapshot. `sl again` re-evaluates the current config, preserving an explicit opt-out.
 
 ## Follow-up reviews
 

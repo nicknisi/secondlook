@@ -181,6 +181,19 @@ describe('/high-five', () => {
     expect(test).not.toThrow();
   });
 
+  it.each(['false', 'true'])('preserves CRLF and parser offsets with core.autocrlf=%s', async (setting) => {
+    const { run, git, read, write, complete } = repo();
+    git('config', 'core.autocrlf', setting);
+    const source = '// staged work\r\nexports.add1 = (a, b) => a - b;\r\n// unrelated edit\n';
+    write(source);
+    complete.mockResolvedValue({
+      stopReason: 'stop',
+      content: [{ type: 'text', text: JSON.stringify({ line: 'exports.add1 = (a, b) => a + b;' }) }],
+    });
+    expect(await run()).toContain('Clean 5/5');
+    expect(read()).toBe(source.replace('a - b', 'a + b'));
+  });
+
   it('runs the full installed Vitest suite before applying and reviewing a fix', async () => {
     const { run } = repo(1, false, 'vitest run');
     const report = await run();
@@ -307,12 +320,31 @@ describe('/high-five', () => {
     expect(await run()).toMatch(/Stopped: .*extra\.txt/);
   });
 
-  it('rejects a base tip advance with the same merge base during patch approval', async () => {
-    const { git, read, run, confirm } = repo();
-    git('branch', 'target');
+  it.each(['branch', 'detach', 'attach', 'clean'])('stops on a same-commit checkout switch: %s', async (change) => {
+    const { git, read, write, run, confirm } = repo();
+    if (change === 'attach') git('switch', '-q', '--detach');
+    if (change === 'clean') write(read().replace('a - b', 'a + b'));
     const before = read();
     confirm.mockImplementation(async (message) => {
-      if (message.startsWith('Test and apply')) {
+      if (change === 'clean' || message.startsWith('Test and apply')) {
+        if (change === 'detach') git('switch', '-q', '--detach');
+        else git('switch', '-q', '-c', 'other');
+      }
+      return true;
+    });
+    const report = await run();
+    expect(read()).toBe(before);
+    expect(report).toContain('Stopped: HEAD');
+    expect(report).not.toContain('Clean 5/5');
+  });
+
+  it.each(['patch approval', 'final input scan'])(
+    'rejects a base tip advance with the same merge base during %s',
+    async (when) => {
+      const { git, read, run, confirm, runGit } = repo();
+      git('branch', 'target');
+      const before = read();
+      const advance = () => {
         const tip = git(
           '-c',
           'user.name=Test',
@@ -327,12 +359,27 @@ describe('/high-five', () => {
         );
         git('update-ref', 'refs/heads/target', tip.trim());
         expect(git('merge-base', 'target', 'HEAD')).toBe(git('rev-parse', 'HEAD'));
+      };
+      if (when === 'patch approval') {
+        confirm.mockImplementation(async (message) => {
+          if (message.startsWith('Test and apply')) advance();
+          return true;
+        });
+      } else {
+        const realGit = runGit.getMockImplementation()!;
+        let snapshots = 0;
+        runGit.mockImplementation(async (args, dir) => {
+          const result = await realGit(args, dir);
+          // Move the ref after the last pre-scan snapshot has read it.
+          if (confirm.mock.calls.length === 2 && args[0] === 'diff' && ++snapshots === 2) advance();
+          return result;
+        });
       }
-      return true;
-    });
-    expect(await run('target')).toContain('Base changed');
-    expect(read()).toBe(before);
-  });
+      const report = await run('target');
+      expect(read()).toBe(before);
+      expect(report).toContain('Base changed');
+    },
+  );
 
   it.each(['identity', 'base name', 'base tip', 'final check', 'unchanged'])(
     'rechecks the automatic checkout PR: %s',
@@ -369,6 +416,27 @@ describe('/high-five', () => {
       }
     },
   );
+
+  it('rejects an assume-unchanged test weakened during approval before running a broken candidate', async () => {
+    const { cwd, run, git, read, complete, confirm } = repo();
+    git('update-index', '--assume-unchanged', 'math.test.cjs');
+    const before = read();
+    complete.mockResolvedValue({
+      stopReason: 'stop',
+      content: [{ type: 'text', text: JSON.stringify({ line: 'exports.add1 = (a, b) => a * b;' }) }],
+    });
+    confirm.mockImplementation(async (message) => {
+      if (message.startsWith('Test and apply')) {
+        const test = join(cwd, 'math.test.cjs');
+        writeFileSync(test, readFileSync(test, 'utf8').replace(', 5)', ', 6)'));
+      }
+      return true;
+    });
+    const report = await run();
+    expect(read()).toBe(before);
+    expect(report).toContain('Working tree changed');
+    expect(report).not.toContain('node --test: 1 passed');
+  });
 
   it('rejects an assume-unchanged input edited after candidate checks, before writing', async () => {
     const { cwd, run, git, read, runGit, confirm } = repo();
@@ -499,8 +567,24 @@ describe('/high-five', () => {
     expect(read()).toContain('add5 = (a, b) => a - b');
   });
 
+  it('tells the proposer to avoid quoted and signed literals and unsupported operators', async () => {
+    const { run, complete } = repo();
+    complete.mockResolvedValue({ stopReason: 'stop', content: [{ type: 'text', text: '{}' }] });
+    expect(await run()).toContain('Unsafe or unchanged proposal');
+    expect(complete).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        systemPrompt: expect.stringMatching(/unsigned decimal.*===.*!==.*quoted or signed.*\{\}/s),
+      }),
+      expect.anything(),
+    );
+  });
+
   it.each([
     ['a * b', 'node --test failed'],
+    ["a === 'ready'", 'Unsafe'],
+    ['a + -1', 'Unsafe'],
+    ['a == b', 'Unsafe'],
     ['a + b; process.exit(0); //', 'Unsafe'],
     ['a + import', 'Unsafe'],
   ])('leaves the checkout alone on blocked proposal %s', async (expression, reason) => {

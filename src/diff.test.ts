@@ -70,7 +70,7 @@ describe('parseDiff', () => {
 
   it('names a renamed file by its new path, and handles files with no hunks', () => {
     expect(parseDiff(RENAMED + BINARY)).toMatchObject([
-      { path: 'src/new name.ts', hunks: [] },
+      { path: 'src/new name.ts', oldPath: 'src/old name.ts', hunks: [] },
       { path: 'logo.png', hunks: [] },
     ]);
   });

@@ -88,7 +88,8 @@ function sourcePath(path: string) {
 
 function candidate(finding: Finding, original: string, reply: string, isExpression: Controls['isExpression']) {
   const lines = original.split('\n');
-  const before = lines[finding.line - 1];
+  const raw = lines[finding.line - 1];
+  const before = raw?.replace(/\r$/, '');
   const after: unknown = JSON.parse(reply)?.line;
   // The allowlist limits the edit; parsing both versions checks its syntactic context.
   const operand = /(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+(?:\.\d+)?)/;
@@ -111,7 +112,7 @@ function candidate(finding: Finding, original: string, reply: string, isExpressi
     /[\r\n]/.test(after)
   )
     throw new Error('Unsafe or unchanged proposal');
-  lines[finding.line - 1] = after;
+  lines[finding.line - 1] = raw?.endsWith('\r') ? after + '\r' : after;
   const updated = lines.join('\n');
   const start = lines.slice(0, finding.line - 1).reduce((n, line) => n + line.length + 1, 0) + from[1]!.length;
   if (
@@ -183,7 +184,7 @@ function checkManifest(root: string, tracked: Map<string, string>) {
     throw new Error('Untracked package.json; track or remove it before running checks');
 }
 
-type Patch = { path: string; updated: string };
+type Patch = { path: string; original: string; updated: string; previousInputs: string };
 
 // Fingerprint the tested bytes, including files Git may hide from a diff.
 async function trackedInputs(
@@ -194,6 +195,8 @@ async function trackedInputs(
   copyTo?: string,
 ) {
   const hash = createHash('sha256');
+  // Check the actual bytes used to build the candidate against the previous test run.
+  const unpatched = patch && createHash('sha256');
   checkManifest(root, tracked);
   const links = new Map<string, string>();
   for (const [name, indexMode] of tracked) {
@@ -218,11 +221,18 @@ async function trackedInputs(
       )
         throw new Error(`Unsupported symlink: ${name}; use a relative link to a tracked regular file`);
       links.set(name, target);
-      hash.update(JSON.stringify([name, 'link', target]));
+      const entry = JSON.stringify([name, 'link', target]);
+      hash.update(entry);
+      unpatched?.update(entry);
       continue;
     }
     const { mode } = regular(source);
-    const data = patch?.path === name ? Buffer.from(patch.updated) : await readFile(source, { flag: noFollow });
+    let data = await readFile(source, { flag: noFollow });
+    unpatched?.update(JSON.stringify([name, mode, data.length])).update(data);
+    if (patch?.path === name) {
+      if (!data.equals(Buffer.from(patch.original))) throw new Error('Working tree changed');
+      data = Buffer.from(patch.updated);
+    }
     hash.update(JSON.stringify([name, mode, data.length])).update(data);
     if (copyTo) {
       const destination = join(copyTo, name);
@@ -231,6 +241,7 @@ async function trackedInputs(
       await chmod(destination, mode & 0o777);
     }
   }
+  if (patch && unpatched?.digest('hex') !== patch.previousInputs) throw new Error('Working tree changed');
   // Create links last, so no copied path can write through one.
   if (copyTo) {
     for (const [name, target] of links) {
@@ -326,13 +337,18 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
     const untracked = (await git('ls-files', '--others', '--exclude-standard', '-z')).split('\0').filter(Boolean);
     if (untracked.length) log.push(`Skipped untracked: ${untracked.map(clean).join(', ')}`);
     const identity = async (entries: string) =>
-      JSON.stringify([await git('rev-parse', 'HEAD'), entries, await readDefaults(deps.configPath)]);
+      JSON.stringify([
+        await git('rev-parse', 'HEAD'),
+        await git('branch', '--show-current'),
+        entries,
+        await readDefaults(deps.configPath),
+      ]);
     let mergeBase: string | undefined;
     let baseTip: string | undefined;
     let resolvedBase = base;
     const initial = await identity(initialIndex);
     const snapshot = async () => {
-      if ((await identity(await index())) !== initial) throw new Error('HEAD, index or settings changed');
+      if ((await identity(await index())) !== initial) throw new Error('HEAD, branch, index or settings changed');
       if (
         mergeBase &&
         (!baseTip ||
@@ -401,7 +417,7 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
           : undefined;
       if (!done && (!finding || !added || !tracked.has(finding.path) || !sourcePath(finding.path)))
         throw new Error('No safe changed source line');
-      if (!tests) {
+      if (!testedInputs) {
         const basePackage = await git('ls-tree', '--name-only', '-z', mergeBase, '--', 'package.json');
         if (Boolean(basePackage) !== tracked.has('package.json')) throw new Error('package.json presence changed');
         if (basePackage) {
@@ -443,13 +459,13 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       const prompt = await readFile(new URL('../prompts/high-five.md', import.meta.url), 'utf8');
       const reply = await ui.propose(prompt, JSON.stringify({ finding, diff: file.text }));
       const patch = candidate(finding, original, reply, ui.isExpression);
-      if (patch.before !== added.text) throw new Error('Source does not match the reviewed diff');
+      if (patch.before !== added.text.replace(/\r$/, '')) throw new Error('Source does not match the reviewed diff');
       const label = `${finding.path}:${finding.line}`;
       if (!(await ui.confirm(`Test and apply if passing? ${label}\n- ${patch.before}\n+ ${patch.after}`)))
         throw new Error('Patch declined');
       await unchanged();
       ui.status('/high-five · ' + suite);
-      const proposed = { path: finding.path, updated: patch.updated };
+      const proposed = { path: finding.path, original, updated: patch.updated, previousInputs: testedInputs };
       const validated = await checks(root, tracked, suite, deps.signal, proposed);
       log.push(validated.summary);
       if (validated.failed || validated.total < tests) throw new Error('Tests failed or test count decreased');
@@ -458,6 +474,7 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       await verifyCheckoutPr(deps, saved);
       await unchanged();
       await verifyInputs(proposed);
+      await unchanged();
       apply(path, original, patch.updated);
       log.push(`Applied ${label}: ${patch.after}`);
       previous = { score, count: counted.length };

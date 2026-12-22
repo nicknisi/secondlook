@@ -242,7 +242,6 @@ function rulesSection(
   ];
   if (!byRule.size && !prose.size && !docs.size) return { text: '', truncated: false };
   let truncated = false;
-  const maxEntry = 8_000;
   const maxSection = 32_000;
   const omitted = '\n\n[additional base guidance omitted]';
   let result =
@@ -254,13 +253,16 @@ function rulesSection(
         entry.paths.size < paths.length
           ? `(applies to: ${[...entry.paths].join(', ')})`
           : '(applies to all files in this prompt)';
+      // Preserve complete guides up to the former 20k body limit. Larger files still share the excerpt budget.
+      const guide = entries === prose && /^From (?:.*\/)?(?:AGENTS|CLAUDE)\.md:\n/.exec(entry.text)?.[0];
+      const maxEntry = guide && entry.text.length <= 20_000 + guide.length ? entry.text.length : 8_000;
       truncated ||= entry.text.length > maxEntry;
       const text =
         entry.text.length > maxEntry ? `${entry.text.slice(0, maxEntry)}\n[remaining base text omitted]` : entry.text;
       // Keep the entire scope with its excerpt, even at the aggregate limit.
       const block = paths.length === 1 ? text : entries === byRule ? `${text} ${scope}` : `${scope}\n${text}`;
       if (result.length + header.length + 2 + block.length + omitted.length > maxSection)
-        return { text: result + omitted, truncated: true };
+        return { text: result + omitted, truncated: true, budgetExceeded: true };
       if (entry.id && text.startsWith(`- [${entry.id}]`)) {
         for (const path of entry.paths) {
           const ids = applied.get(path) ?? new Set<string>();
@@ -458,6 +460,21 @@ const normalizedTitle = (finding: Finding): string =>
     .replace(/\s+/g, ' ')
     .replace(/[.!?]+$/, '');
 
+const distinctId = (path: string, anchorId: string, finding: Finding) =>
+  findingId(path, anchorId, GENERAL.name, normalizedTitle(finding));
+
+// A shared anchor can lose a sibling on a follow-up, even when a different lens finds the survivor.
+export function previousFindingId(
+  path: string,
+  anchorId: string,
+  finding: Finding,
+  priorIds: ReadonlySet<string | undefined>,
+) {
+  if (!priorIds.size) return anchorId;
+  const titled = distinctId(path, anchorId, finding);
+  return priorIds.has(titled) ? titled : anchorId;
+}
+
 /** Default and sweep reviews must not discard a distinct defect just because its line is shared. */
 function coalesce(findings: readonly Finding[], dropped: Result['dropped'], distinct: boolean): Finding[] {
   const reason = distinct ? 'duplicate finding at the same line' : 'another finding is at the same line';
@@ -535,16 +552,27 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const prior = previous?.preferences
     ? { ...previous, findings: previous.findings.filter((f) => !f.preference) }
     : previous;
-  const before = new Map((prior?.files ?? []).map((file) => [file.path, file.hash]));
-  const unchanged = (file: ChangedFile): boolean => before.get(file.path) === keys.get(file.path);
+  const before = new Map((prior?.files ?? []).map((file) => [file.path, file]));
+  // An excerpt depends on just its file. Crowded-out guidance also depends on which files shared the budget.
+  // Legacy truncated files have neither key and must be checked once against the current rendering limits.
+  const batchKey = sha256Hex(JSON.stringify([input.unitChars ?? UNIT_CHARS, ...keys]));
+  const limitedKey = (path: string, crowded: boolean) =>
+    sha256Hex(`${keys.get(path)}\0${crowded ? batchKey : 'excerpt'}`);
+  const unchanged = ({ path }: ChangedFile): boolean => {
+    const file = before.get(path);
+    return file?.guidanceTruncated
+      ? file.hash === limitedKey(path, false) || file.hash === limitedKey(path, true)
+      : file?.hash === keys.get(path);
+  };
   // A finding can rest on another file, such as a caller that has been fixed since. So once anything in the change
   // moves, a file with findings is reviewed again, and only clean files are carried over.
   const still = before.size === files.length && files.every(unchanged);
   // Notes don't make a file one to read again: they are not scored, and a fix elsewhere does not change them.
   const flagged = new Set((prior?.findings ?? []).filter(counts).map((finding) => finding.path));
-  // A duplicate is not a clean file. The representative may disappear on the next push.
-  const priorDuplicates = prior?.dropped?.filter((entry) => entry.reason.startsWith(VERIFIED_DUPLICATE)) ?? [];
-  for (const { finding } of priorDuplicates) flagged.add(finding.path);
+  // A duplicate's representative or a rejected claim's counterevidence may disappear on the next push.
+  const priorChecks =
+    prior?.dropped?.filter(({ reason }) => reason.startsWith(VERIFIED_DUPLICATE) || reason.startsWith(REJECTED)) ?? [];
+  for (const { finding } of priorChecks) flagged.add(finding.path);
   const changedPaths = new Set(files.filter((f) => !unchanged(f)).map((f) => f.path));
   for (const path of before.keys()) if (!byPath.has(path)) changedPaths.add(path);
   const affected = prior && !still ? await affectedCallers(files, changedPaths, host) : changedPaths;
@@ -554,10 +582,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
 
   const usage = { ms: 0, runs: 0, tokens: 0, usd: 0 };
   const failed: Result['coverage']['failed'] = [];
-  const dropped: Result['dropped'] = still ? [...priorDuplicates] : [];
-  for (const entry of prior?.dropped ?? [])
-    if (entry.reason.startsWith(REJECTED) && cached.some((file) => file.path === entry.finding.path))
-      dropped.push(entry);
+  const dropped: Result['dropped'] = still ? priorChecks : [];
 
   const ask = async (lens: string, prompt: string, schema: object) => {
     usage.runs += 1;
@@ -634,8 +659,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const carriedFrom = new Set(cached.map((file) => file.path));
   const applied = new Map<string, Set<string>>();
   for (const { path, ids } of prior?.appliedRules ?? []) if (carriedFrom.has(path)) applied.set(path, new Set(ids));
-  const limitedGuidance = new Set(
-    (prior?.files ?? []).filter((f) => f.guidanceTruncated && carriedFrom.has(f.path)).map((f) => f.path),
+  const limitedGuidance = new Map(
+    (prior?.files ?? []).filter((f) => f.guidanceTruncated && carriedFrom.has(f.path)).map((f) => [f.path, f.hash]),
   );
   const units = unitsOf(fresh, input.unitChars ?? UNIT_CHARS);
   const lensNames = lenses.map((lens) => lens.name).join(', ');
@@ -656,12 +681,18 @@ export async function review(input: Input, host: Host): Promise<Result> {
       SPECIALISTS.some((lens) => lens.name === finding.lens) ? { ...finding, lens: GENERAL.name } : finding,
     );
   }
+  const priorIds = new Set(distinct ? priorFindings.map((finding) => finding.id) : []);
   const makeBatch = (unit: Unit) => {
     const paths = new Set(unit.files.map((file) => file.path));
     const guidance = rulesSection([...paths], rules, applied);
-    if (guidance.truncated) for (const path of paths) limitedGuidance.add(path);
+    if (guidance.truncated) {
+      for (const path of paths) {
+        if (guidance.budgetExceeded || !limitedGuidance.has(path))
+          limitedGuidance.set(path, limitedKey(path, !!guidance.budgetExceeded));
+      }
+    }
     const earlier = priorFindings.filter((finding) => paths.has(finding.path));
-    return { unit, guidance, earlier };
+    return { unit, guidance, earlier, blockers: [] as Finding[] };
   };
   const discover = async (batch: ReturnType<typeof makeBatch>, lens: Lens, agenda?: string) => {
     const mine = batch.earlier.filter((finding) => finding.lens === lens.name);
@@ -704,6 +735,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       return { ...batch, replies };
     }),
   );
+  const repacked = new Map<string, ReturnType<typeof makeBatch>>();
   if (staged) {
     const owner = new Map(groups.flatMap((g) => g.unit.files.map((f) => [f.path, g] as const)));
     const reports = new Map<string, number[]>();
@@ -716,15 +748,20 @@ export async function review(input: Input, host: Host): Promise<Result> {
           lines.push(finding.line);
           reports.set(path, lines);
         }
-    const integrations = integrationUnits(fresh, units, input.unitChars ?? UNIT_CHARS);
+    const integrations = integrationUnits(fresh, units, input.unitChars ?? UNIT_CHARS).map((unit) => {
+      const original = owner.get(unit.files[0]!.path)!;
+      if (original.unit.files.length === unit.files.length && unit.files.every((f) => owner.get(f.path) === original))
+        return original;
+      const batch = makeBatch(unit);
+      for (const file of unit.files) repacked.set(file.path, batch);
+      return batch;
+    });
     host.progress?.({ stage: 'review', label: 'checking unreported ranges and cross-file workflows', state: 'start' });
-    const pending = Promise.all(
-      integrations.map((unit) => discover(makeBatch(unit), staged, gapAgenda(unit, reports))),
-    );
+    const pending = Promise.all(integrations.map((batch) => discover(batch, staged, gapAgenda(batch.unit, reports))));
     if (notes) await Promise.all(groups.map(async (group) => group.replies.push(await discover(group, notes))));
     const responses = await pending;
-    // Send findings back to the batch with their diff and base guidance. Never cache partial coverage.
-    integrations.forEach((unit, i) => {
+    // The original batch owns triage and coverage; verification needs the actual discovery context.
+    integrations.forEach(({ unit }, i) => {
       const findings = responses[i];
       if (!findings) {
         for (const file of unit.files) owner.get(file.path)!.replies.push(undefined);
@@ -743,7 +780,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
       label: `reviewed ${fresh.length} ${fileWord} (${lensNames}${unitNote}${cachedNote})`,
       state: groups.every((g) => !g.replies.includes(undefined)) ? 'done' : 'fail',
     });
-  const batches = groups.map(({ unit, earlier, replies, guidance }) => {
+  const batches = groups.map((group) => {
+    const { unit, earlier, replies } = group;
     const complete = !replies.includes(undefined);
 
     // A pass that did not finish can't let an earlier finding go, so those stand. Copied: a second look edits a finding.
@@ -763,7 +801,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
         const kind = counts(finding) ? 'logic' : (finding.type ?? 'note');
         // Keep triage and inline markers stable if a different built-in reviewer reports the same bug.
         const idLens = !custom && kind === 'logic' ? GENERAL.name : finding.lens;
-        const computedId = findingId(file.path, lineAnchor(file, finding.line), idLens, kind);
+        const anchorId = findingId(file.path, lineAnchor(file, finding.line), idLens, kind);
+        const computedId = previousFindingId(file.path, anchorId, finding, priorIds);
         // Match against unclaimed earlier findings from the same lens in strict priority order:
         // explicit `sameAs` -> code-anchored `id` -> exact line fallback (for pre-id priors).
         const eligible = (prev: Finding, idx: number): boolean =>
@@ -805,27 +844,33 @@ export async function review(input: Input, host: Host): Promise<Result> {
     // Earlier findings a lens was asked about and did not report again. What happens to them waits for the second look.
     const omitted = complete
       ? earlier.filter(
-          (finding) =>
+          (finding, index) =>
             asked.has(finding.lens) &&
+            !(distinct && claimedEarlier.has(index)) &&
             !kept.some(
               (now) =>
                 now.path === finding.path &&
                 counts(now) === counts(finding) &&
                 ((now.id !== undefined && now.id === finding.id) ||
-                  now.line === finding.line ||
-                  now.title === finding.title),
+                  (!distinct && (now.line === finding.line || now.title === finding.title))),
             ),
         )
       : [];
 
-    const blockers = kept.filter((finding) => finding.priority !== 'P2');
-    blockers.sort((a, b) => RANK[a.priority] - RANK[b.priority]);
-    return { unit, complete, kept, omitted, blockers, guidance: guidance.text };
+    for (const finding of kept) {
+      if (finding.priority === 'P2') continue;
+      const source = finding.lens === staged?.name ? repacked.get(finding.path) : undefined;
+      (source ?? group).blockers.push(finding);
+    }
+    return { unit, complete, kept, omitted };
   });
 
   // Bound cross-batch context without another model call. Snapshot before any verifier changes a priority.
+  const checks = [...groups, ...new Set(repacked.values())];
+  const owners = new Map(batches.flatMap((batch) => batch.kept.map((finding) => [finding, batch] as const)));
   const recent = new Map<string, Finding>();
-  const comparisons = batches.map(({ blockers }, i) => {
+  const comparisons = checks.map(({ blockers }, i) => {
+    blockers.sort((a, b) => RANK[a.priority] - RANK[b.priority]);
     const other = new Map(recent);
     for (const [j, f] of blockers.entries()) {
       recent.set(`B${i + 1}.${j + 1}`, f);
@@ -834,11 +879,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
     return other;
   });
   const links = new Map<Finding, Finding>();
-  const perUnit = await Promise.all(
-    batches.map(async ({ unit, complete, kept, omitted, blockers, guidance }, unitIndex) => {
+  const incomplete = new Set<string>();
+  await Promise.all(
+    checks.map(async ({ unit, blockers, guidance }, unitIndex) => {
       if (blockers.length > 0) {
         const other = comparisons[unitIndex]!;
-        const smaller = kept
+        const smaller = [...new Set(blockers.map((finding) => owners.get(finding)!))]
+          .flatMap((batch) => batch.kept)
           .filter((f) => f.priority === 'P2' && counts(f) && !f.was && blockers.some((b) => b.path === f.path))
           .slice(0, 16);
         const verifyStage = units.length > 1 ? `verify-${unitIndex + 1}` : 'verify';
@@ -846,7 +893,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
         host.progress?.({ stage: verifyStage, label: `verifying ${blockers.length} ${blockerWord}`, state: 'start' });
         const reply = await ask(
           'verify',
-          verifyPrompt(blockers, unit, host.tools, other, smaller, guidance, input.context),
+          verifyPrompt(blockers, unit, host.tools, other, smaller, guidance.text, input.context),
           VERDICTS_SCHEMA,
         );
         const verdicts = reply && jsonObject(reply.text)?.['verdicts'];
@@ -855,6 +902,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
           let keptCount = 0;
           blockers.forEach((finding, index) => {
             const verdict = verified.get(index + 1)!;
+            const { complete, kept } = owners.get(finding)!;
             finding.check = verdict.why;
             if (!verdict.keep) {
               if (
@@ -903,24 +951,26 @@ export async function review(input: Input, host: Host): Promise<Result> {
                 : 'the reply was not the JSON asked for',
             });
           host.progress?.({ stage: verifyStage, label: 'second look failed', state: 'fail' });
-          complete = false;
+          for (const file of unit.files) incomplete.add(file.path);
         }
       }
-      // Only a unit that finished can let an earlier finding go, and the result says which ones went.
-      if (complete) {
-        for (const finding of omitted) dropped.push({ finding, reason: NOT_REPORTED });
-      } else {
-        kept.push(...omitted.map((finding) => ({ ...finding })));
-      }
-      return { unit, complete, findings: kept };
     }),
   );
+  // Wait for every check that can affect an original batch before retiring earlier findings.
+  for (const batch of batches) {
+    if (batch.unit.files.some((file) => incomplete.has(file.path))) batch.complete = false;
+    if (batch.complete) {
+      for (const finding of batch.omitted) dropped.push({ finding, reason: NOT_REPORTED });
+    } else {
+      batch.kept.push(...batch.omitted.map((finding) => ({ ...finding })));
+    }
+  }
 
   // A session can report a line in a file from another unit, so merge once more across all of them.
   const sorted = coalesce(
     [
       ...(prior?.findings ?? []).filter((finding) => carriedFrom.has(finding.path)),
-      ...perUnit.flatMap((unit) => unit.findings),
+      ...batches.flatMap((batch) => batch.kept),
     ],
     dropped,
     distinct,
@@ -933,7 +983,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   );
   const retained = failed.length ? sorted : foldVerified(sorted, links, dropped);
   const findings = !custom && failed.length === 0 ? foldOverlaps(retained, dropped) : retained;
-  if (!failed.length && (units.length > 1 || links.size) && batches.some((batch) => batch.blockers.length)) {
+  if (!failed.length && (units.length > 1 || links.size) && checks.some((batch) => batch.blockers.length)) {
     const count = findings.filter((f) => counts(f) && f.priority !== 'P2').length;
     host.progress?.({
       stage: 'consolidate',
@@ -951,10 +1001,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
         ids.add(id);
       }
     for (const finding of findings)
-      if (finding.id && shared.has(finding.id))
-        finding.id = findingId(finding.path, finding.id, GENERAL.name, normalizedTitle(finding));
+      if (finding.id && shared.has(finding.id)) finding.id = distinctId(finding.path, finding.id, finding);
   }
-  const reviewed = perUnit.filter((unit) => unit.complete).flatMap((unit) => unit.unit.files);
+  const reviewed = batches.filter((batch) => batch.complete).flatMap((batch) => batch.unit.files);
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
   const impact = await staked;
   const appliedRules = files.flatMap(({ path }) => {
@@ -972,7 +1021,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     coverage,
     files: [...cached, ...reviewed].map(({ path }) => ({
       path,
-      hash: keys.get(path) ?? '',
+      hash: limitedGuidance.get(path) ?? keys.get(path)!,
       ...(limitedGuidance.has(path) ? { guidanceTruncated: true as const } : {}),
     })),
     tools: [...host.tools],

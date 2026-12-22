@@ -331,7 +331,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
   let canPost = Boolean(options.canPost && options.onPost);
   const canEditLocal = options.canEditLocal ?? true;
   let emptyMessage = options.emptyMessage;
-  let untracked = options.untracked ?? 0;
+  let untracked = options.untracked ?? state?.result.scope?.untracked ?? 0;
   let movedMessage: string | undefined;
   let lastPost: PostResult | undefined;
 
@@ -1415,7 +1415,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
         });
         if (isStale(controller.signal)) return;
         emptyMessage = runResult.emptyMessage;
-        untracked = runResult.untracked ?? 0;
+        untracked = runResult.untracked ?? runResult.state?.result.scope?.untracked ?? 0;
         movedMessage = runResult.movedMessage;
         const pr = runResult.state?.target.pr;
         prLabel = runResult.prLabel ?? (pr ? `${pr.repo}#${pr.number}` : undefined);

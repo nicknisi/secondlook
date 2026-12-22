@@ -53,7 +53,7 @@ if(cmd==='repo' && op==='clone') {
 } else if(op==='user') console.log('fixture-reviewer');
 else if (op==='view') {
   if (process.env.NO_PR) { console.error('no pull requests found for branch work'); process.exit(1); }
-  if (args.includes('headRefOid,baseRefOid') && fs.existsSync(home+'/moved')) meta.headRefOid = 'f'.repeat(40);
+  if (fs.existsSync(home+'/moved')) meta.headRefOid = 'f'.repeat(40);
   console.log(JSON.stringify(meta));
 } else if (op==='list') console.log(JSON.stringify([{number:42,title:'Remote queue',isDraft:false,author:{login:'garen'},updatedAt:'2026-01-01'}]));
 else if (op==='graphql') {
@@ -66,7 +66,8 @@ else if (op==='graphql') {
 `;
 const model = `
 const prompt = fs.readFileSync(0,'utf8');
-fs.appendFileSync(home+'/prompts', JSON.stringify({cwd:process.cwd(),prompt})+'\\n');
+const invocation = {cwd:process.cwd(), prompt, argv:process.argv.slice(2), searchPath:process.env.PATH};
+fs.appendFileSync(home+'/prompts', JSON.stringify(invocation)+'\\n');
 const findings = ['a','b'].filter(f=>prompt.includes('+++ b/'+f+'.js')).map(f=>({path:f+'.js',line:1,priority:'P2',title:'Finding '+f,why:'Unexpected value '+f}));
 if(prompt.includes('SYNTHETIC NOTE')) {
   findings.splice(0,findings.length,...['a','b'].map(f=>({path:f+'.js',line:1,type:'logic',priority:'P0',title:'Synthetic '+f,why:'Fixture only'})));
@@ -93,7 +94,7 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
       HOME: home,
       XDG_CONFIG_HOME: home,
       XDG_STATE_HOME: file('state'),
-      PATH: home + ':/usr/bin:/bin',
+      PATH: home,
       TERM: 'xterm',
       NO_COLOR: '1',
       SECONDLOOK_BACKEND: 'pi',
@@ -103,6 +104,7 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     return execFileSync(keys ? 'python3' : 'sl', keys ? ['-c', terminal, JSON.stringify(keys), ...args] : args, {
       cwd,
       env,
+      stdio: 'pipe',
       timeout: 15000,
       encoding: 'utf8',
       maxBuffer: 8 << 20,
@@ -166,6 +168,10 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
   });
   beforeEach(() => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'sl-entry-')));
+    // Never fall through to a system gh or model CLI when a fixture is absent.
+    for (const tool of ['git', 'python3']) {
+      symlinkSync(execFileSync('which', [tool], { encoding: 'utf8' }).trim(), file(tool));
+    }
     symlinkSync(process.execPath, file('node'));
     symlinkSync(join(build, 'dist/bin.js'), file('sl'));
     for (const [name, source] of Object.entries({ gh, pi: model })) {
@@ -248,6 +254,24 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     expect(JSON.stringify(headless.payload)).not.toContain('Finding b');
   }, 30000);
 
+  it('requires a stable ID to post when another CLI invocation renumbers the displayed findings', () => {
+    run(home, [url, '--json']);
+    const rows = JSON.parse(run(home, ['findings', url, '--json']));
+    expect(rows).toMatchObject([
+      { index: 1, path: 'a.js' },
+      { index: 2, path: 'b.js' },
+    ]);
+    run(home, ['dismiss', rows[0].id, '--pr', url]);
+    for (const selector of [rows[0].id, '1']) {
+      expect(() => run(home, ['post', 'inline', url, '--select', selector])).toThrow(
+        expect.objectContaining({ status: 2, stderr: expect.stringContaining('ID') }),
+      );
+    }
+    expect(read('posts')).toBe('');
+    run(home, ['post', 'inline', url, '--select', rows[1].id]);
+    expect(JSON.parse(read('posts')).payload.comments).toMatchObject([{ path: 'b.js', line: 1 }]);
+  }, 20000);
+
   it('bare sl reviews local work on the nondefault PR base, including new work after a saved review', () => {
     const out = run(local, [], [['review complete', 'q']]);
     expect(out).toContain('Local work (garen/one#42) vs release');
@@ -325,10 +349,12 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     const notes = read('prompts')
       .trim()
       .split('\n')
-      .map((s) => JSON.parse(s).prompt)
-      .filter((s) => s.includes('SYNTHETIC NOTE'));
+      .map((s) => JSON.parse(s))
+      .filter((s) => s.prompt.includes('SYNTHETIC NOTE'));
     expect(notes.length).toBeGreaterThan(0);
-    for (const prompt of notes) {
+    for (const { prompt, argv } of notes) {
+      expect(argv).toContain('--no-tools');
+      expect(argv).not.toContain('--tools');
       expect(prompt).toContain('+++ b/a.js');
       expect(prompt).not.toContain('+++ b/b.js');
       expect(prompt).toContain('BASE GUIDE one');
@@ -349,8 +375,7 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
     );
     const bin = file('codex-only');
     mkdirSync(bin);
-    symlinkSync(process.execPath, join(bin, 'node'));
-    symlinkSync(file('sl'), join(bin, 'sl'));
+    for (const name of ['git', 'node', 'sl']) symlinkSync(file(name), join(bin, name));
     writeFileSync(
       join(bin, 'codex'),
       `#!/usr/bin/env node
@@ -363,7 +388,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       for (const backend of ['auto', 'codex']) {
         const out = JSON.parse(
           run(local, ['--base', 'main', '--quick', '--fresh', '--json'], undefined, {
-            PATH: bin + ':/usr/bin:/bin',
+            PATH: bin,
             SECONDLOOK_BACKEND: backend,
           }),
         );
@@ -430,6 +455,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
     expect(noPr).toContain('Local work vs origin/HEAD');
     expect(noPr).toContain('no matching open PR');
     expect(noPr).toContain('Finding a');
+    expect(JSON.parse(read('prompts').split('\n')[0]!).searchPath).toBe(home);
     rmSync(file('gh'));
     const offline = JSON.parse(run(local, ['--json']));
     expect(offline.scope.baseRef).toBe('origin/HEAD');

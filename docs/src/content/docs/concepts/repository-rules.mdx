@@ -37,7 +37,7 @@ When a prompt reviews several files together, guidance that applies to only some
 
 ## Guidance limits
 
-Each review prompt includes up to 8,000 characters from each rule, guide, instruction, reference document or reference listing. The repository guidance section has a 32,000-character total budget, including headings and file scopes. The prompt marks shortened entries and reports when additional entries were omitted. It tells the reviewer not to fill gaps from the working tree.
+Each prompt can include a complete `AGENTS.md` or `CLAUDE.md` guide of up to 20,000 characters. Longer guides, rules, instructions, reference documents and reference listings get up to 8,000 characters each. The repository guidance section has a 32,000-character total budget, including headings and file scopes. The prompt marks shortened entries and reports when additional entries were omitted. It tells the reviewer not to fill gaps from the working tree.
 
 The report flags truncated guidance, including on cache hits. In JSON, `files[].guidanceTruncated` identifies files from a batch with shortened guidance. The cache still uses the full applicable base guidance. Editing even an omitted passage invalidates the cached review of files it applies to.
 
