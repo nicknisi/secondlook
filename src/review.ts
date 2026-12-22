@@ -134,7 +134,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** The JSON object in a model's reply, whether bare, fenced, or wrapped in prose. */
-function jsonObject(text: string): Record<string, unknown> | undefined {
+export function jsonObject(text: string): Record<string, unknown> | undefined {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start === -1 || end < start) return undefined;
@@ -464,7 +464,7 @@ const distinctId = (path: string, anchorId: string, finding: Finding) =>
   findingId(path, anchorId, GENERAL.name, normalizedTitle(finding));
 
 // A shared anchor can lose a sibling on a follow-up, even when a different lens finds the survivor.
-export function previousFindingId(
+function previousFindingId(
   path: string,
   anchorId: string,
   finding: Finding,
@@ -473,6 +473,14 @@ export function previousFindingId(
   if (!priorIds.size) return anchorId;
   const titled = distinctId(path, anchorId, finding);
   return priorIds.has(titled) ? titled : anchorId;
+}
+
+/** A fresh review can gain or lose a sibling without sending old reports to the model. */
+export function reconcileFindingIds(findings: Finding[], previous: readonly Finding[]) {
+  const ids = new Set(previous.map((f) => f.id));
+  const original = new Map<string, string>();
+  for (const f of previous) if (f.id && counts(f)) original.set(distinctId(f.path, f.id, f), f.id);
+  for (const f of findings) if (f.id && counts(f)) f.id = original.get(f.id) ?? previousFindingId(f.path, f.id, f, ids);
 }
 
 /** Default and sweep reviews must not discard a distinct defect just because its line is shared. */
@@ -790,6 +798,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       .filter((finding) => !complete || !asked.has(finding.lens))
       .map((finding) => ({ ...finding }));
     const claimedEarlier = new Set<number>();
+    const pending = new Map<Finding, string | undefined>();
     for (const rawFinding of replies.flatMap((reply) => reply ?? [])) {
       const { sameAs, ...finding } = rawFinding;
       const file = byPath.get(finding.path) ?? byPath.get(finding.path.replace(/^[ab]\//, ''));
@@ -802,43 +811,37 @@ export async function review(input: Input, host: Host): Promise<Result> {
         // Keep triage and inline markers stable if a different built-in reviewer reports the same bug.
         const idLens = !custom && kind === 'logic' ? GENERAL.name : finding.lens;
         const anchorId = findingId(file.path, lineAnchor(file, finding.line), idLens, kind);
-        const computedId = previousFindingId(file.path, anchorId, finding, priorIds);
-        // Match against unclaimed earlier findings from the same lens in strict priority order:
-        // explicit `sameAs` -> code-anchored `id` -> exact line fallback (for pre-id priors).
-        const eligible = (prev: Finding, idx: number): boolean =>
-          !claimedEarlier.has(idx) &&
-          prev.path === file.path &&
-          prev.lens === finding.lens &&
-          counts(prev) === counts(finding);
-        let matchIndex = sameAs
-          ? earlier.findIndex(
-              (prev, idx) => eligible(prev, idx) && (prev.id === sameAs || findingFingerprint(prev) === sameAs),
-            )
-          : -1;
-        if (matchIndex === -1) {
-          matchIndex = earlier.findIndex(
-            (prev, idx) => eligible(prev, idx) && prev.id !== undefined && prev.id === computedId,
-          );
-        }
-        if (matchIndex === -1) {
-          matchIndex = earlier.findIndex(
-            (prev, idx) => eligible(prev, idx) && prev.id === undefined && prev.line === finding.line,
-          );
-        }
-        if (matchIndex !== -1) {
-          claimedEarlier.add(matchIndex);
-          const prev = earlier[matchIndex]!;
-          const stableTitle = prev.title && prev.title !== '(untitled)' ? prev.title : finding.title;
-          pointed.push({
-            ...finding,
-            path: file.path,
-            id: prev.id ?? computedId,
-            title: stableTitle,
-          });
-        } else {
-          pointed.push({ ...finding, path: file.path, id: computedId });
-        }
+        finding.path = file.path;
+        finding.id = previousFindingId(file.path, anchorId, finding, priorIds);
+        pointed.push(finding);
+        pending.set(finding, sameAs);
       }
+    }
+    // Reserve explicit and code + title matches across the whole batch before accepting rewordings.
+    function claim(matches: (prev: Finding, now: Finding, ref?: string) => boolean) {
+      for (const [now, ref] of pending) {
+        const index = earlier.findIndex(
+          (prev, i) =>
+            !claimedEarlier.has(i) &&
+            prev.path === now.path &&
+            counts(prev) === counts(now) &&
+            (prev.lens === now.lens || (distinct && counts(now))) &&
+            matches(prev, now, ref),
+        );
+        if (index < 0) continue;
+        claimedEarlier.add(index);
+        pending.delete(now);
+        const prev = earlier[index]!;
+        if (prev.id) now.id = prev.id;
+        if (prev.title && prev.title !== '(untitled)') now.title = prev.title;
+      }
+    }
+    claim((prev, _, ref) => !!ref && (prev.id === ref || findingFingerprint(prev) === ref));
+    if (distinct) claim((prev, now) => prev.id === now.id && normalizedTitle(prev) === normalizedTitle(now));
+    claim((prev, now) => prev.lens === now.lens && prev.id === now.id);
+    claim((prev, now) => prev.lens === now.lens && prev.id === undefined && prev.line === now.line);
+    for (const now of pending.keys()) {
+      if (now.id && priorIds.has(now.id)) now.id = distinctId(now.path, now.id, now);
     }
     const kept = coalesce(pointed, dropped, distinct);
     // Earlier findings a lens was asked about and did not report again. What happens to them waits for the second look.
@@ -879,6 +882,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     return other;
   });
   const links = new Map<Finding, Finding>();
+  const crossBatch = new Map<Finding, Finding>();
   const incomplete = new Set<string>();
   await Promise.all(
     checks.map(async ({ unit, blockers, guidance }, unitIndex) => {
@@ -926,9 +930,11 @@ export async function review(input: Input, host: Host): Promise<Result> {
                   ? blockers[duplicate - 1]
                   : undefined;
               const ref = verdict.duplicateOfOtherBatch;
-              const match =
-                earlier ?? (typeof ref === 'string' && duplicate === undefined ? other.get(ref) : undefined);
-              if (match) links.set(finding, match);
+              if (earlier) links.set(finding, earlier);
+              else if (typeof ref === 'string' && duplicate === undefined) {
+                const match = other.get(ref);
+                if (match) crossBatch.set(finding, match);
+              }
               const n = verdict.duplicateP2;
               const repeat = typeof n === 'number' && Number.isInteger(n) ? smaller[n - 1] : undefined;
               if (repeat && repeat.path === finding.path) links.set(repeat, finding);
@@ -981,7 +987,15 @@ export async function review(input: Input, host: Host): Promise<Result> {
       a.line - b.line ||
       Number(!!b.was) - Number(!!a.was),
   );
-  const retained = failed.length ? sorted : foldVerified(sorted, links, dropped);
+  // An incomplete review cannot consolidate across checks, but independent local verdicts still hold.
+  if (!failed.length) {
+    for (const [finding, target] of crossBatch) links.set(finding, target);
+  } else {
+    for (const [finding, target] of links) {
+      if (!owners.get(finding)?.complete || !owners.get(target)?.complete) links.delete(finding);
+    }
+  }
+  const retained = foldVerified(sorted, links, dropped);
   const findings = !custom && failed.length === 0 ? foldOverlaps(retained, dropped) : retained;
   if (!failed.length && (units.length > 1 || links.size) && checks.some((batch) => batch.blockers.length)) {
     const count = findings.filter((f) => counts(f) && f.priority !== 'P2').length;

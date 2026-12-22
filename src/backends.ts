@@ -833,6 +833,11 @@ function enabledTools(requested: readonly Tool[]): ToolSpec[] {
   return REPO_TOOL_SPECS.filter((spec) => wanted.has(spec.name));
 }
 
+function dispatchRepoTool(session: BackendSession, name: string, args: Record<string, unknown>): Promise<string> {
+  if (!session.tools.some((tool) => tool === name)) return Promise.resolve('Error: tool not enabled.');
+  return executeRepoTool(session.cwd, name, args, session.signal);
+}
+
 function combinedSignal(outer: AbortSignal | undefined, ms: number): AbortSignal {
   const timeout = AbortSignal.timeout(ms);
   return outer ? AbortSignal.any([outer, timeout]) : timeout;
@@ -1010,12 +1015,7 @@ export async function anthropicSession(session: BackendSession, runtime: Backend
         toolUses.map(async (call) => ({
           type: 'tool_result',
           tool_use_id: call.id!,
-          content: await executeRepoTool(
-            session.cwd,
-            call.name!,
-            isRecord(call.input) ? call.input : {},
-            session.signal,
-          ),
+          content: await dispatchRepoTool(session, call.name!, isRecord(call.input) ? call.input : {}),
         })),
       );
       if (turn === MAX_API_TURNS - 2) {
@@ -1171,7 +1171,7 @@ export async function openaiSession(session: BackendSession, runtime: BackendRun
           return {
             role: 'tool',
             tool_call_id: call.id!,
-            content: await executeRepoTool(session.cwd, call.function!.name!, parsedArgs, session.signal),
+            content: await dispatchRepoTool(session, call.function!.name!, parsedArgs),
           };
         }),
       );

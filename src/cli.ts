@@ -43,7 +43,7 @@ import {
 } from './core.js';
 import { postInline, postSummary, viewerLogin, type PostMode, type PostResult, type PrTarget } from './post.js';
 import { doctorCmd, modelsCmd } from './models.js';
-import { previousFindingId } from './review.js';
+import { reconcileFindingIds } from './review.js';
 import { counts } from './score.js';
 import { stderrSpinner, type ProgressReporter } from './spinner.js';
 import {
@@ -907,6 +907,7 @@ async function localBase(
   deps: Deps,
   explicit: string | undefined,
   needPr: boolean,
+  fetchMissing = true,
 ): Promise<{ ref: string; current?: BranchPr; fallback?: string }> {
   const remotes = githubRemotes(await deps.git(['remote', '-v']).catch(() => ''));
   let fallback = remotes.size ? 'no matching open PR' : 'no GitHub remote';
@@ -923,6 +924,7 @@ async function localBase(
   if (explicit !== undefined) return { ref: explicit, ...(current ? { current } : {}) };
   if (current?.baseRefOid && COMMIT_SHA.test(current.baseRefOid) && remotes.size) {
     const ref = current.baseRefOid;
+    if (!fetchMissing) return { ref, current };
     const exists = await deps.git(['rev-parse', '--verify', ref + '^{commit}']).catch(() => '');
     if (!exists) {
       const remote = remotes.get(current.target.repo.toLowerCase())!;
@@ -1369,6 +1371,9 @@ async function statusCmd(argv: readonly string[], deps: Deps): Promise<number> {
         if (!samePr(current.target, saved.target.pr)) staleness.stale = true;
         else if (!current.baseRefOid || !COMMIT_SHA.test(current.baseRefOid)) throw new Error('Cannot verify PR base');
         else staleness.stale = prBaseChanged(saved.result.scope, current);
+      } else if (!staleness.stale && saved.result.scope?.automatic) {
+        const current = await localBase(deps, undefined, false, false);
+        staleness.stale = Boolean(current.current) || current.ref !== saved.target.baseRef;
       }
     } catch (error) {
       stalenessError = message(error);
@@ -2226,11 +2231,8 @@ async function reviewCmd(
           ? history
           : undefined;
       // Fresh runs and sweeps may still have local triage. Reconcile IDs only after all model calls.
-      if (previous && (!prior || prior.sweep) && explicitState === undefined) {
-        const ids = new Set(previous.result.findings.map((f) => f.id));
-        for (const finding of result.findings)
-          if (finding.id && counts(finding)) finding.id = previousFindingId(finding.path, finding.id, finding, ids);
-      }
+      if (previous && (!prior || prior.sweep) && explicitState === undefined)
+        reconcileFindingIds(result.findings, previous.result.findings);
       let moved: string | undefined;
       if (await target.checkMoved?.()) {
         moved = id.pr
@@ -2267,7 +2269,7 @@ async function reviewCmd(
         target.pr || (source.current?.headRefOid === target.head && source.current.baseRefOid === target.baseTip),
       );
 
-      const merged = mergeTriageOnRerun(previous, result.findings);
+      const merged = mergeTriageOnRerun(previous, result.findings, result.preferences);
       const nextState: ReviewState = {
         version: 1,
         target: {
@@ -2282,8 +2284,7 @@ async function reviewCmd(
         result,
         diff: target.diff,
         diffHash: diffHashOf(target.diff),
-        triage: merged.triage,
-        posted: merged.posted,
+        ...merged,
         ...(previous?.lastPost ? { lastPost: previous.lastPost } : {}),
         options: {
           types: [...types],

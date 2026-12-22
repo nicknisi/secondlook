@@ -57,6 +57,8 @@ export interface ReviewState {
   triage: Record<string, FindingStatus>;
   /** Fingerprints already posted inline to GitHub from this workspace. */
   posted: string[];
+  /** Only IDs, never stale note text, while an optional preference pass is unavailable. */
+  pendingNotes?: { preference: string; id: string }[];
   lastPost?: PostRecord;
   options?: ReviewSavedOptions;
   /** Directory that initiated a shared PR review; not the temporary worktree. */
@@ -183,9 +185,10 @@ export function stalenessOf(state: Pick<ReviewState, 'diff' | 'diffHash'>, curre
  * - `posted` fingerprints persist for still-present findings.
  */
 export function mergeTriageOnRerun(
-  prior: Pick<ReviewState, 'triage' | 'posted'> | undefined,
+  prior: ReviewState | undefined,
   nextFindings: readonly Finding[],
-): { triage: Record<string, FindingStatus>; posted: string[] } {
+  preferences?: Result['preferences'],
+): Pick<ReviewState, 'triage' | 'posted' | 'pendingNotes'> {
   if (!prior) return { triage: {}, posted: [] };
   const priorPosted = new Set(prior.posted);
   const triage: Record<string, FindingStatus> = {};
@@ -200,7 +203,18 @@ export function mergeTriageOnRerun(
       posted.add(fp);
     }
   }
-  return { triage, posted: [...posted] };
+  // Each preference finding ID includes the definition, so changed instructions cannot inherit a dismissal.
+  const failed = new Set(preferences?.filter((p) => p.error).map((p) => p.id));
+  const pendingNotes: NonNullable<ReviewState['pendingNotes']> = [];
+  if (failed.size) {
+    for (const { preference, id } of [...prior.result.findings, ...(prior.pendingNotes ?? [])]) {
+      if (!id || !preference || !failed.has(preference)) continue;
+      if (prior.triage[id] === 'dismissed') triage[id] = 'dismissed';
+      if (priorPosted.has(id)) posted.add(id);
+      if (triage[id] || posted.has(id)) pendingNotes.push({ preference, id });
+    }
+  }
+  return { triage, posted: [...posted], ...(pendingNotes.length ? { pendingNotes } : {}) };
 }
 
 /** Missing reports are not proof of a fix. Never infer progress from partial coverage. */

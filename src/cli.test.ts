@@ -251,6 +251,26 @@ describe('publication identity and selection', () => {
     },
   );
 
+  it.each(['--fresh', '--sweep'])('keeps the original dismissal when a second defect appears on %s', async (flag) => {
+    const { deps, store, posts } = await setup();
+    const old = { path: 'src/jobs.ts', line: 11, priority: 'P2', title: 'Wrong account', why: 'Wrong actor.' };
+    let findings = [old];
+    deps.session = async () => ({ text: JSON.stringify({ findings }) });
+    await main(['--plain'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const saved = (await store.load(key))!;
+    const id = saved.result.findings[0]!.id!;
+    const triage = { [id]: 'dismissed' as const };
+    await store.save(key, { ...saved, triage, posted: [id] });
+    findings = [{ ...old, title: 'Stale target', why: 'Wrong destination.' }, old];
+    await main(['--plain', flag], deps);
+    const next = (await store.load(key))!;
+    expect(next.result.findings.find((f) => f.title === old.title)?.id).toBe(id);
+    expect(next).toMatchObject({ triage, posted: [id] });
+    await main(['post', 'inline'], deps);
+    expect(JSON.parse(posts[0]!.body).comments).toMatchObject([{ body: expect.stringContaining('Stale target') }]);
+  });
+
   it('keeps dismissals and posting history across a base-only fast-forward without restoring the old review', async () => {
     const { deps, store, current, posts } = await setup();
     await main(['--inline'], deps);
@@ -465,6 +485,37 @@ describe('publication identity and selection', () => {
     await main(['--plain'], deps);
     expect(fetched).toBe(true);
   });
+
+  it.each(['pull request', 'higher priority Git ref'])(
+    'reports a stale fallback when a %s becomes available without fetching',
+    async (available) => {
+      const { deps, run } = await setup();
+      const { git, gh } = deps;
+      let changed = false;
+      deps.gh = async (...args) => {
+        if (!changed || available !== 'pull request') throw Error('no open PR');
+        return gh(...args);
+      };
+      deps.git = async (args) => {
+        if (args[0] === 'rev-parse' && args[1] === '--verify') {
+          if (args[2] === 'refs/heads/main^{commit}') return BASE;
+          if (args[2] === 'refs/remotes/origin/HEAD^{commit}' && changed && available !== 'pull request')
+            return 'c'.repeat(40);
+          if (args[2] !== 'HEAD^{commit}') return '';
+        }
+        return git(args);
+      };
+      const stale = async () => {
+        await main(['status', '--json'], deps);
+        return JSON.parse(run.out.at(-1)!).stale;
+      };
+      await main(['--plain'], deps);
+      expect(await stale()).toBe(false);
+      changed = true;
+      expect(await stale()).toBe(true);
+      expect(run.git.some((args) => args[0] === 'fetch')).toBe(false);
+    },
+  );
 
   it('checks automatic status against the live PR without fetching and reports unknown offline', async () => {
     const { deps, current, run } = await setup();
@@ -882,6 +933,36 @@ describe('publication identity and selection', () => {
     expect(next.triage).toEqual({});
     expect(next.posted).toEqual([]);
     expect(next.result.coverage.cached).toBe(1);
+  });
+
+  it('keeps dismissed and posted preference IDs through failed retries without reporting stale notes', async () => {
+    const { deps, store, posts } = await setup();
+    await configure(deps);
+    await main(['--plain'], deps);
+    const key = branchStateKey('HEAD', BASE);
+    const saved = (await store.load(key))!;
+    const id = saved.result.findings.find((f) => f.preference)!.id!;
+    const triage = { [id]: 'dismissed' as const };
+    await store.save(key, { ...saved, triage, posted: [id] });
+    const session = deps.session;
+    deps.session = async (s) => (s.prompt.includes('SYNTHETIC NOTE') ? { text: 'not JSON' } : session(s));
+    for (const args of [
+      ['--fresh', '--plain'],
+      ['again', '--plain'],
+    ]) {
+      await main(args, deps);
+      const failed = (await store.load(key))!;
+      expect(failed.result.preferences?.[0]?.error).toBeTruthy();
+      expect(failed.result.findings.some((f) => f.preference)).toBe(false);
+      expect(JSON.stringify(failed)).not.toContain('Personal comment');
+    }
+    deps.session = session;
+    await main(['again', '--plain'], deps);
+    const restored = (await store.load(key))!;
+    expect(restored.result.findings.find((f) => f.preference)?.id).toBe(id);
+    expect(restored).toMatchObject({ triage, posted: [id] });
+    await main(['post', 'inline', '--all'], deps);
+    expect(posts[0]?.body).not.toContain('Personal comment');
   });
 
   it('saves scored results when a preference fails and only retries the failed pass', async () => {

@@ -64,6 +64,7 @@ function benchmark() {
   if (
     result.head !== head ||
     result.scope?.base !== base ||
+    result.scope.baseTip !== base ||
     result.sweep ||
     result.origin ||
     coverage?.files !== files ||

@@ -390,6 +390,41 @@ describe('executeRepoTool (repo-confined read-only tools)', () => {
 });
 
 describe('direct API sessions (anthropic & openai)', () => {
+  describe.each(['anthropic', 'openai'] as const)('%s tool permissions', (backend) => {
+    it.each([{ tools: [] }, { tools: ['find'] }] as const)('denies read with tools=$tools', async ({ tools }) => {
+      const cwd = await makeTemp('secondlook-tools-');
+      await writeFile(join(cwd, 'app.ts'), 'fixture marker');
+      const requests: string[] = [];
+      const reply = await runBackendSession(
+        { backend, cwd, tools, prompt: 'review', model: undefined, thinking: undefined },
+        {
+          env: { ANTHROPIC_API_KEY: 'test', OPENAI_API_KEY: 'test' },
+          fetch: async (_url, init) => {
+            requests.push(String(init?.body));
+            if (requests.length === 1) {
+              const input = { path: 'app.ts' };
+              if (backend === 'anthropic') {
+                return Response.json({
+                  stop_reason: 'tool_use',
+                  content: [{ type: 'tool_use', id: 'c1', name: 'read', input }],
+                });
+              }
+              const fn = { name: 'read', arguments: JSON.stringify(input) };
+              const call = { id: 'c1', type: 'function', function: fn };
+              return Response.json({ choices: [{ message: { tool_calls: [call] } }] });
+            }
+            return backend === 'anthropic'
+              ? Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] })
+              : Response.json({ choices: [{ message: { content: 'done' } }] });
+          },
+        },
+      );
+      expect(reply.text).toBe('done');
+      expect(requests.some((body) => body.includes('fixture marker'))).toBe(false);
+      expect(requests[1]).toContain('Error: tool not enabled');
+    });
+  });
+
   it('runs Anthropic Messages API with tool loop, thinking config, retry, and summed token usage', async () => {
     const repo = await makeTemp('secondlook-ant-');
     await writeFile(join(repo, 'app.ts'), 'export const answer = 42;\n');

@@ -397,6 +397,25 @@ describe('review', () => {
       expect((await review(input, host)).findings).toHaveLength(1);
     });
 
+    it.each([
+      ['jobs', 'jobs[0]', 1],
+      ['jobs.timeout', 'jobs[0].timeout', 1],
+      ['jobs[1].timeout', 'jobs[0].timeout', 1],
+      ['jobs[0].timeout', 'jobs[0].priority', 2],
+    ] as const)('compares indexed symbols %s and %s', async (left, right, count) => {
+      const report = (line: number, symbol: string) => ({
+        ...p1('src/a.ts', line, 'Missing validation of queued work'),
+        priority: 'P2',
+        why: `The worker accepts invalid input from the shared queue through \`${symbol}\`.`,
+        fix: 'Validate incoming work before starting the worker.',
+      });
+      const { host } = fake({
+        general: { findings: [report(11, left)] },
+        integration: { findings: [report(12, right)] },
+      });
+      expect((await review(input, host)).findings).toHaveLength(count);
+    });
+
     it('does not conflate distinct repairs, identifiers, lines or independent blockers', async () => {
       const issue = {
         ...p1('src/a.ts', 11, 'Reset the pending operation after cancellation'),
@@ -768,6 +787,30 @@ describe('review', () => {
     expect(next.score).toBe(3);
   });
 
+  it('folds only local confirmed links when an unrelated verifier fails', async () => {
+    const paths = ['src/a.ts', 'src/b.ts', 'src/c.ts'];
+    const result = await bugs(
+      { diff: paths.map((path) => A.replaceAll('src/a.ts', path)).join(''), unitChars: 1, head: 'abc' },
+      {
+        tools: [],
+        readBase: async () => undefined,
+        run: async ({ prompt, lens }) => {
+          const path = paths.find((p) => prompt.includes('+++ b/' + p))!;
+          if (lens !== 'verify') return { text: JSON.stringify({ findings: [p1(path, 11), p1(path, 12)] }) };
+          if (path === paths[2]) throw Error('offline');
+          const verdicts = [
+            { n: 1, keep: true, why: 'confirmed', ...(path === paths[1] ? { duplicateOfOtherBatch: 'B1.1' } : {}) },
+            { n: 2, keep: true, why: 'same trigger', duplicateOf: 1 },
+          ];
+          return { text: JSON.stringify({ verdicts }) };
+        },
+      },
+    );
+    expect(result.coverage.failed).toMatchObject([{ lens: 'verify' }]);
+    expect(result.findings.map((f) => f.path)).toEqual([...paths, paths[2]]);
+    expect(result.dropped).toHaveLength(2);
+  });
+
   it.each(['unknown', 'downgrade', 'failed', 'no link'])(
     'retains both cross-batch reports for %s evidence',
     async (mode) => {
@@ -896,6 +939,37 @@ describe('review', () => {
     expect(cached.usage.runs).toBe(0);
     expect(cached.findings).toEqual(result.findings);
   });
+
+  it.each(['general', 'integration', 'sameAs'])(
+    'reserves the old ID when a sibling appears first (%s)',
+    async (mode) => {
+      const old = { ...p1('src/a.ts', 11, 'Wrong account'), priority: 'P2' };
+      const sibling = { ...old, title: 'Stale target' };
+      const first = await review({ diff: A, head: 'first' }, fake({ general: { findings: [old] } }).host);
+      const id = first.findings[0]!.id;
+      const returning = mode === 'sameAs' ? { ...old, title: 'Changed wording', sameAs: id } : old;
+      const both = await review(
+        { diff: A + B, head: 'second', prior: first },
+        fake(
+          mode === 'general'
+            ? { general: { findings: [sibling, returning] } }
+            : {
+                general: { findings: [sibling] },
+                integration: { findings: [returning] },
+              },
+        ).host,
+      );
+      expect(both.findings).toMatchObject([{ title: sibling.title }, { title: old.title, id }]);
+      const siblingId = both.findings[0]!.id;
+      expect(siblingId).not.toBe(id);
+      const last = await review(
+        { diff: A, head: 'third', prior: both },
+        fake({ general: { findings: [sibling] } }).host,
+      );
+      expect(last.findings).toMatchObject([{ title: sibling.title, id: siblingId }]);
+      expect(last.dropped).toMatchObject([{ finding: { id } }]);
+    },
+  );
 
   it.each(['general', 'integration', 'sameAs', 'failed verifier'])(
     'keeps disambiguated same-line identities when only one finding returns (%s)',

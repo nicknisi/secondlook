@@ -160,6 +160,21 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 - Exit code `0` or `1` (under `min-score`): the Action still posts the sticky comment or inline review, then exits with that status so branch protection sees the failure.
 - Exit code `2` (review could not run, stale review, or CodeRabbit check is not complete): the Action exits without posting or overwriting an existing comment. Review mode checks GitHub's head and base SHAs before starting and again before publishing. Both tips must still match exactly, even if the merge base is unchanged. If only the base advanced, rerun the same event with `base` omitted: each run pins the live tip at startup. Update any explicit pin yourself. If the head changed, use the event for the new head.
 
+## Migrating a pinned command
+
+If you used `command: npx --yes @nicknisi/secondlook@0.11.0`, install that version in a trusted step outside the checkout and pass the resulting absolute path. The Action does not run arbitrary package-manager commands in the PR checkout.
+
+```yaml
+- name: Install a pinned reviewer
+  run: |
+    dir=$(mktemp -d "$RUNNER_TEMP/secondlook.XXXXXXXX")
+    cd "$dir"
+    env -i PATH="$PATH" HOME="$dir" npm install --ignore-scripts --no-audit --no-fund --no-package-lock --prefix "$dir" @nicknisi/secondlook@0.11.0
+    echo "REVIEWER=$dir/node_modules/.bin/secondlook" >> "$GITHUB_ENV"
+```
+
+Set `command: ${{ env.REVIEWER }}` in the Action's `with` block. Use a version that supports the options your workflow needs.
+
 ## Security notes
 
 - **Restrict fork PRs on public repos:** Keep `if: github.event.pull_request.head.repo.full_name == github.repository` (and do not use `pull_request_target` with untrusted checkout) so outside forks cannot spend your API key or run untrusted code with repository secrets.

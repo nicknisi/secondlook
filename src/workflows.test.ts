@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Run the installed entry point with a real terminal. Wait for each frame, never sleep between keystrokes.
 const terminal = `
@@ -86,7 +86,7 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, {
       cwd,
-      env: { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: '/dev/null' },
+      env: { PATH: home, HOME: home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
       encoding: 'utf8',
     }).trim();
   const run = (cwd: string, args: string[], keys?: string[][], extra: Record<string, string> = {}) => {
@@ -185,6 +185,15 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
   });
   afterEach(() => {
     if (home) rmSync(home, { recursive: true, force: true });
+  });
+
+  it('does not inherit a calling hook’s index in fixture Git commands', () => {
+    vi.stubEnv('GIT_INDEX_FILE', file('caller-index'));
+    try {
+      expect(git(local, 'ls-files')).toContain('a.js');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('reports a signal-killed CLI after seeing the expected frame', () => {

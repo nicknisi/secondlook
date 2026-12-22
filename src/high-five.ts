@@ -19,6 +19,7 @@ import { checkoutPr, localBaseRef, main, samePr, type Deps } from './cli.js';
 import { readDefaults } from './config.js';
 import { diffSnippet, parseDiff } from './diff.js';
 import { ruleLine, scopeLine } from './format.js';
+import { jsonObject } from './review.js';
 import { counts } from './score.js';
 import { diffHashOf, orderedFindings, type ReviewState } from './state.js';
 import type { Finding, Result } from './types.js';
@@ -90,7 +91,11 @@ function candidate(finding: Finding, original: string, reply: string, isExpressi
   const lines = original.split('\n');
   const raw = lines[finding.line - 1];
   const before = raw?.replace(/\r$/, '');
-  const after: unknown = JSON.parse(reply)?.line;
+  // jsonObject also accepts prose; edits require exactly one bare or fenced object.
+  const text = reply.trim();
+  const body = /^```json[ \t]*\r?\n([\s\S]*)\r?\n```$/i.exec(text)?.[1]?.trim() ?? text;
+  const proposal = body.startsWith('{') && body.endsWith('}') ? jsonObject(body) : undefined;
+  const after = proposal && Object.keys(proposal).length === 1 ? proposal['line'] : undefined;
   // The allowlist limits the edit; parsing both versions checks its syntactic context.
   const operand = /(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\d+(?:\.\d+)?)/;
   const prefix =
@@ -278,6 +283,12 @@ async function checks(root: string, tracked: Map<string, string>, suite: Suite, 
       }));
     } catch (error) {
       const failure = error as { code?: number; stdout?: string };
+      // A broken import isn't a failing assertion that a proposed edit can safely address.
+      const unavailable = /^\s*code: ['"]?(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_ACCESS_DENIED)\b/m;
+      if (!vitest && unavailable.test(failure.stdout ?? ''))
+        throw new Error(
+          'node --test could not load a module or access a resource. The temporary tracked copy excludes installed node_modules. Check imports and run the suite in your trusted checkout.',
+        );
       if (patch || failure.code !== 1 || (!vitest && !failure.stdout)) throw new Error(`${suite} failed or timed out`);
       stdout = failure.stdout ?? '';
       nonzero = true;

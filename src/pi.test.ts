@@ -567,6 +567,50 @@ describe('/high-five', () => {
     expect(read()).toContain('add5 = (a, b) => a - b');
   });
 
+  it('checks and applies a single fenced JSON proposal after approval', async () => {
+    const { run, read, complete, confirm } = repo();
+    const line = 'exports.add1 = (a, b) => a + b;';
+    complete.mockResolvedValueOnce({
+      stopReason: 'stop',
+      content: [{ type: 'text', text: '```json\n' + JSON.stringify({ line }) + '\n```' }],
+    });
+    expect(await run()).toContain('Clean 5/5');
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('+ ' + line));
+    expect(read()).toContain(line);
+  });
+
+  it.each(['[{}]', '{} {}', '```json\n{}\n```\nmore'])(
+    'rejects unsupported proposal envelopes: %s',
+    async (wrapper) => {
+      const { run, read, complete, confirm } = repo();
+      const original = read();
+      const text = wrapper.replace('{}', JSON.stringify({ line: 'exports.add1 = (a, b) => a + b;' }));
+      complete.mockResolvedValueOnce({ stopReason: 'stop', content: [{ type: 'text', text }] });
+      expect(await run()).toContain('Unsafe or unchanged proposal');
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(read()).toBe(original);
+    },
+  );
+
+  it.each(['baseline', 'candidate'])('stops on a missing node --test dependency in the %s', async (stage) => {
+    const { cwd, run, read, complete, git } = repo();
+    const original = read();
+    const dependency = join(cwd, 'node_modules', 'local-helper');
+    mkdirSync(dependency, { recursive: true });
+    writeFileSync(join(dependency, 'index.js'), 'module.exports = 5;');
+    const test = join(cwd, 'math.test.cjs');
+    const load = stage === 'baseline' ? "require('local-helper')" : "import('local-helper')";
+    const condition = `require('./math.cjs').add1(2, 3) === ${stage === 'baseline' ? -1 : 5}`;
+    writeFileSync(test, `require('node:test')('dependency', async () => { if (${condition}) await ${load}; });`);
+    git('add', 'math.test.cjs');
+    const report = await run();
+    expect(report).toContain('temporary tracked copy');
+    expect(report).toContain('node_modules');
+    expect(report).toContain('run project checks manually');
+    expect(complete).toHaveBeenCalledTimes(stage === 'baseline' ? 0 : 1);
+    expect(read()).toBe(original);
+  });
+
   it('tells the proposer to avoid quoted and signed literals and unsupported operators', async () => {
     const { run, complete } = repo();
     complete.mockResolvedValue({ stopReason: 'stop', content: [{ type: 'text', text: '{}' }] });

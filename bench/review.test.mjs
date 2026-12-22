@@ -19,7 +19,7 @@ const write = (name, value) => {
 };
 const report = {
   head: targets.pr28.head,
-  scope: { base },
+  scope: { base, baseTip: base },
   score: 2,
   coverage: { files: 39, cached: 0, reviewed: 39, failed: [] },
   sessions: ['general', 'edge-cases', 'integration', 'verify'].map((lens) => ({ lens })),
@@ -65,7 +65,9 @@ it('accepts boolean and string false grades and counts only P0/P1 as false block
 it('refuses to compare other snapshots, incomplete reports, non-default modes or cache hits', () => {
   for (const changes of [
     { head: targets.followup.head },
-    { scope: { base: 'wrong' } },
+    { scope: { base: 'wrong', baseTip: base } },
+    { scope: { base } },
+    { scope: { base, baseTip: 'a'.repeat(40) } },
     { coverage: { ...report.coverage, files: 38, reviewed: 38 } },
     { sessions: [...report.sessions, { lens: 'notes' }] },
     { sweep: true },

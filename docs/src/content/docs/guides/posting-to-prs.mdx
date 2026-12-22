@@ -78,7 +78,7 @@ When posting against a local checkout (without `--pr`), secondlook checks these 
 
 Before the write, secondlook rechecks the destination, pushed head and exact base tip, including for saved results. A local `--base` must resolve to the PR base tip, not just a commit with the same merge base. A missing or stale comparison must be reviewed again. GitHub does not offer an atomic compare-and-post operation, so a push during the final API request can still race the write.
 
-Immediate `--inline` and default saved inline posts exclude non-scoring notes. If you choose to publish a preference note, secondlook checks that its preference still applies and is unchanged. A change to an unrelated preference does not block posting. Summaries never include personal notes.
+Immediate `--inline` and default saved inline posts exclude non-scoring notes. If you choose to publish a preference note, secondlook checks that its preference still applies and is unchanged. A change to an unrelated preference does not block posting. Sticky summaries exclude personal notes. The inline review body can include explicitly selected notes that cannot attach to a hunk.
 
 Reviewing with `--pr <ref>` checks out the PR's actual remote head commit in a temporary worktree, so your local working tree can stay dirty while reviewing and posting to any PR.
 

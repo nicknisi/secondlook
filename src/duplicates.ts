@@ -46,6 +46,13 @@ function compatible(a: Set<string>, b: Set<string>): boolean {
   return !a.size || !b.size || shared(a, b) > 0;
 }
 
+// A bare collection can describe an indexed use, but two indexed uses must agree on the property.
+function compatibleSymbols(a: Set<string>, b: Set<string>): boolean {
+  const matches = (symbols: Set<string>, other: Set<string>) =>
+    [...symbols].some((s) => other.has(s.split('[')[0]!) || other.has(s.replaceAll('[]', '')));
+  return compatible(a, b) || matches(a, b) || matches(b, a);
+}
+
 function evidence(f: Finding) {
   return {
     finding: f,
@@ -54,7 +61,9 @@ function evidence(f: Finding) {
     fix: words(f.fix ?? ''),
     repairs: new Set((f.fix ?? '').match(/`[^`\n]{16,}`/g)),
     symbols: new Set(
-      Array.from(`${f.title} ${f.why} ${f.fix}`.matchAll(/`([\w.]+)(?:\[\d+\][\w.]*)?`/g), (m) => m[1]!),
+      Array.from(`${f.title} ${f.why} ${f.fix}`.matchAll(/`([\w.]+(?:\[\d+\][\w.]*)*)`/g), (m) =>
+        m[1]!.replace(/\[\d+\]/g, '[]'),
+      ),
     ),
     numbers: new Set(`${f.title} ${f.fix}`.match(/\b\d+\b/g)),
   };
@@ -81,7 +90,7 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
         (other) =>
           other.finding.lens !== finding.lens &&
           Math.abs(other.finding.line - finding.line) <= 4 &&
-          compatible(item.symbols, other.symbols) &&
+          compatibleSymbols(item.symbols, other.symbols) &&
           compatible(item.numbers, other.numbers) &&
           shared(item.title, other.title) >= 2 &&
           ((similar(item.why, other.why, 6) && similar(item.fix, other.fix, 4)) ||

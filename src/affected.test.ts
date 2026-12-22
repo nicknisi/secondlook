@@ -55,6 +55,8 @@ rename to src/use.ts
   it.each([
     ['use.ts', "const { x } = require('.');", 'index.ts'],
     ['child/use.ts', "import { x } from '..';", 'index.ts'],
+    ['child/use.ts', "const x = require('../');", 'index.ts'],
+    ['src/child/use.ts', "import { x } from '../';", 'src/index.ts'],
     ['src/use.ts', "import { x } from '.';", 'src/index.ts'],
     ['src/child/use.ts', "const { x } = require('..');", 'src/index.ts'],
   ])('rechecks %s importing a directory via %s', async (path, code, dependency) => {

@@ -69,7 +69,7 @@ The default model gets a separate tool-free pass per matching preference and dif
 
 Changing a preference resets its note IDs and local triage. A saved report includes applied IDs, paths and hashes, not the configuration text. Use `sl status --pr owner/repo#42` to detect a settings change on that PR, `sl show owner/repo#42` for the historical result, or `sl again owner/repo#42` to refresh it. A saved opt-out persists on replay.
 
-Preference notes stay out of posted summaries and default inline posts. To share them, check the notes in the TUI or inspect `sl findings --pr owner/repo#42 --all` before using `sl post inline --pr owner/repo#42 --all`. This posts **all** open findings and notes. Add `--select` with specific IDs to narrow the post. Only preference notes selected for publication require unchanged preferences.
+Sticky summaries and default inline posts exclude preference notes. If you explicitly select a note that GitHub cannot attach to a changed line, it appears in the public inline review body instead. To share them, check the notes in the TUI or inspect `sl findings --pr owner/repo#42 --all` before using `sl post inline --pr owner/repo#42 --all`. This posts **all** open findings and notes. Add `--select` with specific IDs to narrow the post. Only preference notes selected for publication require unchanged preferences.
 
 ## `secondlook` and `secondlook review`
 
