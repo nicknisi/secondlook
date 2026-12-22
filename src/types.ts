@@ -11,6 +11,15 @@ export type FindingType = 'logic' | 'syntax' | 'style';
 export interface Usage {
   tokens?: number;
   usd?: number;
+  /** Complete session counts. Tool calls are assistant requests, not confirmed executions. */
+  breakdown?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    turns: number;
+    toolCalls: number;
+  };
 }
 
 export interface RunRequest {
@@ -34,7 +43,7 @@ export interface ProgressEvent {
 
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
-  /** Run one read-only model session and return its final text. The core starts every session at once, so a host that needs a limit queues here. */
+  /** Run one read-only model session and return its final text. The core runs each stage concurrently; hosts that need a limit queue here. */
   run(request: RunRequest): Promise<{ text: string; usage?: Usage; onInvalid?: () => void }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
@@ -53,7 +62,9 @@ export interface Lens {
 }
 
 export interface Finding {
-  /** Stable 12-char code identity. Sweep also uses the normalized title for collisions on one anchor. */
+  /** Non-scoring personal feedback, excluded from the ordinary review cache. */
+  preference?: string;
+  /** Stable 12-char code identity. Distinct findings sharing an anchor also use their normalized titles. */
   id?: string;
   priority: Priority;
   /** Only `logic` findings count toward the score. Absent means `logic`, as in results written before findings had a type. */
@@ -123,12 +134,34 @@ export interface ReviewSession extends Usage {
 
 export interface Result {
   version: 1;
+  /** The exact comparison used by the CLI. Older saved results have no scope. */
+  scope?: {
+    kind: 'local' | 'pr';
+    label: string;
+    base: string;
+    baseRef: string;
+    baseTip?: string;
+    pr?: string;
+    untracked: number;
+    automatic?: boolean;
+    fallback?: string;
+  };
+  ignored?: string[];
+  appliedRules?: { path: string; ids: string[] }[];
+  preferences?: { id: string; paths: string[]; hash: string; error?: string }[];
+  preferencesDisabled?: boolean;
   /** Absent on legacy results and hosts that don't record session metadata. */
   sessions?: ReviewSession[];
   /** Fresh sweep results must not seed incremental reviews. */
   sweep?: true;
   /** Local comparison with the last complete review of the same target and scope. */
-  delta?: { previousScore: Score; added: string[]; remaining: number; notReported: string[] };
+  delta?: {
+    previousScore: Score;
+    previousCounts?: Record<Priority, number>;
+    added: string[];
+    remaining: number;
+    notReported: string[];
+  };
   head: string;
   score: Score;
   findings: Finding[];
@@ -136,7 +169,7 @@ export interface Result {
   dropped: { finding: Finding; reason: string }[];
   coverage: Coverage;
   /** Files fully reviewed or carried over. The hash covers a file's hunks, its rules, the lenses and the tools. Pass the Result back as `prior` to skip the files where none of those moved. */
-  files: { path: string; hash: string }[];
+  files: { path: string; hash: string; guidanceTruncated?: true }[];
   /** The tools the reviewers had. */
   tools: Tool[];
   /** Present only when the host asked for it. It does not change the score. */

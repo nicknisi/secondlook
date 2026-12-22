@@ -5,9 +5,6 @@ import type { Host } from './types.js';
 /** Files written for whoever works on the code, people or agents. One applies to its own directory and everything under it. */
 const GUIDES = ['AGENTS.md', 'CLAUDE.md'];
 
-// shortcut: a longer guide is listed for the reviewer to read instead of being put in the prompt, split it by heading if reviews without tools need it.
-const GUIDE_CHARS = 20_000;
-
 export interface Rule {
   id?: string;
   rule: string;
@@ -199,14 +196,7 @@ async function readLevel(dir: string, readBase: Host['readBase']): Promise<Level
     if (!text || seen.has(text) || pointer) return;
     seen.add(text);
     level.sources.push(at(name));
-    if (text.length > GUIDE_CHARS) {
-      level.docs.push({
-        path: at(name),
-        description: 'how to work on this code. Too long to include here, so read it',
-      });
-    } else {
-      level.prose.push({ text: `From ${at(name)}:\n${text}` });
-    }
+    level.prose.push({ text: `From ${at(name)}:\n${text}` });
   });
   if (dir === '') await readCodeRabbit(level, readBase);
   return level.sources.length > 0 ? level : undefined;

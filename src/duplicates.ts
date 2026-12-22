@@ -1,7 +1,32 @@
 import { counts } from './score.js';
 import type { Finding, Result } from './types.js';
 
+export const VERIFIED_DUPLICATE = 'verifier confirmed the same root cause as finding';
 export const OVERLAP = 'overlapping evidence and suggested repair';
+
+// Links always point to earlier verdicts. Resolve the entire chain before choosing the strongest report.
+export function foldVerified(sorted: Finding[], links: Map<Finding, Finding>, dropped: Result['dropped']) {
+  if (!links.size) return sorted;
+  const present = new Set(sorted);
+  const winners = new Map<Finding, Finding>();
+  return sorted.filter((finding) => {
+    if (!links.has(finding) && finding.priority === 'P2') return true;
+    let root = finding;
+    let parent = links.get(root);
+    while (parent && present.has(parent) && parent.priority !== 'P2') {
+      root = parent;
+      parent = links.get(root);
+    }
+    if (root !== finding) links.set(finding, root);
+    const kept = winners.get(root);
+    if (!kept) {
+      winners.set(root, finding);
+      return true;
+    }
+    dropped.push({ finding, reason: `${VERIFIED_DUPLICATE} at ${kept.path}:${kept.line}` });
+    return false;
+  });
+}
 
 const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
 
@@ -21,13 +46,25 @@ function compatible(a: Set<string>, b: Set<string>): boolean {
   return !a.size || !b.size || shared(a, b) > 0;
 }
 
+// A bare collection can describe an indexed use, but two indexed uses must agree on the property.
+function compatibleSymbols(a: Set<string>, b: Set<string>): boolean {
+  const matches = (symbols: Set<string>, other: Set<string>) =>
+    [...symbols].some((s) => other.has(s.split('[')[0]!) || other.has(s.replaceAll('[]', '')));
+  return compatible(a, b) || matches(a, b) || matches(b, a);
+}
+
 function evidence(f: Finding) {
   return {
     finding: f,
     title: words(f.title),
     why: words(f.why),
     fix: words(f.fix ?? ''),
-    symbols: new Set(`${f.title} ${f.why} ${f.fix}`.match(/`[\w.]+`/g)),
+    repairs: new Set((f.fix ?? '').match(/`[^`\n]{16,}`/g)),
+    symbols: new Set(
+      Array.from(`${f.title} ${f.why} ${f.fix}`.matchAll(/`([\w.]+(?:\[\d+\][\w.]*)*)`/g), (m) =>
+        m[1]!.replace(/\[\d+\]/g, '[]'),
+      ),
+    ),
     numbers: new Set(`${f.title} ${f.fix}`.match(/\b\d+\b/g)),
   };
 }
@@ -38,7 +75,6 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
   return sorted.filter((finding) => {
     if (
       !counts(finding) ||
-      finding.was ||
       typeof finding.fix !== 'string' ||
       !finding.fix.trim() ||
       typeof finding.why !== 'string' ||
@@ -49,15 +85,18 @@ export function foldOverlaps(sorted: Finding[], dropped: Result['dropped']): Fin
     const peers = byFile.get(finding.path) ?? [];
     if (
       finding.priority === 'P2' &&
+      !finding.was &&
       peers.some(
         (other) =>
           other.finding.lens !== finding.lens &&
           Math.abs(other.finding.line - finding.line) <= 4 &&
-          compatible(item.symbols, other.symbols) &&
+          compatibleSymbols(item.symbols, other.symbols) &&
           compatible(item.numbers, other.numbers) &&
           shared(item.title, other.title) >= 2 &&
-          similar(item.why, other.why, 6) &&
-          similar(item.fix, other.fix, 4),
+          ((similar(item.why, other.why, 6) && similar(item.fix, other.fix, 4)) ||
+            (other.finding.line === finding.line &&
+              shared(item.repairs, other.repairs) > 0 &&
+              shared(item.why, other.why) >= 4)),
       )
     ) {
       dropped.push({ finding, reason: OVERLAP });

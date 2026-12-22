@@ -329,8 +329,39 @@ interface PiEvent {
     thinkingLevel?: string;
     stopReason?: string;
     errorMessage?: string;
-    usage?: { totalTokens?: number; cost?: { total?: number } };
+    usage?: {
+      input?: number;
+      output?: number;
+      cacheRead?: number;
+      cacheWrite?: number;
+      totalTokens?: number;
+      cost?: { total?: number };
+    };
   };
+}
+
+function addPiTurn(
+  counts: Usage['breakdown'],
+  { usage, content }: NonNullable<PiEvent['message']>,
+  tokens: number | undefined,
+): Usage['breakdown'] {
+  if (!counts || !usage || tokens === undefined || !Array.isArray(content)) return undefined;
+  const input = tokenSum(counts.input, usage.input);
+  const output = tokenSum(counts.output, usage.output);
+  const cacheRead = tokenSum(counts.cacheRead, usage.cacheRead);
+  const cacheWrite = tokenSum(counts.cacheWrite, usage.cacheWrite);
+  if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+    return undefined;
+  }
+  // Reconcile after every turn so discrepancies can't cancel out across the session.
+  if (tokenSum(input, output, cacheRead, cacheWrite) !== tokens) return undefined;
+  let toolCalls = counts.toolCalls;
+  for (const part of content) {
+    if (!isRecord(part)) return undefined;
+    if (part['type'] === 'toolCall') toolCalls++;
+    else if (part['type'] !== 'text' && part['type'] !== 'thinking') return undefined;
+  }
+  return { input, output, cacheRead, cacheWrite, turns: counts.turns + 1, toolCalls };
 }
 
 /** Build isolated `pi -p` arguments. Loads nothing from the repository or the user's pi setup. */
@@ -365,6 +396,7 @@ export function piReply(stdout: string): BackendReply {
   let thinking: string | undefined;
   let tokens: number | undefined = 0;
   let usd: number | undefined = 0;
+  let breakdown: Usage['breakdown'] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, toolCalls: 0 };
   let failure: string | undefined;
   for (const line of stdout.split('\n')) {
     if (!line.startsWith('{')) continue;
@@ -380,13 +412,14 @@ export function piReply(stdout: string): BackendReply {
     failure = message.stopReason === 'error' ? (message.errorMessage ?? 'pi stopped with an error') : undefined;
     if (!failure || message.usage) {
       tokens = tokenSum(tokens, message.usage?.totalTokens);
+      breakdown = addPiTurn(breakdown, message, tokens);
       const cost = message.usage?.cost?.total;
       usd = usd !== undefined && validCost(cost) ? usd + cost : undefined;
     }
     if (failure !== undefined) continue;
     if (!Array.isArray(message.content)) continue;
     const parts = (message.content as { type?: string; text?: string }[])
-      .filter((part) => part.type === 'text')
+      .filter((part) => part?.type === 'text')
       .map((part) => part.text ?? '');
     // A turn that only calls tools has no text. Keep the last one that says something.
     if (parts.join('').trim()) {
@@ -400,7 +433,9 @@ export function piReply(stdout: string): BackendReply {
   }
   if (failure !== undefined) throw new Error(failure);
   if (text === undefined) throw new Error('pi gave no reply');
-  return backendReply(text, tokens, model, thinking, usd);
+  const reply = backendReply(text, tokens, model, thinking, usd);
+  if (reply.usage && breakdown) reply.usage.breakdown = breakdown;
+  return reply;
 }
 
 // ---------- Claude Code CLI backend ----------
@@ -798,6 +833,11 @@ function enabledTools(requested: readonly Tool[]): ToolSpec[] {
   return REPO_TOOL_SPECS.filter((spec) => wanted.has(spec.name));
 }
 
+function dispatchRepoTool(session: BackendSession, name: string, args: Record<string, unknown>): Promise<string> {
+  if (!session.tools.some((tool) => tool === name)) return Promise.resolve('Error: tool not enabled.');
+  return executeRepoTool(session.cwd, name, args, session.signal);
+}
+
 function combinedSignal(outer: AbortSignal | undefined, ms: number): AbortSignal {
   const timeout = AbortSignal.timeout(ms);
   return outer ? AbortSignal.any([outer, timeout]) : timeout;
@@ -975,12 +1015,7 @@ export async function anthropicSession(session: BackendSession, runtime: Backend
         toolUses.map(async (call) => ({
           type: 'tool_result',
           tool_use_id: call.id!,
-          content: await executeRepoTool(
-            session.cwd,
-            call.name!,
-            isRecord(call.input) ? call.input : {},
-            session.signal,
-          ),
+          content: await dispatchRepoTool(session, call.name!, isRecord(call.input) ? call.input : {}),
         })),
       );
       if (turn === MAX_API_TURNS - 2) {
@@ -1136,7 +1171,7 @@ export async function openaiSession(session: BackendSession, runtime: BackendRun
           return {
             role: 'tool',
             tool_call_id: call.id!,
-            content: await executeRepoTool(session.cwd, call.function!.name!, parsedArgs, session.signal),
+            content: await dispatchRepoTool(session, call.function!.name!, parsedArgs),
           };
         }),
       );

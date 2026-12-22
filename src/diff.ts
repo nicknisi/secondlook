@@ -9,6 +9,8 @@ export interface Hunk {
 export interface ChangedFile {
   /** The path after the change, or the old path of a deleted file. */
   path: string;
+  /** For a rename, the path to read at the base commit. */
+  oldPath?: string;
   deleted: boolean;
   hunks: Hunk[];
   /** This file's section of the diff, as given. */
@@ -46,8 +48,10 @@ export function parseDiff(diff: string): ChangedFile[] {
     let oldPath: string | undefined;
     let deleted = false;
     for (const line of header) {
+      const rename = /^rename (from|to) (.+)$/.exec(line);
       if (line.startsWith('deleted file mode')) deleted = true;
-      else if (line.startsWith('rename to ')) path = line.slice('rename to '.length);
+      else if (rename?.[1] === 'from') oldPath = rename[2];
+      else if (rename?.[1] === 'to') path = rename[2]!;
       else if (line.startsWith('--- ')) oldPath = sidePath(line.slice(4));
       else if (line.startsWith('+++ ')) path = sidePath(line.slice(4)) ?? path;
     }
@@ -64,7 +68,7 @@ export function parseDiff(diff: string): ChangedFile[] {
     const hash = createHash('sha256')
       .update(`${path}\0${deleted ? 'deleted' : ''}\0${body}`)
       .digest('hex');
-    files.push({ path, deleted, hunks, text, hash });
+    files.push({ path, ...(oldPath && oldPath !== path ? { oldPath } : {}), deleted, hunks, text, hash });
   }
   return files;
 }

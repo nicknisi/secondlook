@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute } from 'node:path';
 import { parseArgs } from 'node:util';
 import { modelSettings, reviewSettings, type ModelSettings } from './backends.js';
 
@@ -10,7 +10,17 @@ export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ma
 export const DEFAULT_THINKING = 'medium';
 
 export type ReviewerOverride = Partial<ModelSettings> & { thinking?: string };
-export type ReviewConfig = ModelSettings & { reviewers?: Partial<Record<Reviewer, ReviewerOverride>> };
+export interface Preference {
+  id: string;
+  project: string;
+  paths?: string[];
+  enabled?: boolean;
+  instruction: string;
+}
+export type ReviewConfig = ModelSettings & {
+  reviewers?: Partial<Record<Reviewer, ReviewerOverride>>;
+  preferences?: Preference[];
+};
 export type Routes = Partial<Record<Reviewer, ModelSettings & { thinking: string }>>;
 
 export function reviewerName(name: string): Reviewer {
@@ -84,6 +94,32 @@ export async function readDefaults(path?: string): Promise<ReviewConfig> {
       throw new Error('expected a backend and optional model name');
     }
     const settings: ReviewConfig = modelSettings({ backend: 'auto' }, value, {});
+    if (value.preferences !== undefined) {
+      if (!Array.isArray(value.preferences)) throw new Error('preferences must be an array');
+      const ids = new Set<string>();
+      for (const pref of value.preferences) {
+        if (
+          typeof pref?.id !== 'string' ||
+          !/^[\w.-]+$/.test(pref.id) ||
+          ids.has(pref.id) ||
+          typeof pref.instruction !== 'string' ||
+          !pref.instruction.trim() ||
+          typeof pref.project !== 'string' ||
+          (!isAbsolute(pref.project) && !/^[\w.-]+\/[\w.-]+$/.test(pref.project)) ||
+          (pref.enabled !== undefined && typeof pref.enabled !== 'boolean') ||
+          (pref.paths !== undefined &&
+            (!Array.isArray(pref.paths) ||
+              !pref.paths.length ||
+              !pref.paths.every((p: unknown) => typeof p === 'string' && p.trim() && p !== '!'))) ||
+          Object.keys(pref).some((key) => !['id', 'instruction', 'project', 'enabled', 'paths'].includes(key))
+        )
+          throw new Error(
+            'each preference needs a unique id, project (owner/repo or absolute root), instruction and optional paths or enabled',
+          );
+        ids.add(pref.id);
+      }
+      settings.preferences = value.preferences;
+    }
     if (value.reviewers !== undefined) {
       if (!value.reviewers || typeof value.reviewers !== 'object' || Array.isArray(value.reviewers))
         throw new Error('expected reviewers to be an object');
@@ -121,12 +157,20 @@ export async function configCmd(argv: readonly string[], path?: string): Promise
         if (override.model && !override.backend) override.backend = reviewSettings(defaults).backend;
       }
     }
-    defaults = { ...base, ...(defaults.reviewers ? { reviewers: defaults.reviewers } : {}) };
+    const { backend: _backend, model: _model, ...rest } = defaults;
+    defaults = { ...rest, ...base };
     await writeDefaults(path, defaults);
   }
   const effective = reviewSettings(modelSettings(defaults, {}));
   const hint = Object.keys(defaults.reviewers ?? {}).length ? '\nReviewer overrides: sl models --list' : '';
-  return `Default: ${describeSettings(defaults)}\nEffective: ${describeSettings(effective)}${hint}`;
+  const preferences =
+    defaults.preferences
+      ?.map(
+        (p) =>
+          `\n${p.enabled === false ? 'Off' : 'On'}: ${p.id} · ${p.project} · ${p.paths?.join(', ') ?? 'all paths'}`,
+      )
+      .join('') ?? '';
+  return `Default: ${describeSettings(defaults)}\nEffective: ${describeSettings(effective)}${hint}${preferences}`;
 }
 
 export async function writeDefaults(path: string, defaults: ReviewConfig): Promise<void> {

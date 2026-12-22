@@ -150,10 +150,11 @@ describe('AGENTS.md and CLAUDE.md', () => {
     ]);
   });
 
-  it('list a very long guide for the reviewer to read instead of putting it in the prompt', async () => {
-    const rules = await loadRules(['a.ts'], base({ 'AGENTS.md': 'x'.repeat(20_001) }));
-    expect(rules.get('a.ts')?.prose).toEqual([]);
-    expect(rules.get('a.ts')?.docs).toMatchObject([{ path: 'AGENTS.md' }]);
+  it('keeps long guidance pinned to the base instead of asking tools to read the working tree', async () => {
+    const text = 'x'.repeat(20_001) + 'BASE ONLY';
+    const rules = await loadRules(['a.ts'], base({ 'AGENTS.md': text }));
+    expect(rules.get('a.ts')?.prose).toEqual(['From AGENTS.md:\n' + text]);
+    expect(rules.get('a.ts')?.docs).toEqual([]);
   });
 });
 

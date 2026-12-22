@@ -13,10 +13,10 @@ If you already use Greptile, CodeRabbit, or agent instruction files, here is exa
 
 | Source | Honored by secondlook | Ignored / not available locally |
 | --- | --- | --- |
-| **`AGENTS.md`, `CLAUDE.md`** | Cascading plain-text guidance (root down to each changed file's directory). Exact duplicates and single-line pointer files (`@AGENTS.md` / symlinks) are skipped; files over 20,000 chars are passed as reference paths. | Tool-specific commands meant for the author (such as "run `pnpm test`") are ignored by the reviewer. |
+| **`AGENTS.md`, `CLAUDE.md`** | Cascading plain-text guidance (root down to each changed file's directory). Exact duplicates and single-line pointer files (`@AGENTS.md` / symlinks) are skipped; long guides are included from the base commit too. | Tool-specific commands meant for the author (such as "run `pnpm test`") are ignored by the reviewer. |
 | **`.greptile/config.json`** (or legacy `greptile.json`) | `rules` (`id`, `rule`, `severity`, `scope`, `enabled`), `disabledRules`, `instructions`, and `ignorePatterns` (cascading). Legacy `greptile.json` is ignored when `.greptile/` sits beside it. | Hosted Greptile dashboard settings, web-learned PR feedback/learnings, Slack/Linear integrations, and `triggerOnUpdates` / comment style flags. |
 | **`.greptile/rules.md`** | Cascading free-form review rules text merged into guidance. | None. |
-| **`.greptile/files.json`** | `files` reference list (`path`, `description`, `scope`) passed so reviewers know which docs to read. | External URLs or dashboard-only indexed docs. |
+| **`.greptile/files.json`** | `files` reference list (`path`, `description`, `scope`) with the applicable reference text from the base commit. | External URLs or dashboard-only indexed docs. |
 | **`.coderabbit.yaml` / `.coderabbit.yml`** (repo root) | `reviews.path_instructions` (scoped prose) and `reviews.path_filters` (both v2 `reviews.path_filters` and v3 `reviews.behavior.path_filters`). | Hosted CodeRabbit service settings (`auto_review`, `chat`, `tools`, `knowledge_base`, `tone_instructions`, dashboard learnings). |
 
 :::note
@@ -32,6 +32,14 @@ For every changed file, secondlook walks directories from the repository root do
 - `ignorePatterns` follow `.gitignore` semantics (last matching pattern wins; patterns without a slash match at any depth; files inside an ignored directory stay ignored).
 - CodeRabbit `path_filters` apply across the repository: if any positive filter is present, only matching files are reviewed, and `!` patterns always exclude.
 - Invalid JSON or YAML in a config file stops the review with an error rather than silently skipping rules.
+
+When a prompt reviews several files together, guidance that applies to only some of them names those files. For example, a reference scoped to `api/**` does not govern a `web/` change in the same prompt. Different descriptions for the same document keep their own scopes.
+
+## Guidance limits
+
+Each prompt can include a complete `AGENTS.md` or `CLAUDE.md` guide of up to 20,000 characters. Longer guides, rules, instructions, reference documents and reference listings get up to 8,000 characters each. The repository guidance section has a 32,000-character total budget, including headings and file scopes. The prompt marks shortened entries and reports when additional entries were omitted. It tells the reviewer not to fill gaps from the working tree.
+
+The report flags truncated guidance, including on cache hits. In JSON, `files[].guidanceTruncated` identifies files from a batch with shortened guidance. The cache still uses the full applicable base guidance. Editing even an omitted passage invalidates the cached review of files it applies to.
 
 ## Skipping CI-enforced rules
 

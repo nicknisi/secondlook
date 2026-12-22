@@ -6,7 +6,7 @@
 
 Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
 
-By default, three independent reviewers check each batch of changes in parallel for correctness, edge cases, and integration problems. secondlook combines their findings, verifies blockers against the code, and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. secondlook verifies blockers against the code and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
@@ -48,9 +48,9 @@ sl config                       # show saved and effective backend / model
 sl models --list                # show the effective reviewer lineup
 sl models                       # edit one reviewer interactively on a TTY
 
-# Browse open PRs on a TTY. Move with j/k or arrows, Enter to review, q/Esc to quit.
-sl
-sl -C ../another-checkout
+sl                              # local tracked changes, no target picker
+sl -C ../another-checkout        # same in another checkout
+sl browse                       # open PR picker on a TTY
 sl -R owner/repo                # works outside Git
 
 sl --branch                     # resume or start a branch review
@@ -70,13 +70,21 @@ sl dismiss 2                    # local triage only
 sl history                      # recent targets
 sl again                        # same target and review settings, never reposts
 sl fix                          # launches pi, claude, or codex (or --copy / --print / --editor)
-sl post inline                  # deduplicated inline PR threads + summary
+sl post inline                  # post the saved local review for this branch
+sl findings owner/repo#42        # look up IDs for a saved PR review
+sl post inline owner/repo#42 --select a1b2c3d4,e5f6abcd  # replace with the displayed IDs
 
 # Triage unresolved CodeRabbit threads with no model
 sl threads --pr 42
 ```
 
-Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Without a TTY, bare `sl` still reviews the branch. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
+Bare `sl` reviews the local working tree, including unpushed commits, staged changes, and unstaged tracked edits. It uses the current open PR’s base and context when available, then falls back to `origin/HEAD`, remote or local `main`/`master`, or `HEAD` for working changes only. Use `--base ref` to override. Untracked paths are skipped. `sl --json` and `sl --plain` work without a TTY.
+
+`sl https://github.com/owner/repo/pull/42` reviews the pushed head from any directory. In the TUI, use Space to toggle findings (open logic findings start checked), `i` to preview inline comments, then `y` to confirm or `n` to cancel. Check the displayed `gh` account and target. `s` posts a full summary instead. A changed PR head or base requires re-review.
+
+`sl post` and `--post` authorize a headless post. Without a target, `sl post` uses the current branch’s saved review, even if `sl show` displayed a different PR. The exception is `sl post inline --select`, which uses the same latest review as `sl findings` and accepts finding IDs instead of list numbers. For a saved PR review, name the PR explicitly. Personal notes stay out of sticky summaries and default inline posts. Explicitly selected notes outside a hunk go in the public inline review body. Check them in the TUI or use `sl post inline --pr owner/repo#42 --all` to publish **all** open findings and notes.
+
+Browsing and quitting make no model calls. A number needs a unique GitHub remote, `GH_REPO`, or `--repo owner/repo`. Flags override `SECONDLOOK_BACKEND` and `SECONDLOOK_MODEL`, then saved defaults. Interactive Pi reviews require an explicit model.
 
 ## Choose a model per reviewer
 
@@ -91,13 +99,45 @@ sl models edge-cases --reset   # inherit the default again
 
 `general`, `edge-cases`, `integration`, `verify`, `notes`, and `impact` can each set a backend, model, or thinking level. A one-off `--backend` or `--model` replaces model routing for that run; `--thinking` overrides effort for all roles. Local reports distinguish requested settings from backend-reported values. GitHub comments exclude routing and cost. [Configuration and diagnostics](https://secondlook.nisi.sh/reference/cli/#reviewer-settings)
 
+## Personal preferences
+
+Add a `preferences` array to your existing `~/.config/secondlook/config.json` (or `$XDG_CONFIG_HOME/secondlook/config.json`). This is a synthetic example, not a built-in opinion:
+
+```json
+{
+  "backend": "auto",
+  "preferences": [
+    {
+      "id": "example",
+      "project": "owner/repo",
+      "paths": ["src/**/*.ts", "!src/generated/**"],
+      "instruction": "Flag numeric timeouts without a unit in the variable name."
+    }
+  ]
+}
+```
+
+Use an exact GitHub repository or absolute checkout root. Omit `paths` for the whole project. Each matching preference adds a separate diff-only pass on eligible files with the default runner. Its notes do not change the logic review or score. Codex cannot disable tools, so matching preferences are skipped with a warning when it is the default runner. If a preference pass fails, `sl again` can reuse the scored review on compatible incremental runs. Replaying a sweep runs the full review again. `sl config` lists scopes, `sl findings --all` includes notes. Set `"enabled": false` or use `sl --no-preferences` for one review. `sl show` is a historical snapshot. `sl again` re-evaluates the current config, preserving an explicit opt-out.
+
+## Follow-up reviews
+
+After a normal push, rerun `sl <url>` or `sl again`. For a verified fast-forward on the same PR and base, secondlook rechecks changed files, earlier logic findings, and affected relative JS/TS callers in the diff. Other clean files can stay cached. A force-push, unavailable history, changed base or changed reviewer settings requires a fresh comparison. Use `--fresh` for a complete review, especially for changes connected by dynamic imports, aliases or runtime configuration.
+
+Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The verification progress counts reports before duplicate removal; the final confidence score counts distinct findings.
+
+To evaluate reviewer changes on the same code, see the [first-pass benchmark](bench/README.md). `pnpm bench:review pr28` lists the reference cases offline. Only `--live` calls the configured models.
+
 ## One thorough review, not a fix loop
 
 Use `sl review --sweep` or `/review --sweep` in Pi when you want one consolidated list before editing. Sweep reads the tracked diff afresh, asks all three logic reviewers to check every hunk, and checks blockers for duplicate root causes. One pass can use several model calls. It does not guarantee every bug is found. Unlike `/high-five`, it does not edit or retry.
 
 In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. The comparison distinguishes new and remaining findings from those not reported again; an omitted finding is not proof of a fix.
 
+For a bounded fix loop, run `/high-five [base]` in a trusted Pi session at the repository root. It tests approved JS/TS expression changes in a disposable copy, then applies passing changes locally and re-reviews. It stops within five reviews, never stages or posts, and refuses unsupported test scripts. See the [Pi guide](https://secondlook.nisi.sh/guides/pi-integration/#fix-local-findings-with-high-five) for the exact limits.
+
 ## GitHub Action (no self-hosted runner needed)
+
+This repo’s [opt-in workflow](.github/workflows/secondlook.yml) uses the reviewer from the base commit. After it lands on the base branch, set the `ANTHROPIC_API_KEY` secret and `SECONDLOOK_ENABLED=true` repository variable to enable paid reviews of non-draft, same-repo PRs. It posts inline and fails below 4/5.
 
 Run verified inline PR reviews on standard `ubuntu-latest` runners with one API key secret and `actions/cache` for incremental re-reviews:
 
@@ -119,8 +159,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/cache@v4
         with:
           path: ~/.cache/secondlook

@@ -64,7 +64,8 @@ With `--backend auto` (the default), secondlook checks `pi`, `claude`, `codex`, 
 ```bash
 sl config --backend codex --model gpt-5.4  # optional, saved across runs
 sl config                                  # show saved and effective settings
-sl                                         # browse PRs in an interactive terminal
+sl                                         # review tracked local changes
+sl browse                                  # explicitly browse PRs in a terminal
 sl -C ../another-checkout
 sl -R owner/repo                           # works outside Git
 sl --branch                                # resume or start a branch review
@@ -72,7 +73,7 @@ sl --branch                                # resume or start a branch review
 
 Move with the arrow keys or `j`/`k`. Press Enter to review, or quit with `q` or Esc. Browsing uses `gh` but no model. When using Pi in the TUI, specify a model with `sl config` or `--model`.
 
-Use `sl --branch` to inspect the last compatible branch review or start one against `origin/HEAD`, including tracked uncommitted changes.
+Bare `sl` compares tracked work to the merge base with your current PR base when available, otherwise the Git default. `sl --branch` can resume a saved report. Pass `--base ref` to choose another base.
 
 To pick a specific backend, compare against another base, or run without the TUI:
 

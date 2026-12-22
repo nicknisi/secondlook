@@ -46,6 +46,7 @@
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "test": "vitest run",
+    "bench:review": "node bench/review.mjs",
     "docs:dev": "pnpm --dir docs dev",
     "docs:build": "pnpm --dir docs build",
     "changeset": "changeset",
@@ -53,6 +54,7 @@
     "release": "pnpm typecheck && pnpm build && changeset publish"
   },
   "dependencies": {
+    "@babel/parser": "7.29.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
@@ -81,8 +83,6 @@
     "extensions": [
       "./src/pi.ts"
     ],
-    "prompts": [
-      "./prompts/high-five.md"
-    ]
+    "prompts": []
   }
 }

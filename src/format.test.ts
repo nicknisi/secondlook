@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inlineMarker, toComment, toInlineBody, toText } from './format.js';
+import { inlineMarker, toComment, toInlineBody, toReviewSummary, toText } from './format.js';
 import type { Finding, Result } from './types.js';
 
 const finding = (over: Partial<Finding> = {}): Finding => ({
@@ -42,6 +42,7 @@ describe('toText', () => {
       reportedThinking: 'medium',
       tokens: 200,
       usd: 0.04,
+      breakdown: { input: 10, output: 30, cacheRead: 150, cacheWrite: 10, turns: 2, toolCalls: 3 },
     };
     const report = result({
       sessions: [
@@ -56,7 +57,11 @@ describe('toText', () => {
     expect(text).toContain('model-alias (requested)');
     expect(text).toContain('100 tokens · cost n/a');
     expect(text).toContain('$0.08 reported (partial)');
+    expect(text).toContain('20 input · 60 output · 300 cache read · 20 cache write · 4 turns · 6 tool requests');
     expect(toComment(report)).not.toContain('private/');
+    expect(toComment(report)).not.toContain('cache read');
+    const { breakdown: _details, ...legacy } = session;
+    expect(toText(result({ sessions: [session, legacy] }))).not.toContain('cache read');
   });
 
   it('shows a clean review', () => {
@@ -144,6 +149,26 @@ describe('toText', () => {
 });
 
 describe('toComment', () => {
+  it('keeps personal notes and configuration local without hiding repository notes', () => {
+    const note = finding({ type: 'style', preference: 'private-id', title: 'Private suggestion' });
+    const report = result({
+      sources: ['AGENTS.md'],
+      preferences: [{ id: 'private-id', paths: ['private-path'], hash: 'private-hash', error: 'private-error' }],
+      findings: [note, finding({ type: 'style', title: 'Public suggestion' })],
+      dropped: [{ finding: note, reason: 'private-reason' }],
+    });
+    for (const verbose of [false, true]) {
+      for (const body of [
+        toComment(report, { verbose }),
+        toReviewSummary(report, 0, 0, report.findings, { verbose }),
+      ]) {
+        expect(body).not.toMatch(/private/i);
+        expect(body).toContain('Public suggestion');
+      }
+    }
+    expect(toText(report)).toContain('Private suggestion');
+  });
+
   it('gives score readers the score and the commit', () => {
     const body = toComment(
       result({ score: 4, findings: [finding({ priority: 'P2' }), finding({ priority: 'P2', line: 30 })] }),
@@ -255,6 +280,19 @@ describe('toComment', () => {
     expect(toText(report)).toContain('1 duplicate report combined');
     expect(toText(report)).not.toContain('Other wording');
     expect(toText(report, { verbose: true })).toContain('Other wording');
+  });
+
+  it('bounds the public guidance footer even for thousands of ignored files', () => {
+    const sample = result({
+      sources: ['AGENTS.md'],
+      ignored: Array.from({ length: 8000 }, (_, i) => 'generated/long/path/file-' + i + '.ts'),
+    });
+    expect(toText(sample, { width: 0 })).toContain('file-7999.ts');
+    for (const body of [toComment(sample), toReviewSummary(sample, 0, 0, [])]) {
+      expect(body.length).toBeLessThan(8000);
+      expect(body).toContain('8000 ignored');
+      expect(body).toContain('AGENTS.md');
+    }
   });
 
   it('lists failed sessions and what was set aside', () => {

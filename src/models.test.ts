@@ -19,6 +19,14 @@ afterEach(async () => {
 });
 
 describe('reviewer configuration', () => {
+  it('preserves project preferences on model edits and rejects misspelled scopes', async () => {
+    const pref = { id: 'fixture', project: 'one/repo', instruction: 'Example', paths: ['lib/**', '!lib/generated/**'] };
+    await writeFile(path, JSON.stringify({ backend: 'pi', preferences: [pref] }));
+    await configCmd(['--model', 'fixture/model'], path);
+    expect((await readDefaults(path)).preferences).toEqual([pref]);
+    await writeFile(path, JSON.stringify({ backend: 'pi', preferences: [{ ...pref, path: 'other/**' }] }));
+    await expect(readDefaults(path)).rejects.toThrow('each preference');
+  });
   it('keeps auto by default, preserves assignments on config edits, and supports reset', async () => {
     expect(await readDefaults(path)).toEqual({ backend: 'auto' });
     await configCmd(['--backend', 'pi', '--model', 'gateway/general'], path);

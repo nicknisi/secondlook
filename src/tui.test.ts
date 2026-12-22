@@ -216,6 +216,24 @@ describe('runTui', () => {
     return { keys: (...keys: string[]) => keys.forEach(send), frame: () => frame, copy, open, save, done };
   }
 
+  it('shows untracked paths from saved scope on resume and re-review', async () => {
+    const state = sampleState();
+    state.result.scope = {
+      kind: 'local',
+      label: state.target.label,
+      base: state.target.base,
+      baseRef: 'main',
+      untracked: 2,
+    };
+    const ui = workflow(state);
+    expect(ui.frame()).toContain('2 untracked skipped');
+    ui.keys('r');
+    await flush();
+    expect(ui.frame()).toContain('2 untracked skipped');
+    ui.keys('q');
+    await ui.done;
+  });
+
   it('shows changes from the previous review without losing spaces in the inspector', async () => {
     const state = sampleState();
     state.result.delta = { previousScore: 2, added: ['abc'], remaining: 1, notReported: ['old'] };

@@ -11,8 +11,8 @@ inputs:
     description: The pull request number, for events that do not carry one
     default: ${{ github.event.pull_request.number }}
   base:
-    description: What the pull request is compared against
-    default: ${{ github.event.pull_request.base.sha }}
+    description: Pin the current PR base tip by SHA or local ref. PR reviews default to the live base; CodeRabbit needs no base.
+    default: ''
   backend:
     description: Model backend (auto, pi, claude, codex, anthropic, or openai). Empty auto-detects installed CLIs then ANTHROPIC_API_KEY / OPENAI_API_KEY
     default: ''
@@ -41,8 +41,8 @@ inputs:
     description: What the pull request is meant to do (sets reviewer scope, and adds Alignment when impact is model). Defaults to the pull request title and description
     default: ''
   command:
-    description: How to start secondlook. Point it at an installed copy to skip npx
-    default: npx --yes @nicknisi/secondlook@latest
+    description: Installs latest outside the checkout by default. Use only a trusted absolute executable, installed secondlook, or node with one trusted absolute script path.
+    default: ''
   state-dir:
     description: Where results are kept between runs, so a new push reviews only what moved. Needs a runner that keeps its disk
     default: ''
@@ -57,6 +57,8 @@ runs:
         POST: ${{ inputs.post }}
         PR: ${{ inputs.pr }}
         BASE: ${{ inputs.base }}
+        EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
         BACKEND: ${{ inputs.backend }}
         MODEL: ${{ inputs.model }}
         THINKING: ${{ inputs.thinking }}

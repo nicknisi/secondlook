@@ -8,6 +8,7 @@ const CHECK = 'CodeRabbit';
 /** One call for everything the score rests on: the open threads, and whether the bot finished reviewing the head commit. */
 export const THREADS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequest(number: $number) {
       headRefOid
       reviewThreads(first: 100) {

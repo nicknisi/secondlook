@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { OVERLAP } from './duplicates.js';
-import { counts } from './score.js';
-import type { Finding, Impact, Result } from './types.js';
+import { OVERLAP, VERIFIED_DUPLICATE } from './duplicates.js';
+import { counts, priorityCounts } from './score.js';
+import type { Finding, Impact, Result, Usage } from './types.js';
 
 const RANK = { P0: 0, P1: 1, P2: 2 } as const;
 
@@ -21,6 +21,8 @@ export function findingDetail(finding: Finding): string {
   return fix ? `${finding.why} Fix: ${fix}`.trim() : finding.why;
 }
 
+export const REJECTED = 'verifier rejected: ';
+export const NOT_REPORTED = 'not reported again after the change moved';
 const NOTES = 'on syntax and style, not counted in the score';
 
 export interface TextOptions {
@@ -139,8 +141,10 @@ function reason(result: Result): string {
   const findings = result.findings.filter(counts);
   const blocking = findings.filter((finding) => finding.priority !== 'P2').length;
   const incomplete = coverage.failed.length > 0 || coverage.reviewed + coverage.cached < coverage.files;
-  if (blocking > 0)
-    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : ''}`;
+  if (blocking > 0) {
+    const next = result.score === 2 && !incomplete ? '; 3/5 needs no P0 and at most one P1' : '';
+    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : next}`;
+  }
   if (incomplete) return 'capped at 3: the review is incomplete';
   return findings.length >= 2 ? `nothing blocking, ${findings.length} smaller findings` : 'nothing blocking';
 }
@@ -154,28 +158,85 @@ function covered(result: Result): string {
 export function deltaLine(result: Result): string | undefined {
   const delta = result.delta;
   if (!delta) return undefined;
-  return `${delta.previousScore}/5 → ${result.score}/5 · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
+  const before = delta.previousCounts;
+  const after = priorityCounts(result.findings);
+  const difference =
+    before && delta.previousScore === result.score
+      ? (['P0', 'P1', 'P2'] as const)
+          .filter((p) => before[p] !== after[p])
+          .map((p) => ` · ${p} ${before[p]}→${after[p]}`)
+          .join('')
+      : '';
+  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
 }
 
 /** Keep runner names and costs local, not in posted review comments. */
 export function reviewerLines(result: Result): string[] {
   if (!Array.isArray(result.sessions)) return [];
-  const totals = new Map<string, { runs: number; tokens: number | undefined; usd: number | undefined }>();
+  const totals = new Map<
+    string,
+    { runs: number; tokens: number | undefined; usd: number | undefined; details: Usage['breakdown'] }
+  >();
   for (const s of result.sessions) {
     if (!s || typeof s.lens !== 'string' || typeof s.backend !== 'string') continue;
     const model = s.reportedModel || (s.model ? s.model + ' (requested)' : 'backend default');
     const thinking = s.reportedThinking || (s.thinking ? s.thinking + ' (requested)' : 'unknown');
     const label = oneLine(`${s.lens} · ${s.backend} · ${model} · ${thinking}${s.failed ? ' · failed' : ''}`);
-    const row = totals.get(label) ?? { runs: 0, tokens: 0, usd: 0 };
+    const row = totals.get(label) ?? {
+      runs: 0,
+      tokens: 0,
+      usd: 0,
+      details: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, toolCalls: 0 },
+    };
+    // Never mix a partial breakdown with totals for the entire reviewer group.
+    if (row.details && s.breakdown) {
+      for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'toolCalls'] as const) {
+        const value = s.breakdown[field];
+        if (!Number.isSafeInteger(value) || value < 0) {
+          row.details = undefined;
+          break;
+        }
+        row.details[field] += value;
+      }
+    } else row.details = undefined;
     row.runs++;
     row.tokens = row.tokens !== undefined && typeof s.tokens === 'number' ? row.tokens + s.tokens : undefined;
     row.usd = row.usd !== undefined && typeof s.usd === 'number' ? row.usd + s.usd : undefined;
     totals.set(label, row);
   }
-  return [...totals].map(
-    ([label, { runs, tokens, usd }]) =>
-      `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`,
+  return [...totals].flatMap(([label, { runs, tokens, usd, details }]) => {
+    const summary = `${label}${runs > 1 ? ' ×' + runs : ''} · ${tokens === undefined ? 'tokens n/a' : tokens + ' tokens'} · ${usd === undefined ? 'cost n/a' : '$' + usd.toFixed(4)}`;
+    if (!details) return [summary];
+    return [
+      summary,
+      `  ${details.input} input · ${details.output} output · ${details.cacheRead} cache read · ${details.cacheWrite} cache write · ${plural(details.turns, 'turn')} · ${plural(details.toolCalls, 'tool request')}`,
+    ];
+  });
+}
+
+export function scopeLine(result: Result): string {
+  const s = result.scope;
+  if (!s) return '';
+  const target = s.kind === 'pr' ? 'Pushed PR ' + s.label : 'Local ' + s.label + (s.pr ? ' (' + s.pr + ')' : '');
+  return oneLine(
+    `${target} vs ${short(s.baseRef)} (merge base ${short(s.base)})${s.fallback ? ' · ' + s.fallback : ''}`,
   );
+}
+
+export function ruleLine(result: Result): string {
+  const named = result.appliedRules?.length
+    ? ' · ' + [...new Set(result.appliedRules.flatMap((r) => r.ids.map(oneLine)))].join(', ')
+    : '';
+  const limited = result.files.some((file) => file.guidanceTruncated)
+    ? ' · base guidance truncated (check the full base files)'
+    : '';
+  const skipped = result.ignored?.length ? ' · ignored: ' + result.ignored.map(oneLine).join(', ') : '';
+  const preferences = result.preferencesDisabled
+    ? 'off'
+    : result.preferences
+        ?.map((p) => `${oneLine(p.id)}: ${p.error ? 'skipped: ' + oneLine(p.error) : p.paths.map(oneLine).join(', ')}`)
+        .join('; ');
+  return `rules from: ${result.sources.map(oneLine).join(', ') || 'built-in checks only'}${named}${limited}${skipped}${preferences ? ' · preferences: ' + preferences : ''}`;
 }
 
 /** A Result as plain (or ANSI-colored) text, for a terminal. */
@@ -198,6 +259,14 @@ export function toText(result: Result, options: TextOptions = {}): string {
     '',
   );
 
+  if (result.scope) {
+    lines.push(...wrap(scopeLine(result), width, '', '  '));
+    if (result.scope.untracked)
+      lines.push(
+        `not reviewed: ${plural(result.scope.untracked, 'new path')} git does not track yet (git add to include)`,
+      );
+    lines.push('');
+  }
   const delta = deltaLine(result);
   if (delta) {
     lines.push(delta);
@@ -236,7 +305,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
     const hint = verbose ? '' : ' (--verbose for details)';
     lines.push('', style(color, ANSI.dim, `  ${plural(notes.length, 'note')} ${NOTES}${hint}`));
     for (const note of notes) {
-      const kind = oneLine(note.type ?? '').padEnd(6);
+      const kind = oneLine(note.preference ? 'preference:' + note.preference : (note.type ?? '')).padEnd(6);
       lines.push(`  ${style(color, ANSI.cyan, kind)}  ${oneLine(note.path)}:${note.line}  ${oneLine(note.title)}`);
       if (verbose) {
         const why = oneLine(findingDetail(note));
@@ -253,9 +322,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   for (const { finding, reason: why } of result.dropped) {
     if (
       !verbose &&
-      (why === OVERLAP ||
-        why === 'duplicate finding at the same line' ||
-        why.startsWith('verifier confirmed the same root cause'))
+      (why === OVERLAP || why === 'duplicate finding at the same line' || why.startsWith(VERIFIED_DUPLICATE))
     ) {
       duplicates++;
       continue;
@@ -270,12 +337,8 @@ export function toText(result: Result, options: TextOptions = {}): string {
     );
   }
   if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
-  if (result.sources.length > 0) {
-    lines.push(
-      ...wrap(`rules from: ${result.sources.map(oneLine).join(', ')}`, width, '', '  ').map((line) =>
-        style(color, ANSI.dim, line),
-      ),
-    );
+  if (result.scope || result.sources.length > 0) {
+    lines.push(...wrap(ruleLine(result), width, '', '  ').map((line) => style(color, ANSI.dim, line)));
   }
   for (const line of reviewerLines(result))
     lines.push(...wrap(line, width, '  ', '    ').map((row) => style(color, ANSI.dim, row)));
@@ -289,6 +352,16 @@ export function toText(result: Result, options: TextOptions = {}): string {
         `${plural(runs, 'session')}  ${Math.round(ms / 1000)}s${usd > 0 ? `  $${usd.toFixed(2)}${partial ? ' reported (partial)' : ''}` : ''}`,
       ),
     );
+  }
+  if (result.scope) {
+    const next = result.coverage.failed.length
+      ? 'Retry with sl again --fresh to finish the review.'
+      : !result.coverage.files
+        ? 'Check the ignore rules before relying on this score.'
+        : result.findings.length
+          ? 'Use sl findings --all to inspect findings or sl again to re-review.'
+          : 'No findings. Run sl again after changes.';
+    lines.push('Next: ' + next);
   }
   return lines.join('\n');
 }
@@ -403,7 +476,19 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
       `<details><summary>${plural(result.dropped.length, 'finding')} set aside</summary>\n\n${items.join('\n')}\n\n</details>`,
     );
   }
-  if (result.sources.length > 0) parts.push(`<sub>Rules from: ${result.sources.map(cell).join(', ')}</sub>`);
+  if (result.scope) parts.push(`<sub>${cell(scopeLine(result))}</sub>`);
+  if (result.sources.length > 0 || result.scope) {
+    // User configuration and private preference identifiers are not part of a published summary.
+    const { preferences: _preferences, preferencesDisabled: _disabled, ...publicResult } = result;
+    const rules = cell(capital(ruleLine(publicResult)));
+    const sources = result.sources
+      .slice(0, 5)
+      .map((p) => cell(p.slice(0, 80)))
+      .join(', ');
+    parts.push(
+      `<sub>${rules.length <= 4096 ? rules : `Rules from: ${sources || 'built-in checks'} · ${result.ignored?.length ?? 0} ignored paths · full list in local report`}</sub>`,
+    );
+  }
   return parts;
 }
 
@@ -414,12 +499,17 @@ function commentFooter(result: Result, notes: readonly Finding[]): string[] {
  */
 export function toComment(result: Result, options: CommentOptions = {}): string {
   const verbose = options.verbose ?? false;
-  const parts = commentHeaderAndImpact(result);
-  const counted = result.findings.filter(counts);
-  const notes = result.findings.filter((finding) => !counts(finding));
+  const findings = result.findings.filter((finding) => finding.preference === undefined);
+  const dropped = result.dropped.filter(
+    ({ finding, reason }) =>
+      finding.preference === undefined && reason !== NOT_REPORTED && !reason.startsWith(REJECTED),
+  );
+  const parts = commentHeaderAndImpact({ ...result, findings });
+  const counted = findings.filter(counts);
+  const notes = findings.filter((finding) => !counts(finding));
   if (counted.length === 0) parts.push('No findings.');
   else parts.push(findingsTable(counted, verbose));
-  parts.push(...commentFooter(result, notes));
+  parts.push(...commentFooter({ ...result, dropped }, notes));
   return parts.join('\n\n');
 }
 
@@ -432,7 +522,7 @@ export function toReviewSummary(
   inlinePosted: number,
   skippedDuplicates: number,
   fallback: readonly Finding[],
-  options: CommentOptions = {},
+  options: CommentOptions & { includePreferences?: boolean } = {},
 ): string {
   const verbose = options.verbose ?? false;
   const parts = commentHeaderAndImpact(result);
@@ -440,10 +530,14 @@ export function toReviewSummary(
   if (inlinePosted > 0) notes.push(`Posted ${plural(inlinePosted, 'inline comment')}.`);
   if (skippedDuplicates > 0) notes.push(`Skipped ${plural(skippedDuplicates, 'already-open thread')}.`);
   if (notes.length > 0) parts.push(notes.join(' '));
-  const fallbackCounted = fallback.filter(counts);
-  const fallbackNotes = fallback.filter((finding) => !counts(finding));
+  const visible = options.includePreferences
+    ? fallback
+    : fallback.filter((finding) => finding.preference === undefined);
+  const fallbackCounted = visible.filter(counts);
+  const fallbackNotes = visible.filter((finding) => !counts(finding));
   if (fallbackCounted.length > 0) parts.push(findingsTable(fallbackCounted, verbose));
   else if (inlinePosted === 0 && skippedDuplicates === 0 && fallbackNotes.length === 0) parts.push('No findings.');
-  parts.push(...commentFooter(result, fallbackNotes));
+  // An inline selection is not approval to publish other, discarded reports.
+  parts.push(...commentFooter({ ...result, dropped: [] }, fallbackNotes));
   return parts.join('\n\n');
 }

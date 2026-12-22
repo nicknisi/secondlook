@@ -26,6 +26,8 @@ Only `logic` findings that survive anchoring and the second-look verification pa
 
 ### Incomplete review cap
 
+These scores are bands, not a progress bar. Reducing twelve P1s to eight still leaves the score at 2/5. When the score stays in the same band, the local comparison shows changes in how many P0, P1 and P2 issues were reported. A report disappearing does not prove that the bug was fixed.
+
 If any review or verification session throws, returns invalid JSON, or leaves a changed file unreviewed (`coverage.failed.length > 0` or `reviewed + cached < files`), the score is capped at **3**. An incomplete run can never look like a clean 4 or 5.
 
 ## Impact level
