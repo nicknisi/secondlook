@@ -62,7 +62,7 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `sweep` | `boolean` | `false` | Thorough, uncached single pass with built-in logic lenses. Incompatible with `quick` or custom lenses. |
 | `quick` | `boolean` | `false` | Run only `general` for logic instead of `general`, `edge-cases`, and `integration`. Notes and blocker verification are unchanged. |
 | `types` | `readonly FindingType[]` | `['logic']` | Built-in finding types (`'logic'`, `'syntax'`, `'style'`). Ignored when `lenses` is supplied. |
-| `prior` | `Result` | none | Previous `Result` for incremental re-review. |
+| `prior` | `Result` | none | Previous `Result`. Its findings are checked by name, and only lines edited since can add new ones. |
 | `impact` | `'signals' \| 'model'` | none | Optional impact level calculation. |
 | `context` | `string` | none | Stated intent and scope passed inside `<description>` to review, second-look, and impact Alignment prompts. |
 | `skipRules` | `readonly string[]` | `[]` | `.greptile/` rule IDs to omit from prompts. |
@@ -85,11 +85,12 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `head` | `string` | Head commit SHA from `Input.head` (or PR head SHA for threads). |
 | `score` | `1 \| 2 \| 3 \| 4 \| 5` | Deterministic confidence score. |
 | `findings` | `Finding[]` | Kept findings (counted `logic` findings plus any requested `syntax`/`style` notes). |
-| `dropped` | `{ finding: Finding; reason: string }[]` | Findings omitted from the score (out of range, duplicates or likely overlaps, prior findings not reported again). |
-| `sweep` | `true` (optional) | Marks a sweep; never used to seed incremental reviews. |
-| `delta` | optional | CLI comparison with the previous complete saved review: previous score, added IDs, remaining count and findings not reported again. |
+| `dropped` | `{ finding: Finding; reason: string }[]` | Findings omitted from the score (out of range, duplicates or likely overlaps, earlier findings that are fixed, reports on code already reviewed). |
+| `sweep` | `true` (optional) | Marks a sweep. |
+| `delta` | optional | CLI comparison with the previous complete saved review: previous score, added IDs, remaining count and earlier findings no longer open. |
 | `coverage` | `Coverage` | `{ files, reviewed, cached, failed }`. |
-| `files` | `{ path: string; hash: string }[]` | Per-file cache keys for incremental re-review. |
+| `files` | `{ path: string; lines: string }[]` | What was reviewed in each file, as a hash for every added or removed line. |
+| `setup` | optional | How the review was set up. A `prior` with a different setup is not reused. |
 | `tools` | `Tool[]` | Tools the review sessions had access to. |
 | `impact` | `Impact \| undefined` | Present when `Input.impact` was requested. |
 | `origin` | `string \| undefined` | Set when findings came from an external source such as CodeRabbit threads. |

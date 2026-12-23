@@ -21,6 +21,8 @@ export interface ChangedFile {
 
 const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 const MODE = /^(old|new|new file|deleted file) mode /;
+/** Characters of a line's hash kept in a saved review. */
+const KEY = 8;
 
 /** `a/src/x.ts` -> `src/x.ts`; `/dev/null` -> undefined. */
 function sidePath(value: string): string | undefined {
@@ -136,18 +138,20 @@ export interface DiffSnippetLine {
 
 const normalizeCodeLine = (text: string): string => text.trim().replace(/\s+/g, ' ');
 
-/**
- * Extract a line-number-independent code anchor for `targetLine` inside `file`.
- * Survives line shifts above the hunk and LLM title rewording so finding identity stays stable across re-runs.
- */
-export function lineAnchor(file: ChangedFile, targetLine: number): string {
-  if (file.hunks.length === 0) return `file:${file.hash}`;
+interface AnchorRow {
+  oldLine?: number;
+  newLine?: number;
+  kind: 'add' | 'del' | 'ctx';
+  norm: string;
+  hunkIndex: number;
+}
+
+function anchorRows(file: ChangedFile): AnchorRow[] {
   let oldLine = 0;
   let newLine = 0;
   let inHunk = false;
   let hunkIndex = -1;
-  const rows: { oldLine?: number; newLine?: number; kind: 'add' | 'del' | 'ctx'; norm: string; hunkIndex: number }[] =
-    [];
+  const rows: AnchorRow[] = [];
   for (const raw of file.text.split('\n')) {
     if (raw.startsWith('diff --git ')) {
       inHunk = false;
@@ -162,50 +166,47 @@ export function lineAnchor(file: ChangedFile, targetLine: number): string {
       continue;
     }
     if (!inHunk) continue;
-    if (raw.startsWith('+')) {
-      rows.push({ newLine: newLine++, kind: 'add', norm: normalizeCodeLine(raw.slice(1)), hunkIndex });
-    } else if (raw.startsWith('-')) {
-      rows.push({ oldLine: oldLine++, kind: 'del', norm: normalizeCodeLine(raw.slice(1)), hunkIndex });
-    } else if (raw.startsWith(' ')) {
-      rows.push({
-        oldLine: oldLine++,
-        newLine: newLine++,
-        kind: 'ctx',
-        norm: normalizeCodeLine(raw.slice(1)),
-        hunkIndex,
-      });
-    }
+    const norm = normalizeCodeLine(raw.slice(1));
+    if (raw.startsWith('+')) rows.push({ newLine: newLine++, kind: 'add', norm, hunkIndex });
+    else if (raw.startsWith('-')) rows.push({ oldLine: oldLine++, kind: 'del', norm, hunkIndex });
+    else if (raw.startsWith(' ')) rows.push({ oldLine: oldLine++, newLine: newLine++, kind: 'ctx', norm, hunkIndex });
   }
-  const hitIndex = rows.findIndex((row) => (file.deleted ? row.oldLine === targetLine : row.newLine === targetLine));
-  if (hitIndex !== -1) {
-    const hit = rows[hitIndex]!;
-    let base = hit.norm;
-    if (base.length < 12) {
-      // Short/boilerplate lines like `}` or `return a;` include their nearest preceding non-empty line in the hunk.
-      for (let i = hitIndex - 1; i >= 0 && rows[i]?.hunkIndex === hit.hunkIndex; i--) {
-        if (rows[i]!.norm) {
-          base = `${rows[i]!.norm}\n${base}`;
-          break;
-        }
-      }
-    }
-    // Disambiguate repeated identical lines within the same file by occurrence order.
-    let occurrence = 0;
-    for (let i = 0; i < hitIndex; i++) {
-      const prev = rows[i]!;
-      let prevBase = prev.norm;
-      if (prevBase.length < 12) {
-        for (let j = i - 1; j >= 0 && rows[j]?.hunkIndex === prev.hunkIndex; j--) {
-          if (rows[j]!.norm) {
-            prevBase = `${rows[j]!.norm}\n${prevBase}`;
-            break;
-          }
-        }
-      }
-      if (prevBase === base) occurrence += 1;
-    }
-    return `line:${base}#${occurrence}`;
-  }
+  return rows;
+}
+
+/** What a row says. Short lines like `}` or `return a;` include their nearest preceding non-empty line in the hunk. */
+function rowText(rows: readonly AnchorRow[], index: number): string {
+  const { norm, hunkIndex } = rows[index]!;
+  if (norm.length >= 12) return norm;
+  for (let i = index - 1; i >= 0 && rows[i]!.hunkIndex === hunkIndex; i--)
+    if (rows[i]!.norm) return `${rows[i]!.norm}\n${norm}`;
+  return norm;
+}
+
+/** The anchor of every line a finding can name inside a hunk, in one pass. */
+export function anchorLines(file: ChangedFile): [anchor: string, line: number][] {
+  if (file.hunks.length === 0) return [[`file:${file.hash}`, 1]];
+  const rows = anchorRows(file);
+  // Identical lines in one file are told apart by the order they come in.
+  const seen = new Map<string, number>();
+  return rows.flatMap((row, index): [string, number][] => {
+    const text = rowText(rows, index);
+    const occurrence = seen.get(text) ?? 0;
+    seen.set(text, occurrence + 1);
+    const line = file.deleted ? row.oldLine : row.newLine;
+    return line === undefined ? [] : [[`line:${text}#${occurrence}`, line]];
+  });
+}
+
+/**
+ * Extract a line-number-independent code anchor for `targetLine` inside `file`.
+ * Survives line shifts above the hunk and LLM title rewording so finding identity stays stable across re-runs.
+ */
+export function lineAnchor(file: ChangedFile, targetLine: number): string {
+  if (file.hunks.length === 0) return `file:${file.hash}`;
+  const hit = anchorLines(file).find(([, line]) => line === targetLine);
+  if (hit) return hit[0];
+  const rows = anchorRows(file);
   // Outside the hunk (within anchor slack): tie to the nearest hunk's changed lines + relative offset from hunk start.
   let bestIndex = 0;
   let bestDist = Infinity;
@@ -273,4 +274,88 @@ export function diffSnippet(file: ChangedFile, targetLine: number, radius = 4): 
   const start = Math.max(0, pivot - radius);
   const end = Math.min(rows.length, pivot + radius + 1);
   return rows.slice(start, end);
+}
+
+/** One added or removed line: a short hash of what it says, and where it sits on the side a finding names. */
+function changedRows(file: ChangedFile): { key: string; at: number }[] {
+  const keyOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, KEY);
+  if (file.hunks.length === 0) return [{ key: keyOf(file.hash), at: 1 }];
+  const rows: { key: string; at: number }[] = [];
+  let oldLine = 0;
+  let newLine = 0;
+  let inHunk = false;
+  for (const raw of file.text.split('\n')) {
+    const match = HUNK.exec(raw);
+    if (match) {
+      oldLine = Number(match[1]);
+      newLine = Number(match[2]);
+      inHunk = true;
+    } else if (!inHunk) {
+      if (MODE.test(raw)) rows.push({ key: keyOf(raw), at: file.hunks[0]!.start });
+    } else if (raw.startsWith('+')) rows.push({ key: keyOf(raw), at: newLine++ });
+    else if (raw.startsWith('-')) {
+      rows.push({ key: keyOf(raw), at: file.deleted ? oldLine : newLine });
+      oldLine++;
+    } else if (raw.startsWith(' ')) {
+      oldLine++;
+      newLine++;
+    }
+  }
+  return rows;
+}
+
+/** What a review read in a file, to save with its result: one short hash for each added or removed line, in order. */
+export const reviewedLines = (file: ChangedFile): string =>
+  changedRows(file)
+    .map((row) => row.key)
+    .join('');
+
+/**
+ * The lines edited since a review that read `before` (from `reviewedLines`), or every changed line without one.
+ * It compares what the lines say, not where they are, so a rebase, an amended commit or a moved base edits nothing.
+ */
+export function editedLines(file: ChangedFile, before: string | undefined): number[] {
+  const rows = changedRows(file);
+  if (before === undefined) return [...new Set(rows.map((row) => row.at))];
+  const old = before.match(new RegExp(`.{${KEY}}`, 'g')) ?? [];
+  let head = 0;
+  while (head < old.length && head < rows.length && old[head] === rows[head]!.key) head++;
+  let tail = 0;
+  const most = Math.min(old.length, rows.length) - head;
+  while (tail < most && old.at(-1 - tail) === rows.at(-1 - tail)!.key) tail++;
+  const a = old.slice(head, old.length - tail);
+  const b = rows.slice(head, rows.length - tail);
+  const edited = new Set<number>();
+  // A line taken back out leaves nothing to point at, so its neighbors stand in for it.
+  const gap = (index: number) => {
+    for (const row of [rows[index - 1], rows[index]]) if (row) edited.add(row.at);
+  };
+  // shortcut: a rewrite this large counts as all new, use Myers' diff if one is ever common.
+  if (a.length * b.length > 4_000_000) {
+    for (const row of b) edited.add(row.at);
+    return [...edited];
+  }
+  const width = b.length + 1;
+  // common[i * width + j]: the longest run of lines a[i..] and b[j..] share, in order.
+  const common = new Uint32Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      common[i * width + j] =
+        a[i] === b[j]!.key
+          ? common[(i + 1) * width + j + 1]! + 1
+          : Math.max(common[(i + 1) * width + j]!, common[i * width + j + 1]!);
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]!.key) {
+      i++;
+      j++;
+    } else if (j < b.length && (i === a.length || common[i * width + j + 1]! >= common[(i + 1) * width + j]!)) {
+      edited.add(b[j++]!.at);
+    } else {
+      gap(head + j);
+      i++;
+    }
+  }
+  return [...edited];
 }

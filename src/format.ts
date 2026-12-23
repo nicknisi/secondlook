@@ -22,7 +22,8 @@ export function findingDetail(finding: Finding): string {
 }
 
 export const REJECTED = 'verifier rejected: ';
-export const NOT_REPORTED = 'not reported again after the change moved';
+export const RESOLVED = 'fixed since the last review: ';
+export const LATE = 'in code the last review already covered';
 const NOTES = 'on syntax and style, not counted in the score';
 
 export interface TextOptions {
@@ -142,11 +143,10 @@ function reason(result: Result): string {
   const blocking = findings.filter((finding) => finding.priority !== 'P2').length;
   const incomplete = coverage.failed.length > 0 || coverage.reviewed + coverage.cached < coverage.files;
   if (blocking > 0) {
-    const next = result.score === 2 && !incomplete ? '; 3/5 needs no P0 and at most one P1' : '';
-    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : next}`;
+    return `${plural(blocking, 'blocking finding')}${incomplete ? ', and the review is incomplete' : ''}`;
   }
   if (incomplete) return 'capped at 3: the review is incomplete';
-  return findings.length >= 2 ? `nothing blocking, ${findings.length} smaller findings` : 'nothing blocking';
+  return findings.length > 0 ? `nothing blocking, ${plural(findings.length, 'smaller finding')}` : 'nothing blocking';
 }
 
 function covered(result: Result): string {
@@ -167,7 +167,9 @@ export function deltaLine(result: Result): string | undefined {
           .map((p) => ` · ${p} ${before[p]}→${after[p]}`)
           .join('')
       : '';
-  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${delta.added.length} new · ${delta.remaining} remaining · ${delta.notReported.length} not reported again`;
+  const fixed = result.dropped.filter(({ finding, reason: why }) => counts(finding) && why.startsWith(RESOLVED)).length;
+  const missing = Math.max(0, delta.notReported.length - fixed);
+  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${fixed} fixed · ${delta.remaining} remaining · ${delta.added.length} new${missing ? ` · ${missing} not reported again` : ''}`;
 }
 
 /** Keep runner names and costs local, not in posted review comments. */
@@ -270,7 +272,9 @@ export function toText(result: Result, options: TextOptions = {}): string {
   const delta = deltaLine(result);
   if (delta) {
     lines.push(delta);
-    for (const previous of result.delta!.notReported) lines.push(...wrap(oneLine(previous), width, '  - '));
+    // A finding the review checked and found fixed is listed below with what fixed it.
+    if (!result.dropped.some(({ reason: why }) => why.startsWith(RESOLVED)))
+      for (const previous of result.delta!.notReported) lines.push(...wrap(oneLine(previous), width, '  - '));
     lines.push('');
   }
   const counted = ordered(result.findings.filter(counts));
@@ -319,6 +323,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
     lines.push(style(color, ANSI.red, `session "${oneLine(failed.lens)}" failed: ${oneLine(failed.error)}`));
   }
   let duplicates = 0;
+  let late = 0;
   for (const { finding, reason: why } of result.dropped) {
     if (
       !verbose &&
@@ -327,9 +332,14 @@ export function toText(result: Result, options: TextOptions = {}): string {
       duplicates++;
       continue;
     }
+    if (!verbose && why === LATE) {
+      late++;
+      continue;
+    }
+    const fixed = why.startsWith(RESOLVED);
     lines.push(
       ...wrap(
-        `set aside: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(why)})`,
+        `${fixed ? 'fixed' : 'set aside'}: ${oneLine(finding.path)}:${finding.line} ${oneLine(finding.title)} (${oneLine(fixed ? why.slice(RESOLVED.length) : why)})`,
         width,
         '',
         '  ',
@@ -337,6 +347,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
     );
   }
   if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
+  if (late) lines.push(`${plural(late, 'report')} ${LATE}, not scored (--verbose for details)`);
   if (result.scope || result.sources.length > 0) {
     lines.push(...wrap(ruleLine(result), width, '', '  ').map((line) => style(color, ANSI.dim, line)));
   }
@@ -355,7 +366,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   }
   if (result.scope) {
     const next = result.coverage.failed.length
-      ? 'Retry with sl again --fresh to finish the review.'
+      ? 'Run sl again to finish the review.'
       : !result.coverage.files
         ? 'Check the ignore rules before relying on this score.'
         : result.findings.length
@@ -502,7 +513,10 @@ export function toComment(result: Result, options: CommentOptions = {}): string 
   const findings = result.findings.filter((finding) => finding.preference === undefined);
   const dropped = result.dropped.filter(
     ({ finding, reason }) =>
-      finding.preference === undefined && reason !== NOT_REPORTED && !reason.startsWith(REJECTED),
+      finding.preference === undefined &&
+      reason !== LATE &&
+      !reason.startsWith(RESOLVED) &&
+      !reason.startsWith(REJECTED),
   );
   const parts = commentHeaderAndImpact({ ...result, findings });
   const counted = findings.filter(counts);

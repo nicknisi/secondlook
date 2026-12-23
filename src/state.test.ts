@@ -86,7 +86,7 @@ const sampleResult = (findings: Finding[] = [F1, F2, F3]): Result => ({
   findings,
   dropped: [],
   coverage: { files: 1, reviewed: 1, cached: 0, failed: [] },
-  files: [{ path: 'src/a.ts', hash: 'h1' }],
+  files: [{ path: 'src/a.ts', lines: '0123abcd' }],
   tools: ['read'],
   sources: [],
   usage: { ms: 1200, runs: 2, tokens: 100, usd: 0.02 },
@@ -202,7 +202,6 @@ describe('review follow-ups', () => {
     const text = toText(after);
     expect(text).toContain('2/5 → 2/5 · P0 1→0 · P1 12→8');
     expect(text).toContain('8 blocking findings');
-    expect(text).toContain('3/5 needs no P0 and at most one P1');
     expect(after.score).toBe(2);
   });
   it('tracks identities across moves and does not label missing reports as fixes', () => {
@@ -218,6 +217,7 @@ describe('review follow-ups', () => {
       notReported: ['src/a.ts:1 Missing guard'],
     });
     expect(reviewDelta(before, { ...after, sweep: true })).toBeUndefined();
+    expect(reviewDelta({ ...before, sweep: true }, after)).toBeDefined();
     expect(reviewDelta(before, { ...after, coverage: { ...after.coverage, reviewed: 0 } })).toBeUndefined();
     expect(
       reviewDelta({ ...before, coverage: { ...before.coverage, failed: [{ lens: 'general', error: 'down' }] } }, after),

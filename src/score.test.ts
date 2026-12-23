@@ -8,13 +8,16 @@ const of = (...priorities: Priority[]): { priority: Priority }[] => priorities.m
 describe('score', () => {
   it.each([
     [5, []],
-    [5, ['P2']],
-    [4, ['P2', 'P2']],
-    [3, ['P1']],
-    [3, ['P1', 'P2', 'P2']],
-    [2, ['P1', 'P1']],
+    [4, ['P2']],
+    [4, ['P2', 'P2', 'P2']],
+    [4, ['P1']],
+    [4, ['P1', 'P2', 'P2']],
+    [3, ['P1', 'P1']],
+    [2, ['P1', 'P1', 'P1']],
+    [1, ['P1', 'P1', 'P1', 'P1']],
+    [1, ['P1', 'P1', 'P1', 'P1', 'P1', 'P1']],
     [2, ['P0']],
-    [1, ['P0', 'P0']],
+    [1, ['P0', 'P1']],
   ] as const)('gives %i for %j', (expected, priorities) => {
     expect(score(of(...priorities), full)).toBe(expected);
   });

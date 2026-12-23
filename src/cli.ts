@@ -1800,34 +1800,6 @@ function fixOptions(settings: { backend: BackendChoice; model?: string }, thinki
   return { ...settings, ...(thinking ? { thinking } : {}) };
 }
 
-async function reusablePrReview(prior: Result, target: Target, pr: PrTarget, deps: Deps) {
-  const scope = prior.scope;
-  if (
-    scope?.kind !== 'pr' ||
-    scope.pr?.toLowerCase() !== `${pr.repo}#${pr.number}`.toLowerCase() ||
-    scope.base !== target.base ||
-    scope.baseTip !== target.baseTip ||
-    (target.baseName !== undefined && scope.baseRef !== target.baseName)
-  )
-    return false;
-  if (prior.head === target.head) return true;
-  const coverage = prior.coverage;
-  if (
-    !COMMIT_SHA.test(prior.head) ||
-    !coverage?.files ||
-    coverage.failed.length ||
-    coverage.reviewed + coverage.cached !== coverage.files
-  )
-    return false;
-  // Never transfer cache entries across force-pushes, missing history or unverified ancestry.
-  try {
-    await deps.git(['merge-base', '--is-ancestor', prior.head, target.head], target.gitDir);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** `secondlook` / `secondlook review`: dashboard, stateful TUI, or direct CLI output. */
 async function reviewCmd(
   argv: readonly string[],
@@ -2153,9 +2125,9 @@ async function reviewCmd(
       const savedMatchesSession =
         saved &&
         matchesSettings(saved) &&
+        // A new --context asks for another look. An edited pull request description does not.
+        (values.context === undefined || saved.options?.context === context) &&
         Boolean(saved.result.scope?.automatic) === Boolean(automatic) &&
-        saved.options?.context === context &&
-        saved.target.base === target.base &&
         sameAssociation(saved.target.pr, linked);
       // Raw --state files have no surrounding ReviewState to identify the repo or runner.
       const secondlookCacheKey =
@@ -2164,14 +2136,13 @@ async function reviewCmd(
           : diffHashOf(
               JSON.stringify([
                 // Actions use a disposable worktree per run, not a stable checkout path.
-                pushed
-                  ? [prStateKey(pushed.repo, pushed.number), target.base, target.baseTip]
-                  : [target.cwd, target.base, linked],
+                // The base and description are left out: the engine compares the changed lines themselves.
+                pushed ? prStateKey(pushed.repo, pushed.number) : [target.cwd, linked],
                 settings,
                 routes,
                 endpointHash,
                 fallback.thinking,
-                context,
+                values.context,
               ]),
             );
       let prior: Result | undefined;
@@ -2186,7 +2157,6 @@ async function reviewCmd(
         } else if (savedMatchesSession) {
           prior = saved?.result;
         }
-        if (prior && pushed && !(await reusablePrReview(prior, target, pushed, deps))) prior = undefined;
       }
       const result = await review(
         {
@@ -2230,9 +2200,8 @@ async function reviewCmd(
         sameAssociation(history?.target.pr, linked) && (historyId === id || history?.result.scope?.automatic)
           ? history
           : undefined;
-      // Fresh runs and sweeps may still have local triage. Reconcile IDs only after all model calls.
-      if (previous && (!prior || prior.sweep) && explicitState === undefined)
-        reconcileFindingIds(result.findings, previous.result.findings);
+      // A review that started over may still have local triage. Reconcile IDs only after all model calls.
+      if (previous && explicitState === undefined) reconcileFindingIds(result.findings, previous.result.findings);
       let moved: string | undefined;
       if (await target.checkMoved?.()) {
         moved = id.pr

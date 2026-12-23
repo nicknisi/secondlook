@@ -121,7 +121,12 @@ Use an exact GitHub repository or absolute checkout root. Omit `paths` for the w
 
 ## Follow-up reviews
 
-After a normal push, rerun `sl <url>` or `sl again`. For a verified fast-forward on the same PR and base, secondlook rechecks changed files, earlier logic findings, and affected relative JS/TS callers in the diff. Other clean files can stay cached. A force-push, unavailable history, changed base or changed reviewer settings requires a fresh comparison. Use `--fresh` for a complete review, especially for changes connected by dynamic imports, aliases or runtime configuration.
+Fix what you agree with, then rerun `sl`, `sl <url>` or `sl again`. A second review does not start the search over:
+
+- **It checks every earlier finding by name** and says what fixed it, or what is still missing.
+- **It reviews only the lines you edited since.** A new finding has to point at one of those edits, or name the edit that caused it. Anything else it notices in code it already reviewed is set aside and does not change the score, unless it is a confirmed P0.
+
+So the score goes up as you fix things, and only a bug in a fix can bring it back down. Edits are found by comparing the changed lines themselves, so a rebase, an amended commit, a moved base branch or a new pull request description costs nothing. Changing the reviewers, their models or `--context` starts a full review, and so does `--fresh`.
 
 Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The verification progress counts reports before duplicate removal; the final confidence score counts distinct findings.
 
@@ -131,7 +136,7 @@ To evaluate reviewer changes on the same code, see the [first-pass benchmark](be
 
 Use `sl review --sweep` or `/review --sweep` in Pi when you want one consolidated list before editing. Sweep reads the tracked diff afresh, asks all three logic reviewers to check every hunk, and checks blockers for duplicate root causes. One pass can use several model calls. It does not guarantee every bug is found. Unlike `/high-five`, it does not edit or retry.
 
-In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. The comparison distinguishes new and remaining findings from those not reported again; an omitted finding is not proof of a fix.
+In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. It checks each earlier finding and lists it as fixed or remaining.
 
 For a bounded fix loop, run `/high-five [base]` in a trusted Pi session at the repository root. It tests approved JS/TS expression changes in a disposable copy, then applies passing changes locally and re-reviews. It stops within five reviews, never stages or posts, and refuses unsupported test scripts. See the [Pi guide](https://secondlook.nisi.sh/guides/pi-integration/#fix-local-findings-with-high-five) for the exact limits.
 

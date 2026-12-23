@@ -219,7 +219,8 @@ export function mergeTriageOnRerun(
 
 /** Missing reports are not proof of a fix. Never infer progress from partial coverage. */
 export function reviewDelta(before: Result, after: Result): Result['delta'] {
-  if (before.sweep !== after.sweep) return undefined;
+  // A sweep starts over, but a normal review after one builds on it.
+  if (after.sweep && !before.sweep) return undefined;
   for (const { coverage } of [before, after]) {
     if (!coverage.files || coverage.failed.length || coverage.reviewed + coverage.cached < coverage.files)
       return undefined;

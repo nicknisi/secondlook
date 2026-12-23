@@ -123,7 +123,7 @@ sl post inline --pr owner/repo#42 --select a1b2c3d4  # replace with a displayed 
 sl post inline --pr owner/repo#42 --all              # instead, publish all open findings and notes
 ```
 
-After a changed diff, comparable complete reviews report how many findings are new, remain, or were not reported again. Missing findings have not necessarily been fixed. `sl fix` and `sl dismiss` accept numbers from `sl findings`, but dismissing a finding changes the numbering. Standalone `sl post inline --select` requires finding IDs. Without a target, it uses the same latest review as `sl findings`, unlike `sl post` without `--select`, which uses the current branch. Include `--all` to select syntax, style or personal preference notes.
+After a changed diff, the report says how many earlier findings are fixed or remain, and how many are new. A `--fresh` run can't check earlier findings by name, so it lists any it didn't come across as not reported again. `sl fix` and `sl dismiss` accept numbers from `sl findings`, but dismissing a finding changes the numbering. Standalone `sl post inline --select` requires finding IDs. Without a target, it uses the same latest review as `sl findings`, unlike `sl post` without `--select`, which uses the current branch. Include `--all` to select syntax, style or personal preference notes.
 
 ## Non-interactive output and pipes
 

@@ -168,8 +168,10 @@ export interface Result {
   /** Findings left out of the score, and why. Kept so nothing a lens said is lost silently. */
   dropped: { finding: Finding; reason: string }[];
   coverage: Coverage;
-  /** Files fully reviewed or carried over. The hash covers a file's hunks, its rules, the lenses and the tools. Pass the Result back as `prior` to skip the files where none of those moved. */
-  files: { path: string; hash: string; guidanceTruncated?: true }[];
+  /** Files fully reviewed, and what was read in each: a hash for every added or removed line. Pass the Result back as `prior` to review only what was edited since. */
+  files: { path: string; lines: string; guidanceTruncated?: true }[];
+  /** How the review was set up. A `prior` made another way is not reused. Absent on results from older versions. */
+  setup?: { key: string; types: FindingType[] };
   /** The tools the reviewers had. */
   tools: Tool[];
   /** Present only when the host asked for it. It does not change the score. */
@@ -193,7 +195,7 @@ export interface Input {
   sweep?: boolean;
   /** What the built-in review looks for. Defaults to `['logic']`. Not used when `lenses` is given. */
   types?: readonly FindingType[];
-  /** The last Result for this change, to review only what moved since. */
+  /** The last Result for this change. Its findings are checked by name, and only lines edited since can add new ones. */
   prior?: Result;
   /** Also say how much is at stake: `signals` is plain code and costs nothing, `model` adds one session that can only raise it. Off by default. */
   impact?: 'signals' | 'model';

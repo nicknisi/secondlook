@@ -23,10 +23,13 @@ const DIFF = [
 ].join('\n');
 
 const clean = (): string => '{"findings":[]}';
+const recheck = (keep: boolean): string => JSON.stringify({ verdicts: [{ n: 1, keep, why: 'Line 11 decides it.' }] });
 const blocker = (session: Session): string =>
-  session.prompt.startsWith('Another reviewer')
-    ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 11 pushes it."}]}'
-    : '{"findings":[{"priority":"P1","path":"src/jobs.ts","line":11,"title":"Cancelled job is queued again","why":"cancel() pushes the job back."}]}';
+  session.prompt.startsWith('An earlier review')
+    ? recheck(true)
+    : session.prompt.startsWith('Another reviewer')
+      ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 11 pushes it."}]}'
+      : '{"findings":[{"priority":"P1","path":"src/jobs.ts","line":11,"title":"Cancelled job is queued again","why":"cancel() pushes the job back."}]}';
 
 interface Fake {
   cwd?: string;
@@ -666,7 +669,7 @@ describe('publication identity and selection', () => {
     };
     await main(['--plain'], deps);
     expect((await store.load(branchStateKey('HEAD', BASE)))?.result).toMatchObject({
-      score: 3,
+      score: 4,
       preferences: [{ error: expect.stringMatching(/retry/i) }],
     });
     await expect(main(['--plain', '--fresh'], deps)).rejects.toThrow('read failed');
@@ -981,7 +984,7 @@ describe('publication identity and selection', () => {
     const key = branchStateKey('HEAD', BASE);
     const first = (await store.load(key))!;
     expect(first.result).toMatchObject({
-      score: 3,
+      score: 4,
       coverage: { reviewed: 1, failed: [] },
       preferences: [{ id: 'example', error: expect.stringMatching(/retry/i) }],
     });
@@ -990,7 +993,7 @@ describe('publication identity and selection', () => {
     deps.session = respond;
     await main(['--plain'], deps);
     const second = (await store.load(key))!;
-    expect(second.result).toMatchObject({ score: 3, usage: { runs: 1 }, coverage: { cached: 1 } });
+    expect(second.result).toMatchObject({ score: 4, usage: { runs: 1 }, coverage: { cached: 1 } });
     expect(second.result.preferences?.[0]).not.toHaveProperty('error');
     expect(second.result.findings).toContainEqual(expect.objectContaining({ preference: 'example' }));
   });
@@ -1208,7 +1211,7 @@ describe('main', () => {
     expect(sessions).toHaveLength(4);
     expect(sessions.slice(0, 3).every((s) => s.prompt.includes('every changed file and hunk'))).toBe(true);
     expect(sessions[3]?.prompt).toContain('Another reviewer');
-    expect(JSON.parse(out.at(-1)!)).toMatchObject({ sweep: true, score: 3, coverage: { reviewed: 1, cached: 0 } });
+    expect(JSON.parse(out.at(-1)!)).toMatchObject({ sweep: true, score: 4, coverage: { reviewed: 1, cached: 0 } });
     expect(ghCalls).toEqual([]);
     await expect(main(['--sweep', '--quick'], deps)).rejects.toThrow('--sweep and --quick');
     await expect(main(['--sweep', '--types', 'style'], deps)).rejects.toThrow('requires logic');
@@ -1218,7 +1221,7 @@ describe('main', () => {
   it('exits 1 only when the score is under --min-score', async () => {
     const low = fake({ reply: blocker });
     expect(await main(['--min-score', '5'], low.deps)).toBe(1);
-    expect(low.out[0]).toContain('Confidence  3/5  1 blocking finding');
+    expect(low.out[0]).toContain('Confidence  4/5  1 blocking finding');
     expect(await main(['--min-score', '3'], fake({ reply: blocker }).deps)).toBe(0);
     expect(await main([], fake({ reply: blocker }).deps)).toBe(0);
   });
@@ -1377,7 +1380,7 @@ describe('main', () => {
     ]);
     expect(stopped).toBeGreaterThanOrEqual(1);
     expect(compact.out[0]).toContain('[verified]');
-    expect(compact.out[0]).toContain('\u001b[1;33m3/5\u001b[0m');
+    expect(compact.out[0]).toContain('\u001b[1;36m4/5\u001b[0m');
     expect(compact.out[0]).not.toContain('second look: Line 11 pushes it.');
 
     const verbose = fake({ reply: blocker });
@@ -1458,12 +1461,12 @@ describe('main', () => {
     const first = fake({ reply: blocker });
     await main(['--state', state, '--types', 'logic'], first.deps);
     expect(first.sessions).toHaveLength(4);
-    expect(JSON.parse(await readFile(state, 'utf8'))).toMatchObject({ version: 1, score: 3 });
+    expect(JSON.parse(await readFile(state, 'utf8'))).toMatchObject({ version: 1, score: 4 });
 
     const second = fake({ reply: blocker });
     await main(['--state', state, '--json', '--types', 'logic'], second.deps);
     expect(second.sessions).toHaveLength(0);
-    expect(JSON.parse(second.out[0] ?? '')).toMatchObject({ score: 3, coverage: { cached: 1, reviewed: 0 } });
+    expect(JSON.parse(second.out[0] ?? '')).toMatchObject({ score: 4, coverage: { cached: 1, reviewed: 0 } });
   });
 });
 
@@ -1553,7 +1556,7 @@ describe('secondlook threads', () => {
     expect(ghCalls).toHaveLength(1);
     expect(ghCalls[0]?.slice(0, 2)).toEqual(['api', 'graphql']);
     expect(ghCalls[0]).toContain('number=7');
-    expect(out[0]?.startsWith(`## Confidence Score: 3/5\n<sub>Last reviewed commit: ${HEAD}</sub>`)).toBe(true);
+    expect(out[0]?.startsWith(`## Confidence Score: 4/5\n<sub>Last reviewed commit: ${HEAD}</sub>`)).toBe(true);
     expect(out[0]).toContain('Scored from 1 open CodeRabbit thread (0 resolved), not from a review by secondlook.');
     expect(out[0]).toContain('Cancelled job is queued again.');
   });
@@ -1905,7 +1908,7 @@ describe('secondlook --pr', () => {
     });
     expect(tuiCalls).toBe(3);
     expect(rerun.sessions).toHaveLength(4);
-    expect(rerun.out[0]).toContain('Confidence  3/5');
+    expect(rerun.out[0]).toContain('Confidence  4/5');
 
     // --plain skips TUI even when deps.tui is present.
     const plainRun = fake({ reply: blocker });
@@ -2063,22 +2066,22 @@ describe('secondlook --pr', () => {
     );
   });
 
-  it('compares complete re-reviews, naming missing findings without certifying a fix', async () => {
+  it('checks earlier findings by name on a re-review and says what fixed them', async () => {
     dir = await mkdtemp(join(tmpdir(), 'sl-delta-'));
     const store = fileStateStore(dir);
     let changed = false;
     const run = fake({
       diff: () => (changed ? DIFF.replace('queue.push(job);', 'queue.delete(job);') : DIFF),
-      reply: (s) => (changed ? clean() : blocker(s)),
+      reply: (s) => (!changed ? blocker(s) : s.prompt.startsWith('An earlier review') ? recheck(false) : clean()),
     });
     run.deps.stateStore = async () => store;
     await main(['review'], run.deps);
     changed = true;
     await main(['again'], run.deps);
-    expect(run.out.at(-1)).toContain('3/5 → 5/5 · 0 new · 0 remaining · 1 not reported again');
-    expect(run.out.at(-1)).toContain('src/jobs.ts:11 Cancelled job is queued again');
+    expect(run.out.at(-1)).toContain('4/5 → 5/5 · 1 fixed · 0 remaining · 0 new\n');
+    expect(run.out.at(-1)).toContain('fixed: src/jobs.ts:11 Cancelled job is queued again (Line 11 decides it.)');
     await main(['show', '--json'], run.deps);
-    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ delta: { previousScore: 3, added: [], remaining: 0 } });
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ delta: { previousScore: 4, added: [], remaining: 0 } });
   });
 
   it('opens the GitHub diff at the highlighted finding without posting', async () => {
@@ -2200,7 +2203,7 @@ describe('secondlook --pr', () => {
     expect(st.sessions).toHaveLength(0);
     expect(JSON.parse(st.out[0] ?? '{}')).toMatchObject({
       exists: true,
-      score: 3,
+      score: 4,
       stale: false,
       counts: { total: 1, open: 1, openBlocking: 1, dismissed: 0, addressed: 0 },
     });
@@ -2627,7 +2630,7 @@ describe('PR entry routes against the explicit URL', () => {
     expect(target).toMatchObject({ base: repo.base, pr: { repo: repo.slug, number: '42' } });
     expect(diff).toBe(repo.diff);
     expect(rules).toEqual([repo.rule]);
-    expect(result).toMatchObject({ head: repo.head, score: repo === repos[0] ? 3 : 5, sources: ['AGENTS.md'] });
+    expect(result).toMatchObject({ head: repo.head, score: repo === repos[0] ? 4 : 5, sources: ['AGENTS.md'] });
     expect(sessions).toHaveLength(warm ? 0 : repo === repos[0] ? 4 : 3);
     if (!warm) {
       expect(sessions[0]?.prompt).toContain(repo.rule);
@@ -2636,7 +2639,7 @@ describe('PR entry routes against the explicit URL', () => {
     }
   });
 
-  it('invalidates old heads, bases and runner settings, including verification and impact, without overwriting defaults', async () => {
+  it('starts over for new runner settings, but not for a new head or base with the same changed lines', async () => {
     const configPath = join(dir!, 'config.json');
     const states = new Map<string, ReviewState>();
     const key = prStateKey('one/jobs', '42');
@@ -2645,9 +2648,10 @@ describe('PR entry routes against the explicit URL', () => {
     expect(first.report.sessions).toHaveLength(5);
     for (const session of first.report.sessions) expect(session).toMatchObject({ backend: 'codex', model: 'test-v1' });
     states.get(key)!.result.head = repos[1].head;
-    expect((await run()).report).toEqual(first.report);
     states.get(key)!.target.base = repos[1].base;
-    expect((await run()).report).toEqual(first.report);
+    const moved = await run();
+    expect(moved.report.sessions).toEqual([]);
+    expect(moved.report.result).toMatchObject({ head: first.report.result.head, score: first.report.result.score });
     const config = fake();
     const deps = { ...config.deps, configPath };
     await main(['config', '--model', 'test-v2'], deps);

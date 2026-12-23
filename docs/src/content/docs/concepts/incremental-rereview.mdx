@@ -1,13 +1,13 @@
 ---
 title: Incremental Re-review & Local State
-description: Where secondlook saves branch and PR reviews and when it can reuse earlier results.
+description: Where secondlook saves reviews, and how a second review checks your fixes instead of starting over.
 ---
 
 ## Automatic state
 
 - **Branch reviews:** `<git-common-dir>/secondlook/branch-<slug>-<hash>.json`, keyed by branch and base ref and shared across worktrees.
 - **PR reviews:** `$XDG_STATE_HOME/secondlook/pr-<repo>-<number>-<hash>.json` (default directory `~/.local/state/secondlook/`). Reviews for a repository and PR number are shared across checkouts, even outside Git. If no shared review exists, secondlook checks for older PR state in a matching checkout.
-- **Reuse:** A PR review rechecks the current head, merge base, and rules. After a push, reuse requires the same repository, PR, base tip, merge base, reviewer settings and context, a complete prior review, and Git proof the previous head is an ancestor of the new head. A force-push that replaces history, a base change, or missing ancestry information triggers a fresh pass. The newly saved report always names the current head.
+- **Reuse:** The next review of the same branch or PR builds on the saved one. It survives a push, a rebase, a force-push, a new base and an edited PR description. It starts over when the reviewers, models, thinking level, tools or `--context` change, or with `--fresh`. The newly saved report always names the current head.
 
 Each state file stores:
 
@@ -36,34 +36,34 @@ secondlook post inline --state .secondlook-state.json --base origin/main --pr ow
 
 `--state <file>` uses the explicit file for cache lookup. The saved v1 result includes a `secondlookCacheKey` for the target and review settings. Old files without that key cannot be reused. Posting requires a verifiable PR head and exact base tip. The Action uses a unique checkout for each run and keys its cache by repository and PR, not the disposable path. In CI (including the GitHub Action's `post: inline` mode), you can run the review without GitHub credentials and then post from the saved state file in a separate zero-model step.
 
-## What the per-file hash covers
+## What a second review does
 
-Inside `Result.files`, each reviewed file stores a SHA-256 hash covering:
+A first review searches the whole change. If the second one did that too, it would come back with a different list each time, because no single pass finds everything. So it does two narrower things instead.
 
-1. **The file's hunks and mode changes** (`ChangedFile.hash`, based on hunk content and line numbers rather than git blob IDs, so a blob ID change alone does not invalidate the hunk hash).
-2. **The resolved rules** for that file from the base commit.
-3. **The active lenses** (names, instructions, and types).
-4. **The host tools** granted to sessions (`read`, `grep`, `find`, `ast_search`).
+**It checks each earlier finding by name.** One session gets the earlier `logic` findings, the lines edited since, and the current code. It answers for each whether the problem is still there. Fixed findings are listed with what fixed them, and move to `Result.dropped`. The rest keep their ID, title and priority. If that session fails, or skips a finding, everything it was asked about stands and the next run asks again. A finding whose file is no longer in the change is settled without asking. When one bug was reported in two files and combined, the second report is checked too.
 
-If guidance was omitted because the batch hit its total budget, its cache key also includes the eligible files and batch size limit. If any of these inputs change for a file, that file is reviewed fresh. Switching between the default review and `--quick` changes the logic reviewers, so a quick pass cannot satisfy a default review. In quick mode, the general reviewer rechecks earlier findings from both specialist reviewers.
+**It reviews only what was edited.** `Result.files` keeps a short hash of every added and removed line that was reviewed. Comparing those with the current diff finds the lines edited since, wherever they moved to. Reviewers get the files with edits, and a list of the edited lines. A new finding counts when:
 
-## How earlier findings are handled
+- it is within 3 lines of an edit,
+- it names an edited line that caused it (`causedBy`), for problems that show up somewhere else, or
+- it is a `P0` that the second look confirms.
 
-A bug reported in file `A` can depend on code in file `B` (for example, a caller you fixed in a follow-up commit). secondlook accounts for that:
+Anything else goes to `Result.dropped` as "in code the last review already covered". The report says how many there were, and `--verbose` lists them.
 
-- **Nothing in the diff moved:** Every cached file carries over untouched, and no review sessions run.
-- **At least one file moved:** Recheck the changed files and any paths with scored findings, verified duplicates, rejected blockers or guidance omitted because the combined batch hit its budget. A rejection can depend on a safeguard elsewhere, and a smaller batch can make room for previously omitted guidance. For JS/TS files in the diff, follow static relative imports, re-exports and literal `require()` calls back to callers, including chains and dependencies removed from the change. Only unrelated clean files can stay cached.
-- **Limits:** Import matching is conservative text matching, not full module resolution. It can recheck too much or miss dependencies through aliases, dynamic loading, configuration, code outside the diff or other languages. Use `--fresh` when these matter. Cached coverage is reported separately from fresh review.
-- **Unscored notes:** Syntax and style notes do not force an unchanged file to re-run. Personal preference notes are excluded from change deltas; editing a preference is not a code fix. If a preference pass fails, its old notes are hidden. Local dismissal and posting history are restored only for matching note IDs on a successful retry.
-- **Context on earlier findings:** Lenses reviewing a file with earlier findings are shown those findings and asked to report them again at their current lines if they still apply. Earlier findings a lens omits after completing its pass move into `Result.dropped`.
-- **Failed sessions never erase findings:** If a lens fails on a re-run, earlier findings from that lens are preserved rather than dropped.
+If nothing was edited, no session runs.
+
+- **Without tools:** Reviewers can't open other files, so files in the diff that import an edited one are sent along. This follows static relative imports in JS/TS.
+- **Failed sessions:** A file that wasn't fully reviewed keeps its old record, so its edits are still open next time.
+- **Notes:** A syntax or style note stays until its own line is edited.
+- **Rules:** Edits are reviewed against the current base rules. Code reviewed earlier is not reopened when a rule changes. Use `--fresh` for that.
+- **Older results:** Reviews saved before version 0.13 don't have line hashes, so the next run is a full one.
 
 ## Impact caching
 
 When `--impact model` runs with `prior`:
 
 - If nothing in the diff moved, the deterministic `signals` floor matches, and no `context` was supplied, the prior rubric result is reused.
-- Whenever `context` is supplied, the impact rubric re-runs so edits to a PR title or description refresh the `alignment` verdict without invalidating cached file reviews.
+- When a PR title or description changes, the impact rubric re-runs to refresh the `alignment` verdict. The review itself is still reused.
 
 ## Local dirty-edit protection
 
