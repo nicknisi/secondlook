@@ -16,8 +16,9 @@ describe('score', () => {
     [2, ['P1', 'P1', 'P1']],
     [1, ['P1', 'P1', 'P1', 'P1']],
     [1, ['P1', 'P1', 'P1', 'P1', 'P1', 'P1']],
-    [2, ['P0']],
-    [1, ['P0', 'P1']],
+    [3, ['P0']],
+    [2, ['P0', 'P1']],
+    [1, ['P0', 'P0']],
   ] as const)('gives %i for %j', (expected, priorities) => {
     expect(score(of(...priorities), full)).toBe(expected);
   });
@@ -25,6 +26,6 @@ describe('score', () => {
   it('never goes above 3 when a file went unreviewed or a session failed', () => {
     expect(score([], { ...full, reviewed: 1 })).toBe(3);
     expect(score(of('P2', 'P2'), { ...full, failed: [{ lens: 'general', error: 'timed out' }] })).toBe(3);
-    expect(score(of('P0'), { ...full, reviewed: 0 })).toBe(2);
+    expect(score(of('P0', 'P1'), { ...full, reviewed: 0 })).toBe(2);
   });
 });

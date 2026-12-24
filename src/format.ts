@@ -21,7 +21,9 @@ export function findingDetail(finding: Finding): string {
   return fix ? `${finding.why} Fix: ${fix}`.trim() : finding.why;
 }
 
+/** Left by versions before 0.13. Old saved reviews can still hold it. */
 export const REJECTED = 'verifier rejected: ';
+export const MINOR = 'not worth raising: ';
 export const RESOLVED = 'fixed since the last review: ';
 export const LATE = 'in code the last review already covered';
 const NOTES = 'on syntax and style, not counted in the score';
@@ -324,6 +326,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   }
   let duplicates = 0;
   let late = 0;
+  let minor = 0;
   for (const { finding, reason: why } of result.dropped) {
     if (
       !verbose &&
@@ -334,6 +337,10 @@ export function toText(result: Result, options: TextOptions = {}): string {
     }
     if (!verbose && why === LATE) {
       late++;
+      continue;
+    }
+    if (!verbose && why.startsWith(MINOR)) {
+      minor++;
       continue;
     }
     const fixed = why.startsWith(RESOLVED);
@@ -347,6 +354,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
     );
   }
   if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
+  if (minor) lines.push(`${plural(minor, 'smaller point')} left out of the review (--verbose for details)`);
   if (late) lines.push(`${plural(late, 'report')} ${LATE}, not scored (--verbose for details)`);
   if (result.scope || result.sources.length > 0) {
     lines.push(...wrap(ruleLine(result), width, '', '  ').map((line) => style(color, ANSI.dim, line)));
@@ -516,6 +524,7 @@ export function toComment(result: Result, options: CommentOptions = {}): string 
       finding.preference === undefined &&
       reason !== LATE &&
       !reason.startsWith(RESOLVED) &&
+      !reason.startsWith(MINOR) &&
       !reason.startsWith(REJECTED),
   );
   const parts = commentHeaderAndImpact({ ...result, findings });

@@ -37,8 +37,8 @@ it(
         title: 'Zero port discarded',
         why: 'Port zero selects an ephemeral port.',
       };
-      const reply = prompt.startsWith('Another reviewer')
-        ? { verdicts: [{ n: 1, keep: true, why: 'Zero is falsey.' }] }
+      const reply = prompt.startsWith('Several reviewers')
+        ? { findings: [{ n: 1, block: 99, mention: 99, why: 'Zero is falsey.' }] }
         : prompt.startsWith('An earlier review')
           ? { verdicts: [{ n: 1, keep: !prompt.includes(replacement), why: 'Read the operator.' }] }
           : { findings: prompt.includes('config.port || 80') ? [finding] : [] };

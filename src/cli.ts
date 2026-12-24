@@ -2093,6 +2093,8 @@ async function reviewCmd(
               if (reply.usage?.usd !== undefined) session.usd = reply.usage.usd;
               return {
                 ...reply,
+                // A coding CLI on its own default model still says which family it is.
+                model: reply.reportedModel ?? runner.model ?? runner.backend,
                 onInvalid: () => {
                   session.failed = true;
                 },

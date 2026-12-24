@@ -46,7 +46,7 @@ A first review searches the whole change. If the second one did that too, it wou
 
 - it is within 3 lines of an edit,
 - it names an edited line that caused it (`causedBy`), for problems that show up somewhere else, or
-- it is a `P0` that the second look confirms.
+- it is a `P0` that the second look keeps as one.
 
 Anything else goes to `Result.dropped` as "in code the last review already covered". The report says how many there were, and `--verbose` lists them.
 

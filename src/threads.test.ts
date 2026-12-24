@@ -78,7 +78,7 @@ describe('fromThreads', () => {
       why: 'https://github.com/o/r/pull/1#discussion_r1',
       lens: 'coderabbit',
     });
-    expect(fromThreads(reply([thread('Critical')])).score).toBe(2);
+    expect(fromThreads(reply([thread('Critical')])).score).toBe(3);
     expect(fromThreads(reply([thread('Major'), thread('Major')])).score).toBe(3);
     expect(fromThreads(reply([thread('Minor'), thread('Minor')])).score).toBe(4);
   });

@@ -304,6 +304,9 @@ function changedRows(file: ChangedFile): { key: string; at: number }[] {
   return rows;
 }
 
+/** How many lines a file adds and removes. */
+export const changedCount = (file: ChangedFile): number => changedRows(file).length;
+
 /** What a review read in a file, to save with its result: one short hash for each added or removed line, in order. */
 export const reviewedLines = (file: ChangedFile): string =>
   changedRows(file)

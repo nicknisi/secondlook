@@ -128,11 +128,13 @@ describe('/high-five', () => {
           : [],
       );
       // Answers for the findings it is asked about, new or earlier, from the file as it is now.
-      const verdicts = Array.from(prompt.matchAll(/^(\d+)\. \[P1\] .* Subtracts in add(\d+)$/gm), ([, n, i]) => ({
+      const verdicts = Array.from(prompt.matchAll(/^(\d+)\. .* Subtracts in add(\d+)$/gm), ([, n, i]) => ({
         n: Number(n),
         keep: lines[Number(i)]?.includes('a - b') ?? false,
         why: 'Read the line.',
       }));
+      const ratings = verdicts.map(({ n, keep, why }) => ({ n, block: keep ? 99 : 0, mention: keep ? 99 : 0, why }));
+      if (prompt.startsWith('Several reviewers')) return { text: JSON.stringify({ findings: ratings }) };
       return { text: JSON.stringify(prompt.includes('"verdicts"') ? { verdicts } : { findings }) };
     });
     const runGit = vi.fn(cli.realDeps(cwd).git);
@@ -180,7 +182,7 @@ describe('/high-five', () => {
     expect(report).toContain('node --test: 1 passed');
     expect(report).toContain('Review 2: 5/5');
     expect(report).toContain('Clean 5/5');
-    expect(session).toHaveBeenCalledTimes(8);
+    expect(session).toHaveBeenCalledTimes(9);
     expect(complete).toHaveBeenCalledOnce();
     for (const [request] of session.mock.calls.slice(-4)) expect(request.prompt).toContain('a + b');
     expect(read()).toBe('// staged work\nexports.add1 = (a, b) => a + b;\n// unrelated edit\n');
@@ -515,6 +517,8 @@ describe('/high-five', () => {
             ? [{ ...note, title: 'Subtracts instead of adding' }]
             : [];
         const verdicts = [{ n: 1, keep: bug, why: 'Read the line.' }];
+        const ratings = [{ n: 1, block: 0, mention: 99, why: 'Read the line.' }];
+        if (prompt.startsWith('Several reviewers')) return { text: JSON.stringify({ findings: ratings }) };
         return { text: JSON.stringify(prompt.startsWith('An earlier review') ? { verdicts } : { findings }) };
       });
       const report = await run();
@@ -646,7 +650,7 @@ describe('/high-five', () => {
       content: [{ type: 'text', text: JSON.stringify({ line: `exports.add1 = (a, b) => ${expression};` }) }],
     });
     expect(await run()).toContain(reason);
-    expect(session).toHaveBeenCalledTimes(4);
+    expect(session).toHaveBeenCalledTimes(5);
     expect(read()).toBe(before);
   });
 
@@ -1161,8 +1165,8 @@ describe('/review', () => {
           });
         }
         return {
-          text: prompt.startsWith('Another reviewer')
-            ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 2 adds it."}]}'
+          text: prompt.startsWith('Several reviewers')
+            ? '{"findings":[{"n":1,"block":99,"mention":99,"why":"Line 2 adds it."}]}'
             : '{"findings":[]}',
         };
       },
@@ -1209,9 +1213,7 @@ describe('/review', () => {
     expect(waited).toEqual([0]);
     expect(status[0]).toContain('(◑_◑) secondlook:');
     expect(status.some((s) => s?.includes('Side-eyeing the diff') && s.includes('reviewing 1 file'))).toBe(true);
-    expect(status.some((s) => s?.includes('Taking a second look') && s.includes('verifying 1 blocking finding'))).toBe(
-      true,
-    );
+    expect(status.some((s) => s?.includes('Taking a second look') && s.includes('checking 1 report'))).toBe(true);
     expect(status.at(-1)).toBeUndefined();
     expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
   });

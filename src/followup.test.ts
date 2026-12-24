@@ -13,8 +13,8 @@ ${lines.map((line) => `+${line}\n`).join('')}`;
 const body = (name: string, count = 40) => Array.from({ length: count }, (_, i) => `${name}Step${i + 1}();`);
 
 const isRecheck = (request: RunRequest) => request.prompt.includes('An earlier review reported');
-/** How many numbered findings a verify prompt lists. */
-const asked = (request: RunRequest) => [...request.prompt.matchAll(/^(\d+)\. \[P\d\]/gm)].length;
+/** How many numbered findings a prompt lists. */
+const asked = (request: RunRequest) => [...request.prompt.matchAll(/^\d+\. (?:\[P\d\] )?\S+:\d+ /gm)].length;
 
 const bug = (path: string, line: number, extra: object = {}) => ({
   priority: 'P1' as Priority,
@@ -44,12 +44,11 @@ function scripted({ find, holds, recheck }: Script) {
       if (request.lens !== 'verify') return { text: '{"findings":[]}' };
       if (isRecheck(request) && recheck instanceof Error) throw recheck;
       if (isRecheck(request) && recheck) return { text: JSON.stringify(recheck) };
-      const verdicts = Array.from({ length: asked(request) }, (_, i) =>
-        isRecheck(request)
-          ? { n: i + 1, keep: false, why: 'fixed by the edit', ...holds?.(i + 1, request) }
-          : { n: i + 1, keep: true, why: 'reachable' },
-      );
-      return { text: JSON.stringify({ verdicts }) };
+      const each = (reply: (n: number) => object) => Array.from({ length: asked(request) }, (_, i) => reply(i + 1));
+      const answer = isRecheck(request)
+        ? { verdicts: each((n) => ({ n, keep: false, why: 'fixed by the edit', ...holds?.(n, request) })) }
+        : { findings: each((n) => ({ n, block: 99, mention: 99, why: 'reachable' })) };
+      return { text: JSON.stringify(answer) };
     },
   };
   return { host, calls };
@@ -139,6 +138,32 @@ describe('reviewing again after fixing what was reported', () => {
     expect(next.findings[0]!.id).toBeDefined();
   });
 
+  it('tells the lead reviewer what is still open, so the same bug is not counted twice', async () => {
+    const lines = body('a');
+    const first = await review(
+      { diff: added('src/a.ts', lines), head: 'one' },
+      scripted({ find: () => [bug('src/a.ts', 10)] }).host,
+    );
+    const { host, calls } = scripted({
+      find: () => [bug('src/a.ts', 30, { title: 'The same thing, seen from its caller' })],
+      holds: () => ({ keep: true, why: 'still there' }),
+    });
+    await review(
+      {
+        diff: added(
+          'src/a.ts',
+          lines.map((line, i) => (i === 29 ? 'tried to fix it here();' : line)),
+        ),
+        head: 'two',
+        prior: first,
+      },
+      host,
+    );
+    const lead = calls.find((call) => call.prompt.startsWith('Several reviewers'))!.prompt;
+    expect(lead).toContain('still open. A report of the same problem gets 0 for both numbers');
+    expect(lead).toContain('- src/a.ts:10 Problem at src/a.ts 10');
+  });
+
   it('reopens old code only for something severe that the second look confirms', async () => {
     const prior = await first();
     const diff = added('src/a.ts', edit(body('a'), 20)) + added('src/b.ts', body('b'));
@@ -149,7 +174,7 @@ describe('reviewing again after fixing what was reported', () => {
     const run = host.run;
     host.run = async (request) =>
       request.lens === 'verify' && !isRecheck(request)
-        ? { text: '{"verdicts":[{"n":1,"keep":false,"why":"minor"}]}' }
+        ? { text: '{"findings":[{"n":1,"block":0,"mention":99,"why":"minor"}]}' }
         : run(request);
     const downgraded = await review({ diff, head: 'two', prior }, host);
     expect(downgraded).toMatchObject({ score: 5, findings: [] });
@@ -222,7 +247,7 @@ describe('reviewing again after fixing what was reported', () => {
     host.run = async (request) =>
       request.lens === 'verify'
         ? {
-            text: '{"verdicts":[{"n":1,"keep":true,"why":"yes"},{"n":2,"keep":true,"why":"same bug","duplicateOf":1}]}',
+            text: '{"findings":[{"n":1,"block":99,"mention":99,"why":"yes"},{"n":2,"block":99,"mention":99,"why":"same bug","sameAs":1}]}',
           }
         : run(request);
     const prior = await review(

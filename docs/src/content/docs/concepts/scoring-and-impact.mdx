@@ -14,21 +14,35 @@ secondlook separates two questions that often get conflated in code review:
 
 ## Confidence score
 
-Only `logic` findings that survive anchoring and the second-look verification pass count toward the score. Syntax and style notes are displayed to the author without lowering the number.
+Only `logic` findings that survive anchoring and the second look count toward the score. Syntax and style notes are displayed to the author without lowering the number.
 
 | Score | Counted `logic` findings |
 | --- | --- |
 | **5** | None |
 | **4** | Only `P2`, or one `P1` |
-| **3** | Two `P1` |
-| **2** | Three `P1`, or one `P0` |
-| **1** | Four or more `P1`, or a `P0` with any other blocker |
+| **3** | Two `P1`, or one `P0` |
+| **2** | Three `P1`, or a `P0` and a `P1` |
+| **1** | Anything more |
 
-Each `P1` after the first takes off a point, and a `P0` counts as three. This is the table [Greptile](https://www.greptile.com)'s scores follow. Checked against its first review of 1,663 pull requests in one large private repository, it gives the same score for 95% of them, including the most recent 30%.
+Each `P1` after the first takes off a point. This is the table [Greptile](https://www.greptile.com)'s scores follow. Checked against its first review of 1,663 pull requests in one large private repository, it gives the same score for 95% of them, including the most recent 30%. None of those reviews had a `P0`, so counting one as two `P1`s is our own choice.
 
 ### What makes a blocker
 
-The second look does more than ask whether a reported `P0` or `P1` is possible. It rates how likely the problem is (`common`, `occasional`, `rare`) and how much harm it does (`severe`, `wrong`, `minor`), and code decides the priority from those ratings. A minor problem becomes a `P2`, and so does a rare one unless it is severe. A `P0` has to be severe and more than rare.
+The reviewers are asked to miss nothing, so they report far more than should count. The second look rates each report for how likely it is that the merge should wait for a fix. High means someone using the change gets the wrong result, loses work, can't finish, or is told something false that they would act on. Low means the work is still right, but harder to use, understand or recover. A rare trigger doesn't lower the rating, and permanent damage doesn't raise it.
+
+That rule, and the cutoffs that turn ratings into a `P1`, a `P2` or nothing, were fitted to Greptile's reviews of one large private repository. They were then tested once, on the first review of 30 pull requests that had not been used for anything:
+
+| | Same score as Greptile | Within 1 point | Average distance | Blockers |
+| --- | --- | --- | --- | --- |
+| secondlook | 19 of 30 | 29 of 30 | 0.43 | 16 |
+| secondlook 0.12.0 | 7 of 30 | 12 of 30 | 1.53 | 150 |
+| Always answering 4 | 15 of 30 | 29 of 30 | 0.53 | |
+
+After that test, one cutoff was raised to post about a third fewer small comments. On the same 30, that gives 20 and 29. Greptile raised 18 blockers on those. When it reviewed the same commit twice, it gave the same score 23 times out of 31.
+
+:::caution
+Models use the scale differently, so each one needs its own cutoffs. The table is for `gpt-6.3-astra` as the `verify` reviewer. `gpt-5.4` and `claude-opus-5-5` have cutoffs too, but were only compared on the pull requests those were fitted to. Any other model gets the lowest cutoffs its family might need, so it can be too strict, but it won't call a broken change clean.
+:::
 
 ### Incomplete review cap
 

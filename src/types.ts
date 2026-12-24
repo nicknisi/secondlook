@@ -44,7 +44,13 @@ export interface ProgressEvent {
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
   /** Run one read-only model session and return its final text. The core runs each stage concurrently; hosts that need a limit queue here. */
-  run(request: RunRequest): Promise<{ text: string; usage?: Usage; onInvalid?: () => void }>;
+  run(request: RunRequest): Promise<{
+    text: string;
+    usage?: Usage;
+    /** Which model answered. The second look reads its ratings on that model's scale, so pass it when you know it. */
+    model?: string;
+    onInvalid?: () => void;
+  }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
   /** Read-only tools this host grants its review sessions. May be empty. */
@@ -77,7 +83,7 @@ export interface Finding {
   /** Suggested repair, not evidence for verification. Older results may not include one. */
   fix?: string;
   lens: string;
-  /** What the second look said about a P0 or P1, whether it kept or downgraded it. */
+  /** What the second look said about it, whether it kept or downgraded it. */
   check?: string;
   /** The priority before the second look downgraded it to P2. */
   was?: Priority;

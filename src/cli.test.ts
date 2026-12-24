@@ -27,8 +27,8 @@ const recheck = (keep: boolean): string => JSON.stringify({ verdicts: [{ n: 1, k
 const blocker = (session: Session): string =>
   session.prompt.startsWith('An earlier review')
     ? recheck(true)
-    : session.prompt.startsWith('Another reviewer')
-      ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 11 pushes it."}]}'
+    : session.prompt.startsWith('Several reviewers')
+      ? '{"findings":[{"n":1,"block":99,"mention":99,"why":"Line 11 pushes it."}]}'
       : '{"findings":[{"priority":"P1","path":"src/jobs.ts","line":11,"title":"Cancelled job is queued again","why":"cancel() pushes the job back."}]}';
 
 interface Fake {
@@ -367,6 +367,7 @@ describe('publication identity and selection', () => {
           ['codex', 'new'],
           ['codex', 'new'],
           ['codex', 'new'],
+          ['claude', 'check'],
           ['claude', 'check'],
         ]);
         expect(run.sessions.some((s) => s.prompt.includes('SYNTHETIC NOTE v2'))).toBe(false);
@@ -989,7 +990,7 @@ describe('publication identity and selection', () => {
       preferences: [{ id: 'example', error: expect.stringMatching(/retry/i) }],
     });
     expect(run.out[0]).toContain('example: skipped');
-    expect(first.result.usage.runs).toBe(5);
+    expect(first.result.usage.runs).toBe(6);
     deps.session = respond;
     await main(['--plain'], deps);
     const second = (await store.load(key))!;
@@ -1065,14 +1066,47 @@ describe('main', () => {
       ['codex', 'integration', 'medium'],
       ['claude', undefined, 'medium'],
       ['pi', 'gateway/general', 'xhigh'],
+      ['pi', 'gateway/general', 'xhigh'],
     ]);
     const single = fake({ reply: blocker });
     await main(['review', '--backend', 'codex', '--model', 'one', '--thinking', 'high'], {
       ...single.deps,
       configPath,
     });
-    expect(single.sessions).toHaveLength(4);
+    expect(single.sessions).toHaveLength(5);
     for (const s of single.sessions) expect(s).toMatchObject({ backend: 'codex', model: 'one', thinking: 'high' });
+  });
+
+  it.each([
+    [['--backend', 'claude'], 4],
+    [['--backend', 'pi', '--model', 'gateway/claude-opus-5-5'], 4],
+    [['--backend', 'codex'], 5],
+    [['--backend', 'pi', '--model', 'gateway/gpt-5.4'], 5],
+  ] as const)('reads the second look on the scale of the model that ran it: %j', async (args, score) => {
+    const run = fake({
+      reply: (session) =>
+        session.prompt.startsWith('Several reviewers')
+          ? '{"findings":[{"n":1,"block":60,"mention":60,"why":"Line 11 pushes it."}]}'
+          : blocker(session),
+    });
+    await main(['review', '--json', ...args], run.deps);
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ score });
+  });
+
+  it.each([
+    [['--backend', 'claude'], 4],
+    [['--backend', 'pi', '--model', 'gateway/claude-opus-5-5'], 4],
+    [['--backend', 'codex'], 5],
+    [['--backend', 'pi', '--model', 'gateway/gpt-5.4'], 5],
+  ] as const)('reads the second look on the scale of the model that ran it: %j', async (args, score) => {
+    const run = fake({
+      reply: (session) =>
+        session.prompt.startsWith('Several reviewers')
+          ? '{"findings":[{"n":1,"block":60,"mention":60,"why":"Line 11 pushes it."}]}'
+          : blocker(session),
+    });
+    await main(['review', '--json', ...args], run.deps);
+    expect(JSON.parse(run.out.at(-1)!)).toMatchObject({ score });
   });
 
   it.each([false, true])(
@@ -1095,15 +1129,15 @@ describe('main', () => {
         );
       await configure('high');
       await main(reviewArgs, deps);
-      expect(run.sessions).toHaveLength(4);
+      expect(run.sessions).toHaveLength(5);
       expect(run.sessions[3]?.thinking).toBe('high');
       await main(reviewArgs, deps);
-      expect(run.sessions).toHaveLength(4);
+      expect(run.sessions).toHaveLength(5);
       await configure('xhigh');
       await main(explicit ? reviewArgs : ['again'], deps);
-      expect(run.sessions).toHaveLength(8);
-      expect(run.sessions[5]?.model).toBe('gateway/opus');
-      expect(run.sessions[7]?.thinking).toBe('xhigh');
+      expect(run.sessions).toHaveLength(10);
+      expect(run.sessions[6]?.model).toBe('gateway/opus');
+      expect(run.sessions[9]?.thinking).toBe('xhigh');
     },
   );
 
@@ -1208,14 +1242,14 @@ describe('main', () => {
     deps.stateStore = async () => store;
     await main(['review'], { ...deps, session: async () => ({ text: clean() }) });
     await main(['--sweep', '--json'], deps);
-    expect(sessions).toHaveLength(4);
+    expect(sessions).toHaveLength(5);
     expect(sessions.slice(0, 3).every((s) => s.prompt.includes('every changed file and hunk'))).toBe(true);
-    expect(sessions[3]?.prompt).toContain('Another reviewer');
+    expect(sessions[3]?.prompt).toContain('Several reviewers');
     expect(JSON.parse(out.at(-1)!)).toMatchObject({ sweep: true, score: 4, coverage: { reviewed: 1, cached: 0 } });
     expect(ghCalls).toEqual([]);
     await expect(main(['--sweep', '--quick'], deps)).rejects.toThrow('--sweep and --quick');
     await expect(main(['--sweep', '--types', 'style'], deps)).rejects.toThrow('requires logic');
-    expect(sessions).toHaveLength(4);
+    expect(sessions).toHaveLength(5);
   });
 
   it('exits 1 only when the score is under --min-score', async () => {
@@ -1341,7 +1375,7 @@ describe('main', () => {
     await main(['review', '--quick'], quick.deps);
     expect(quick.sessions).toHaveLength(2);
     expect(quick.sessions[0]?.prompt).toContain('Find defects this change introduces');
-    expect(quick.sessions[1]?.prompt).toContain('Another reviewer');
+    expect(quick.sessions[1]?.prompt).toContain('Several reviewers');
 
     const all = fake();
     await main(['--types', 'all'], all.deps);
@@ -1375,8 +1409,8 @@ describe('main', () => {
     expect(events).toEqual([
       { stage: 'review', label: 'reviewing 1 file (general, edge-cases, integration)', state: 'start' },
       { stage: 'review', label: 'reviewed 1 file (general, edge-cases, integration)', state: 'done' },
-      { stage: 'verify', label: 'verifying 1 blocking finding', state: 'start' },
-      { stage: 'verify', label: 'verified 1 blocker report (1 confirmed before deduplication)', state: 'done' },
+      { stage: 'verify', label: 'checking 1 report', state: 'start' },
+      { stage: 'verify', label: 'checked 1 report: 1 blocking, 0 smaller', state: 'done' },
     ]);
     expect(stopped).toBeGreaterThanOrEqual(1);
     expect(compact.out[0]).toContain('[verified]');
@@ -1460,7 +1494,7 @@ describe('main', () => {
     const state = join(dir, 'state.json');
     const first = fake({ reply: blocker });
     await main(['--state', state, '--types', 'logic'], first.deps);
-    expect(first.sessions).toHaveLength(4);
+    expect(first.sessions).toHaveLength(5);
     expect(JSON.parse(await readFile(state, 'utf8'))).toMatchObject({ version: 1, score: 4 });
 
     const second = fake({ reply: blocker });
@@ -1907,7 +1941,7 @@ describe('secondlook --pr', () => {
       },
     });
     expect(tuiCalls).toBe(3);
-    expect(rerun.sessions).toHaveLength(4);
+    expect(rerun.sessions).toHaveLength(5);
     expect(rerun.out[0]).toContain('Confidence  4/5');
 
     // --plain skips TUI even when deps.tui is present.
@@ -2017,8 +2051,11 @@ describe('secondlook --pr', () => {
     const branch = 'feat/jobs';
     const run = fake({
       reply: (session) =>
-        session.prompt.startsWith('Another reviewer')
-          ? JSON.stringify({ verdicts: [{ n: 1, keep: true, why: 'Confirmed.' }] })
+        session.prompt.startsWith('Several reviewers')
+          ? JSON.stringify({
+              // The blocker is listed first, then its two smaller neighbours.
+              findings: [99, 0, 0].map((block, i) => ({ n: i + 1, block, mention: 99, why: 'Confirmed.' })),
+            })
           : JSON.stringify({
               findings: [10, 11, 12].map((line) => ({
                 path: 'src/jobs.ts',
@@ -2193,7 +2230,7 @@ describe('secondlook --pr', () => {
         currentBranch: branch,
       }),
     ).toBe(0);
-    expect(first.sessions).toHaveLength(4);
+    expect(first.sessions).toHaveLength(5);
 
     // `status --json` reports saved state with zero model calls.
     const st = fake();
@@ -2631,7 +2668,7 @@ describe('PR entry routes against the explicit URL', () => {
     expect(diff).toBe(repo.diff);
     expect(rules).toEqual([repo.rule]);
     expect(result).toMatchObject({ head: repo.head, score: repo === repos[0] ? 4 : 5, sources: ['AGENTS.md'] });
-    expect(sessions).toHaveLength(warm ? 0 : repo === repos[0] ? 4 : 3);
+    expect(sessions).toHaveLength(warm ? 0 : repo === repos[0] ? 5 : 3);
     if (!warm) {
       expect(sessions[0]?.prompt).toContain(repo.rule);
       expect(sessions[0]?.prompt).toContain(`Scope: ${repo.slug}`);
@@ -2645,7 +2682,7 @@ describe('PR entry routes against the explicit URL', () => {
     const key = prStateKey('one/jobs', '42');
     const run = (...extra: string[]) => launch('/two', ['-R', 'one/jobs', '--impact', 'model', ...extra], states);
     const first = await run();
-    expect(first.report.sessions).toHaveLength(5);
+    expect(first.report.sessions).toHaveLength(6);
     for (const session of first.report.sessions) expect(session).toMatchObject({ backend: 'codex', model: 'test-v1' });
     states.get(key)!.result.head = repos[1].head;
     states.get(key)!.target.base = repos[1].base;
@@ -2665,7 +2702,7 @@ describe('PR entry routes against the explicit URL', () => {
       [override, 'claude', 'sonnet'],
       [restored, 'codex', 'test-v2'],
     ] as const) {
-      expect(review.report.sessions).toHaveLength(5);
+      expect(review.report.sessions).toHaveLength(6);
       for (const s of review.report.sessions) expect(s).toMatchObject({ backend, model });
     }
     await main(['config', '--backend', 'claude', '--model', 'sonnet'], deps);
@@ -2679,12 +2716,12 @@ describe('PR entry routes against the explicit URL', () => {
     const state = join(dir!, 'raw.json');
     const args = ['--state', state];
     const first = await launch('/one', [...args, '42']);
-    expect(first.report.sessions).toHaveLength(4);
+    expect(first.report.sessions).toHaveLength(5);
     const hit = await launch(outside, [...args, url('one/jobs')]);
     expect(hit.report.sessions).toHaveLength(0);
     expect(hit.report.result).not.toHaveProperty('secondlookCacheKey');
     const changed = await launch('/two', [...args, 'one/jobs#42', '--model', 'test-v2']);
-    expect(changed.report.sessions).toHaveLength(4);
+    expect(changed.report.sessions).toHaveLength(5);
     for (const s of changed.report.sessions) expect(s).toMatchObject({ backend: 'codex', model: 'test-v2' });
     const other = await launch('/two', [...args, '42', '--model', 'test-v2']);
     expect(other.report.sessions).toHaveLength(3);

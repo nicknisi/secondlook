@@ -18,7 +18,7 @@ const host: Host = {
   tools: ['read', 'grep'],
   async run({ lens, prompt, tools, schema }) {
     const text = await myAgent.run({ prompt, tools, schema });
-    return { text, usage: { tokens: 12_000, usd: 0.04 } };
+    return { text, model: 'claude-opus-5-5', usage: { tokens: 12_000, usd: 0.04 } };
   },
   async readBase(path) {
     return gitCatFileBlob(`${base}:${path}`);
@@ -60,7 +60,7 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 | `head` | `string` | required | Head commit SHA copied into `Result.head`. |
 | `lenses` | `readonly Lens[]` | built-in | Custom review lenses. Overrides `types` and `quick` when non-empty. |
 | `sweep` | `boolean` | `false` | Thorough, uncached single pass with built-in logic lenses. Incompatible with `quick` or custom lenses. |
-| `quick` | `boolean` | `false` | Run only `general` for logic instead of `general`, `edge-cases`, and `integration`. Notes and blocker verification are unchanged. |
+| `quick` | `boolean` | `false` | Run only `general` for logic instead of `general`, `edge-cases`, and `integration`. The list is read once instead of twice. Notes are unchanged. |
 | `types` | `readonly FindingType[]` | `['logic']` | Built-in finding types (`'logic'`, `'syntax'`, `'style'`). Ignored when `lenses` is supplied. |
 | `prior` | `Result` | none | Previous `Result`. Its findings are checked by name, and only lines edited since can add new ones. |
 | `impact` | `'signals' \| 'model'` | none | Optional impact level calculation. |
@@ -72,7 +72,7 @@ Git still quotes filenames containing tabs, newlines, quotes, or backslashes eve
 
 | Member | Type | Description |
 | --- | --- | --- |
-| `run` | `(request: RunRequest) => Promise<{ text: string; usage?: Usage }>` | Runs one read-only model session. `request.lens` is the lens name, `'verify'`, or `'impact'`. The core starts sessions concurrently, so apply any concurrency limit inside `run`. |
+| `run` | `(request: RunRequest) => Promise<{ text: string; usage?: Usage; model?: string }>` | Runs one read-only model session. Return `model` for `'verify'` sessions: GPT and Claude rate findings on different scales, and without it secondlook uses the lower one, which is far too strict for GPT. `request.lens` is the lens name, `'verify'`, or `'impact'`. The core starts sessions concurrently, so apply any concurrency limit inside `run`. |
 | `readBase` | `(path: string) => Promise<string \| undefined>` | Returns file contents at the base commit, or `undefined` if missing. |
 | `tools` | `readonly Tool[]` | Read-only tools granted to sessions: any subset of `'read' \| 'grep' \| 'find' \| 'ast_search'`. May be empty. |
 | `progress` | `(event: ProgressEvent) => void` | Optional callback receiving `{ stage, label, state }` updates. |

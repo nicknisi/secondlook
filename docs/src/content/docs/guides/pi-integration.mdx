@@ -64,7 +64,7 @@ Both the command and agent tool honor the [same reviewer assignments as the CLI]
 
 `/review fix` requires a selector: a number, comma-separated list, priority, short finding ID, or `all`. It starts a turn in the current Pi session, not a nested coding CLI. It targets the review you selected in that session. List findings again if another review replaced it or another session changed the open list. Explicit targets are checked too. Editing rechecks the selected preferences and the local or PR comparison at handoff. A PR must be checked out at the reviewed GitHub head with no tracked edits. A local diff must still match. If you chose `--base`, local fixes use that ref and merge base even if the PR targets a different branch. Publishing still requires the exact PR base tip. Use `sl fix --pr 42 --print` instead if you just want the prompt.
 
-`/review --sweep` runs all three reviewers over every eligible batch from scratch, then verifies blockers. It's one review, not one model request. Use it to collect findings before fixing anything. `/review again` repeats the last review options, including sweep, but never repeats a post.
+`/review --sweep` runs all three reviewers over every eligible batch from scratch, then checks what they reported. It's one review, not one model request. Use it to collect findings before fixing anything. `/review again` repeats the last review options, including sweep, but never repeats a post.
 
 ## Fix local findings with `/high-five`
 
@@ -99,7 +99,7 @@ The extension also registers a typed `secondlook` tool that the pi agent can cal
 | `model` | `string` | configured lineup | Override all reviewer model IDs for this run. |
 | `thinking` | `string` | configured effort or `'medium'` | Override thinking for each reviewer. |
 | `sweep` | `boolean` | `false` | One fresh thorough review, without a fix loop. Incompatible with quick mode. |
-| `quick` | `boolean` | `false` | Run one general logic reviewer instead of three. Still verifies blockers. |
+| `quick` | `boolean` | `false` | Run one general logic reviewer instead of three, and one reading of its list instead of two. |
 | `fresh` | `boolean` | `false` | Ignore cached unchanged files and re-review everything. |
 | `noTools` | `boolean` | `false` | Review from the diff alone without `read`, `grep`, or `find`. |
 | `verbose` | `boolean` | `false` | Include full second-look confirmations and syntax/style note details. |

@@ -46,7 +46,7 @@ if [ "\${MOVE:-}" ]; then
   jq -nc --arg h "$PR_HEAD" --arg b "$BASE" --arg key "$MOVE" '{headRefOid:$h,baseRefOid:$b} | .[$key]="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' > "$HOME/moved"
 fi
 case "$prompt" in
-  'Another reviewer'*) reply='{"verdicts":[{"n":1,"keep":true,"why":"Queues cancelled jobs"}]}' ;;
+  'Several reviewers'*) reply='{"findings":[{"n":1,"block":99,"mention":99,"why":"Queues cancelled jobs"}]}' ;;
   'An earlier review'*'queue.push(job)'*) reply='{"verdicts":[{"n":1,"keep":true,"why":"Still queues them"}]}' ;;
   'An earlier review'*) reply='{"verdicts":[{"n":1,"keep":false,"why":"Returns first"}]}' ;;
   *'queue.push(job)'*) reply='{"findings":[{"priority":"P1","path":"jobs.ts","line":1,"title":"Cancelled job is queued again","why":"Queues cancelled jobs"}]}' ;;

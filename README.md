@@ -6,7 +6,7 @@
 
 Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
 
-A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. secondlook verifies blockers against the code and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. A lead reviewer then checks the whole list against the code and decides what is worth raising and what should hold the merge, and that gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
@@ -128,7 +128,7 @@ Fix what you agree with, then rerun `sl`, `sl <url>` or `sl again`. A second rev
 
 So the score goes up as you fix things, and only a bug in a fix can bring it back down. Edits are found by comparing the changed lines themselves, so a rebase, an amended commit, a moved base branch or a new pull request description costs nothing. Changing the reviewers, their models or `--context` starts a full review, and so does `--fresh`.
 
-Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The verification progress counts reports before duplicate removal; the final confidence score counts distinct findings.
+Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The progress line counts every report the reviewers made. The score counts only what the lead reviewer kept.
 
 To evaluate reviewer changes on the same code, see the [first-pass benchmark](bench/README.md). `pnpm bench:review pr28` lists the reference cases offline. Only `--live` calls the configured models.
 

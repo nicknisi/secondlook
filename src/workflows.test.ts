@@ -74,7 +74,8 @@ if(prompt.includes('SYNTHETIC NOTE')) {
 }
 // Every earlier finding is still there.
 const verdicts = [...prompt.matchAll(/^(\\d+)\\. \\[P\\d\\]/gm)].map(([,n])=>({n:Number(n),keep:true,why:'Unchanged.'}));
-const text = JSON.stringify(prompt.startsWith('An earlier review') ? {verdicts} : {findings});
+const ratings = [...prompt.matchAll(/^(\\d+)\\. \\S+:\\d+ /gm)].map(([,n])=>({n:Number(n),block:prompt.includes('Synthetic')?99:0,mention:99,why:'Checked.'}));
+const text = JSON.stringify(prompt.startsWith('An earlier review') ? {verdicts} : {findings:prompt.startsWith('Several reviewers') ? ratings : findings});
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
 `;
 
@@ -298,7 +299,8 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
       .filter(Boolean)
       .map((s) => JSON.parse(s))
       .filter((s) => s.cwd === local);
-    expect(prompts.length).toBe(3);
+    // Three reviewers, then two readings of what they reported.
+    expect(prompts.length).toBe(5);
     for (const { prompt } of prompts) {
       for (const marker of [
         'one pushed a',
