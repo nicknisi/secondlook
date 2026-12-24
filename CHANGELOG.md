@@ -1,5 +1,12 @@
 # @nicknisi/secondlook
 
+## 0.14.1
+
+### Patch Changes
+
+- 22c396b: Register the `secondlook` Pi tool with `exposure: "deferred"` so it loads on demand via `tool_search`, and move parameter usage details onto its tool description to keep global system-prompt rules lean.
+- 863b2e6: Activate the deferred `secondlook` Pi tool on `session_start` when `tool_search` is inactive (while still respecting `--exclude-tools`).
+
 ## 0.14.0
 
 ### Minor Changes
