@@ -2205,9 +2205,17 @@ async function reviewCmd(
           : undefined;
       // A review that started over may still have local triage. Reconcile IDs only after all model calls.
       // One that built on the last already gave every finding the ID it should have.
-      const startedOver = prior?.setup?.key !== result.setup?.key;
-      if (previous && explicitState === undefined && startedOver)
+      const startedOver =
+        prior?.setup?.key !== result.setup?.key ||
+        !result.setup?.types.every((type) => prior?.setup?.types.includes(type));
+      if (previous && explicitState === undefined && startedOver) {
+        const ids = result.findings.map((finding) => finding.id);
         reconcileFindingIds(result.findings, previous.result.findings);
+        for (const entry of result.dropped) {
+          const kept = entry.sameAs ? result.findings[ids.indexOf(entry.sameAs)] : undefined;
+          if (kept?.id) entry.sameAs = kept.id;
+        }
+      }
       let moved: string | undefined;
       if (await target.checkMoved?.()) {
         moved = id.pr

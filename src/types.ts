@@ -187,7 +187,7 @@ export interface Result {
     path: string;
     lines: string;
     guidanceTruncated?: true;
-    /** A review of later edits to it did not finish, so `lines` is from the one before. */
+    /** The review of later edits did not finish, so `lines` is from the one before. */
     pending?: true;
   }[];
   /** How the review was set up. A `prior` made another way is not reused. Absent on results from older versions. */

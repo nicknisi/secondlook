@@ -23,6 +23,8 @@ const HUNK = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/;
 const MODE = /^(old|new|new file|deleted file) mode /;
 /** Characters of a line's hash kept in a saved review. */
 const KEY = 8;
+/** How many unchanged lines git shows around a change. */
+const CONTEXT = 3;
 
 /** `a/src/x.ts` -> `src/x.ts`; `/dev/null` -> undefined. */
 function sidePath(value: string): string | undefined {
@@ -278,9 +280,8 @@ export function diffSnippet(file: ChangedFile, targetLine: number, radius = 4): 
 
 /**
  * One added or removed line: a short hash of what it says, and where it sits on the side a finding names. The first and
- * last line of a run of them also carry the unchanged line next to them, so moving a check past the code it guards is an
- * edit. The lines between don't, or editing one line would open everything added around it.
- * shortcut: only one line on each side is looked at, use more if a move past identical lines is ever missed.
+ * last line of a run of them also carry the unchanged lines next to them, as many as git shows, so moving a check past
+ * the code it guards is an edit. The lines between don't, or editing one line would open everything added around it.
  */
 function changedRows(file: ChangedFile): { key: string; at: number }[] {
   const keyOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, KEY);
@@ -289,17 +290,20 @@ function changedRows(file: ChangedFile): { key: string; at: number }[] {
   let oldLine = 0;
   let newLine = 0;
   let inHunk = false;
-  let above = '';
+  // Unchanged lines since the last run, or since the hunk began.
+  let between: string[] = [];
   let inRun = false;
+  let below = false;
   const add = (raw: string, at: number) => {
-    rows.push({ text: inRun ? raw : `${raw}\n^${above}`, at });
-    inRun = true;
+    rows.push({ text: inRun ? raw : [raw, '^', ...between.slice(-CONTEXT)].join('\n'), at });
+    inRun = below = true;
+    between = [];
   };
   for (const raw of file.text.split('\n')) {
     const match = HUNK.exec(raw);
     if (match) {
-      above = '';
-      inRun = false;
+      between = [];
+      inRun = below = false;
       oldLine = Number(match[1]);
       newLine = Number(match[2]);
       inHunk = true;
@@ -310,12 +314,12 @@ function changedRows(file: ChangedFile): { key: string; at: number }[] {
       add(raw, file.deleted ? oldLine : newLine);
       oldLine++;
     } else if (raw.startsWith(' ')) {
-      if (inRun) rows.at(-1)!.text += `\n$${raw}`;
-      above = raw;
+      if (below && between.length < CONTEXT) rows.at(-1)!.text += `\n$${raw}`;
+      between.push(raw);
       inRun = false;
       oldLine++;
       newLine++;
-    }
+    } else if (inRun && raw.startsWith('\\')) rows.at(-1)!.text += raw;
   }
   return rows.map(({ text, at }) => ({ key: keyOf(text), at }));
 }

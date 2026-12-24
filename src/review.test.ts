@@ -584,6 +584,7 @@ describe('review', () => {
       [{ ...good, block: 101 }],
       [{ ...good, mention: undefined }],
       [{ ...good, n: true }],
+      [{ ...good, why: ' ' }],
       [{ ...good, n: 2 }],
     ]) {
       const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] }, verify: { findings: verdicts } });
@@ -713,8 +714,8 @@ describe('review', () => {
       ['gpt-7', 82, 'P1'],
       ['codex', 82, 'P1'],
       ['o3', 81, 'P2'],
-      ['anthropic/claude-opus-5-5', 45, 'P1'],
-      ['claude', 44, 'P2'],
+      ['anthropic/claude-opus-5-5', 55, 'P1'],
+      ['claude', 54, 'P2'],
       ['some-new-model', 45, 'P1'],
       ['', 45, 'P1'],
     ] as const)('reads %s at %i on the scale that model uses, as a %s', async (model, block, to) => {
@@ -778,10 +779,31 @@ describe('review', () => {
       expect(result.findings).toHaveLength(3);
     });
 
+    it('does not let a wrong P0 make the P1 it was joined to one', async () => {
+      const { result } = await read(
+        [
+          [
+            { block: 0, mention: 0 },
+            { block: 99, mention: 99, sameAs: 1 },
+          ],
+        ],
+        ['P0', 'P1'],
+      );
+      expect(result).toMatchObject({ score: 4, findings: [{ priority: 'P1', title: 'Report 2' }] });
+    });
+
+    it('finds the ratings after prose with braces in it', async () => {
+      const { host } = fake({
+        general: { findings: [p1('src/a.ts', 11)] },
+        verify: 'It calls `f({ a })`.\n```json\n{"findings":[{"n":1,"block":0,"mention":99,"why":"real"}]}\n```',
+      });
+      expect((await review({ diff: A, head: 'abc' }, host)).coverage.failed).toEqual([]);
+    });
+
     it('shows the report worth a comment, not the wrong one it was joined to', async () => {
       const { result } = await read([
         [
-          { block: 0, mention: 0, why: 'wrong' },
+          { block: 60, mention: 0, why: 'wrong' },
           { block: 0, mention: 99, why: 'real', sameAs: 1 },
         ],
       ]);
@@ -799,9 +821,9 @@ describe('review', () => {
     });
 
     it.each([
-      [99, 'gpt-6.3-astra', 46, 'claude-opus-5-5', 'P1'],
-      [46, 'claude-opus-5-5', 99, 'gpt-6.3-astra', 'P1'],
-      [90, 'gpt-6.3-astra', 46, 'claude-opus-5-5', 'P2'],
+      [99, 'gpt-6.3-astra', 56, 'claude-opus-5-5', 'P1'],
+      [56, 'claude-opus-5-5', 99, 'gpt-6.3-astra', 'P1'],
+      [90, 'gpt-6.3-astra', 56, 'claude-opus-5-5', 'P2'],
     ])('weighs a %i from %s and a %i from %s together as a %s', async (first, one, second, two, to) => {
       const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] } });
       const run = host.run;

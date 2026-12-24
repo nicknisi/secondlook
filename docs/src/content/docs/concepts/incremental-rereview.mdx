@@ -53,7 +53,7 @@ Anything else goes to `Result.dropped` as "in code the last review already cover
 If nothing was edited, no session runs.
 
 - **Without tools:** Reviewers can't open other files, so files in the diff that import an edited one are sent along. This follows static relative imports in JS/TS.
-- **Failed sessions:** A file that wasn't fully reviewed keeps its old record, so its edits are still open next time.
+- **Failed sessions:** Until a second review finishes, the record of the one before it stays, so the same edits are still open next time.
 - **Notes:** A syntax or style note stays until its own line is edited.
 - **Rules:** Edits are reviewed against the current base rules. Code reviewed earlier is not reopened when a rule changes. Use `--fresh` for that.
 - **Older results:** Reviews saved before version 0.13 don't have line hashes, so the next run is a full one.

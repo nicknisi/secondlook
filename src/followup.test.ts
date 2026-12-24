@@ -184,14 +184,14 @@ describe('reviewing again after fixing what was reported', () => {
     const prior = await first();
     const { host, calls } = scripted({ find: () => [bug('src/b.ts', 3)] });
     const file = (start: number, above: string) =>
-      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},3 +${start},4 @@\n ${above}\n start();\n+const added = compute();\n end();\n`;
+      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},5 +${start},6 @@\n ${above}\n start();\n one();\n two();\n+const added = compute();\n end();\n`;
     const once = await review(
       { diff: file(10, 'old();'), head: 'one' },
-      scripted({ find: () => [bug('x.ts', 12)] }).host,
+      scripted({ find: () => [bug('x.ts', 14)] }).host,
     );
     const rebased = await review({ diff: file(90, 'moved();'), head: 'two', prior: once }, host);
     expect(calls).toEqual([]);
-    expect(rebased.findings).toMatchObject([{ id: once.findings[0]!.id, line: 92 }]);
+    expect(rebased.findings).toMatchObject([{ id: once.findings[0]!.id, line: 94 }]);
     expect(rebased).toMatchObject({ score: once.score, coverage: { cached: 1, reviewed: 0 } });
     expect(prior.setup).toBeDefined();
   });

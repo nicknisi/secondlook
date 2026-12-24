@@ -100,6 +100,7 @@ const LEAD_CHARS = 200_000;
 const BARS: readonly (readonly [model: RegExp, hold: number, comment: number])[] = [
   [/gpt-6\.3-astra/i, 97, 95],
   [/gpt|codex|openai|\bo\d/i, 82, 80],
+  [/claude|opus|sonnet|haiku/i, 55, 40],
   [/^/, 45, 35],
 ];
 /** What Greptile's first reviews of 1,663 pull requests held by size: changed lines up to, blockers and comments each. */
@@ -192,15 +193,19 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 /** The JSON object in a model's reply, whether bare, fenced, or wrapped in prose. */
 export function jsonObject(text: string): Record<string, unknown> | undefined {
-  const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
-  if (start === -1 || end < start) return undefined;
-  try {
-    const value: unknown = JSON.parse(text.slice(start, end + 1));
-    return isRecord(value) ? value : undefined;
-  } catch {
-    return undefined;
+  // The prose can have braces of its own, so a fenced block is the second guess.
+  for (const from of [0, text.lastIndexOf('```json')]) {
+    const start = text.indexOf('{', from);
+    if (from === -1 || start === -1 || end < start) continue;
+    try {
+      const value: unknown = JSON.parse(text.slice(start, end + 1));
+      if (isRecord(value)) return value;
+    } catch {
+      // Not this one.
+    }
   }
+  return undefined;
 }
 
 /** Whole files packed in order into units no larger than `max`. One file larger than `max` is a unit alone. */
@@ -505,11 +510,12 @@ function ratingsOf(text: string, count: number): Rating[] | undefined {
     const { n, block, mention, why, sameAs } = item;
     if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > count || ratings[n - 1]) return undefined;
     for (const each of [block, mention]) if (typeof each !== 'number' || !(each >= 0 && each <= 100)) return undefined;
+    if (typeof why !== 'string' || !why.trim()) return undefined;
     ratings[n - 1] = {
       block: block as number,
       mention: mention as number,
-      why: typeof why === 'string' ? why.trim() : '',
-      sameAs: typeof sameAs === 'number' && Number.isInteger(sameAs) && sameAs <= count && sameAs !== n ? sameAs : 0,
+      why: why.trim(),
+      sameAs: typeof sameAs === 'number' && Number.isInteger(sameAs) && sameAs < n ? sameAs : 0,
     };
   }
   return ratings;
@@ -540,13 +546,16 @@ function settle(
   for (const members of groups.values()) {
     const block = Math.max(...members.map((index) => mean(index, 'block')));
     const mention = Math.max(...members.map((index) => mean(index, 'mention')));
-    const worth = (index: number) => mean(index, 'block') * 1000 + mean(index, 'mention');
-    const best = members.reduce((a, b) => (worth(b) > worth(a) ? b : a));
+    const by = block >= 0 ? 'block' : 'mention';
+    const best = members.reduce((a, b) => (mean(b, by) > mean(a, by) ? b : a));
     const finding = reports[best]!;
     const why = readings[0]![best]!.why;
-    if (why) finding.check = why;
+    finding.check = why;
     const claimed = finding.priority;
-    if (block >= 0) finding.priority = members.some((index) => reports[index]!.priority === 'P0') ? 'P0' : 'P1';
+    if (block >= 0)
+      finding.priority = members.some((index) => reports[index]!.priority === 'P0' && mean(index, 'block') >= 0)
+        ? 'P0'
+        : 'P1';
     else if (mention >= 0) finding.priority = 'P2';
     else {
       for (const index of members) dropped.push({ finding: reports[index]!, reason: `${MINOR}${why}` });
@@ -748,7 +757,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const read = new Map((prior?.files ?? []).map((file) => [file.path, file]));
   const edited = new Map(files.map((file) => [file.path, editedLines(file, read.get(file.path)?.lines)]));
   // Files that were part of the change and are now back to how they were. Their callers may still expect the change.
-  const gone = new Set([...read.keys()].filter((path) => !byPath.has(path)));
+  const present = new Set(changed.map((file) => file.path));
+  const gone = new Set([...read.keys()].filter((path) => !present.has(path)));
   const moved = new Set([
     ...files
       .filter((file) => edited.get(file.path)!.length > 0 || read.get(file.path)?.pending)
@@ -870,7 +880,11 @@ export async function review(input: Input, host: Host): Promise<Result> {
   for (const finding of prior?.findings ?? []) {
     const file = byPath.get(finding.path);
     if (!file) {
-      dropped.push({ finding, reason: `${RESOLVED}the file is no longer part of this change` });
+      const ignored = present.has(finding.path);
+      dropped.push({
+        finding,
+        reason: ignored ? 'its file is ignored now' : `${RESOLVED}the file is no longer part of this change`,
+      });
       continue;
     }
     const line = relocated(file, finding, custom !== undefined);
@@ -898,7 +912,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       continue;
     }
     const main = sameAs && prior!.findings.find((f) => f.id === sameAs);
-    if (!main || main.path === finding.path) continue;
+    if (!main || (main.path === finding.path && main.line === finding.line)) continue;
     twins.set(copy, sameAs);
     tracked.push(copy);
   }
@@ -974,9 +988,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     return { unit, guidance };
   };
   const discover = async (batch: ReturnType<typeof makeBatch>, lens: Lens, agenda?: string) => {
-    const followup = prior
-      ? followupGuide(editsOf(batch.unit.files, edited, gone), [...open, ...tracked].filter(counts))
-      : '';
+    const followup = prior ? followupGuide(editsOf(files, edited, gone), [...open, ...tracked].filter(counts)) : '';
     const reply = await ask(
       lens.name,
       lensPrompt(
@@ -1185,16 +1197,19 @@ export async function review(input: Input, host: Host): Promise<Result> {
   for (const [entry, finding] of repeats) if (finding.id) entry.sameAs = finding.id;
   const reviewed = batches.filter((batch) => batch.complete).flatMap((batch) => batch.unit.files);
   const finished = new Set([...cached, ...reviewed]);
-  // Anything left unfinished keeps the record of the review before it, so the next run picks up the same edits.
-  const progress = files.flatMap((file): Result['files'] => {
-    const before = read.get(file.path);
-    if (!finished.has(file)) return before ? [{ ...before, pending: true }] : [];
-    const limited = limitedGuidance.has(file.path);
-    return [{ path: file.path, lines: reviewedLines(file), ...(limited ? { guidanceTruncated: true } : {}) }];
-  });
-  // Until its callers have been read, a file that was taken back is still news to the next review.
-  if (reviewed.length < fresh.length) for (const path of gone) progress.push({ ...read.get(path)!, pending: true });
-  const unasked = new Set(tracked.map((finding) => finding.path));
+  // A follow-up that did not finish counts for nothing here: what an edit breaks can be in the part nobody read. So the
+  // record of the review before it stays, and the next run asks about the same edits.
+  const unasked = new Set([...moved, ...incomplete, ...tracked.map((finding) => finding.path)]);
+  const progress: Result['files'] =
+    prior && (recheckFailed || incomplete.size > 0 || reviewed.length < fresh.length)
+      ? prior.files.map((file) => (unasked.has(file.path) ? { ...file, pending: true } : file))
+      : files
+          .filter((file) => finished.has(file))
+          .map((file) => ({
+            path: file.path,
+            lines: reviewedLines(file),
+            ...(limitedGuidance.has(file.path) ? { guidanceTruncated: true as const } : {}),
+          }));
   const coverage = { files: files.length, reviewed: reviewed.length, cached: cached.length, failed };
   const impact = await staked;
   const appliedRules = files.flatMap(({ path }) => {
@@ -1210,9 +1225,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     findings,
     dropped,
     coverage,
-    files: recheckFailed
-      ? prior!.files.map((file) => (moved.has(file.path) || unasked.has(file.path) ? { ...file, pending: true } : file))
-      : progress,
+    files: progress,
     setup,
     tools: [...host.tools],
     ...(impact ? { impact } : {}),
