@@ -8,7 +8,7 @@ import BrandBanner from '../../../components/BrandBanner.astro';
 
 <BrandBanner />
 
-**secondlook** is bring-your-own-model code review that checks its own work. It reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass to verify every blocking finding against the actual code, and scores the change from 1 to 5.
+**secondlook** is bring-your-own-model code review that checks its own work. It reviews a branch or GitHub pull request through isolated read-only sessions, runs a second pass to check every finding against the actual code, and scores the change from 1 to 5.
 
 Use it as your only PR reviewer on personal repos without paying a bot subscription, or run it before pushing alongside Greptile or CodeRabbit at work. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
@@ -80,7 +80,7 @@ To pick a specific backend, compare against another base, or run without the TUI
 ```bash
 sl review --backend anthropic # force direct Anthropic API (or claude, codex, openai, pi)
 sl review --base main     # run an incremental review against main
-sl review --quick         # use one logic reviewer instead of three, still verifying blockers
+sl review --quick         # use one logic reviewer instead of three
 sl review --fresh         # ignore file cache and re-review everything
 sl --plain                # print plain terminal output instead of the TUI
 ```

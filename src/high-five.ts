@@ -37,17 +37,18 @@ const run = promisify(execFile);
 const noFollow = constants.O_RDONLY | constants.O_NOFOLLOW;
 
 // Keep the CLI's exact comparison and settings without reading or replacing the user's saved review.
-async function review(base: string, deps: Deps) {
+// Each round builds on the one before, so it checks the last fix instead of starting the search over.
+async function review(base: string, deps: Deps, before?: ReviewState) {
   let result: Result | undefined;
   let saved: ReviewState | undefined;
-  const code = await main(['review', '--fresh', '--json', ...(base ? ['--base', base] : [])], {
+  const code = await main(['review', '--json', ...(base ? ['--base', base] : [])], {
     ...deps,
     gh: async (args, stdin, cwd) => {
       if (args[0] !== 'pr' || args[1] !== 'view') throw new Error('Local reviews only');
       return deps.gh(args, stdin, cwd);
     },
     stateStore: async () => ({
-      load: async () => undefined,
+      load: async () => before,
       save: async (_, state) => {
         saved = state;
       },
@@ -386,9 +387,11 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
     const seen = new Set([expected]);
     let basis: string | undefined;
     let previous: { score: number; count: number } | undefined;
+    let before: ReviewState | undefined;
     for (let round = 1; round <= 5; round++) {
       ui.status(`/high-five · review ${round}/5`);
-      const { result, saved } = await review(base, deps);
+      const { result, saved } = await review(base, deps, before);
+      before = saved;
       const { score, findings, coverage, files } = result;
       baseTip = result.scope?.baseTip;
       const current = JSON.stringify([saved.target, baseTip, result.scope?.baseRef, saved.options, result.tools]);
@@ -403,9 +406,8 @@ export async function highFive(base: string, deps: Deps, ui: Controls): Promise<
       if (skipped.length) log.push(`Not reviewed: ${skipped.map((f) => clean(f.path)).join(', ')}`);
       if (
         !coverage.files ||
-        coverage.cached ||
         coverage.failed.length ||
-        coverage.reviewed !== coverage.files ||
+        coverage.reviewed + coverage.cached !== coverage.files ||
         files.length !== coverage.files ||
         skipped.length
       )

@@ -146,7 +146,7 @@ See [CodeRabbit Thread Scoring](/guides/coderabbit-threads/) for how thread seve
 | `backend` | `auto` (empty) | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. Empty auto-detects installed CLIs then `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`. |
 | `model` | Backend default | Model id for the review sessions (for example `claude-sonnet-4-6` or `gpt-5.4`). |
 | `thinking` | CLI default (`medium`) | Thinking level for the review sessions. |
-| `quick` | `false` | Run one general logic reviewer instead of three per batch. Still verifies blockers. Applies only to `source: review`. |
+| `quick` | `false` | Run one general logic reviewer instead of three per batch, and one reading of its list instead of two. Applies only to `source: review`. |
 | `no-tools` | `false` | Disable model tools for reviews. Requires an explicit supported backend. |
 | `types` | CLI default (`logic`) | Finding types (`logic`, `syntax`, `style`, or `all`). |
 | `min-score` | none | Fail the job when the score is below this (1 to 5). The comment/review is still posted either way. |

@@ -66,7 +66,7 @@ describe('fromThreads', () => {
     expect(result).toMatchObject({
       version: 1,
       head: HEAD,
-      score: 3,
+      score: 4,
       origin: '3 open CodeRabbit threads (0 resolved)',
     });
     expect(result.findings[0]).toEqual({
@@ -78,8 +78,8 @@ describe('fromThreads', () => {
       why: 'https://github.com/o/r/pull/1#discussion_r1',
       lens: 'coderabbit',
     });
-    expect(fromThreads(reply([thread('Critical')])).score).toBe(2);
-    expect(fromThreads(reply([thread('Major'), thread('Major')])).score).toBe(2);
+    expect(fromThreads(reply([thread('Critical')])).score).toBe(3);
+    expect(fromThreads(reply([thread('Major'), thread('Major')])).score).toBe(3);
     expect(fromThreads(reply([thread('Minor'), thread('Minor')])).score).toBe(4);
   });
 
@@ -96,7 +96,7 @@ describe('fromThreads', () => {
       reply([thread('Major', { resolved: true }), thread('Critical', { login: 'a-person' }), thread('Minor')]),
     );
     expect(result.findings.map((finding) => finding.priority)).toEqual(['P2']);
-    expect(result).toMatchObject({ score: 5, origin: '1 open CodeRabbit thread (1 resolved)' });
+    expect(result).toMatchObject({ score: 4, origin: '1 open CodeRabbit thread (1 resolved)' });
   });
 
   it('lists trivial and info threads as notes that do not change the score', () => {
@@ -109,7 +109,7 @@ describe('fromThreads', () => {
     const result = fromThreads(reply([thread('', { text: 'Something looks off here.' })]));
     expect(result.findings[0]).toMatchObject({ priority: 'P1', title: '(untitled)' });
     expect(result.findings[0]?.why).toContain('Severity not recognized');
-    expect(result.score).toBe(3);
+    expect(result.score).toBe(4);
   });
 
   it('uses the original line for a thread on a line that has since moved', () => {

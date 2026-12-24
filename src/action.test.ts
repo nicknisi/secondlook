@@ -68,6 +68,7 @@ fi
 echo "## Confidence Score: 3/5"
 echo "<sub>Last reviewed commit: \${REVIEWED_HEAD:-${sha}}</sub>"
 echo "args: $*"
+echo "context: \${SECONDLOOK_ACTION_CONTEXT:-}"
 echo "review sees: \${GH_TOKEN:-nothing} \${GITHUB_TOKEN:-nothing}"
 exit "\${FAKE_STATUS:-0}"
 `;
@@ -232,19 +233,20 @@ cp '${dir}/review' node_modules/.bin/secondlook
       PR_TITLE: 'Dev preview prototype',
     });
     const body = await posted;
-    expect(body).toContain(
-      '--model some/model --thinking high --quick --types all --impact signals --context=Dev preview prototype',
-    );
+    expect(body).toContain('--model some/model --thinking high --quick --types all --impact signals');
+    // Not as --context: that would start the review over whenever the description is edited.
+    expect(body).toContain('context: Dev preview prototype');
+    expect(body).not.toContain('--context');
   });
 
-  it('passes the pull request title and body as --context without expanding shell syntax, and honors explicit CONTEXT', async () => {
+  it('passes the pull request title and body without expanding shell syntax, and an explicit CONTEXT as --context', async () => {
     const marker = join(dir, 'ran');
     const { posted } = run({
       PR_TITLE: '- Fix auth $(touch "' + marker + '")',
       PR_BODY: 'Details with `backticks` and "quotes"',
     });
     const body = await posted;
-    expect(body).toContain(`--context=- Fix auth $(touch "${marker}")\n\nDetails with \`backticks\` and "quotes"`);
+    expect(body).toContain(`context: - Fix auth $(touch "${marker}")\n\nDetails with \`backticks\` and "quotes"`);
     await expect(readFile(marker, 'utf8')).rejects.toThrow('ENOENT');
 
     const explicit = await run({

@@ -6,7 +6,7 @@
 
 Bring-your-own-model code review that checks its own work. Use it as your only PR reviewer on personal repos without paying a $24 to $30/month bot subscription, or run it locally before pushing as a second opinion alongside Greptile or CodeRabbit at work.
 
-A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. secondlook verifies blockers against the code and gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer and the same blocker verification. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
+A normal `sl` run checks correctness and edge cases in parallel. On larger changes the integration reviewer then checks the full diff with a list of ranges that have no report yet. It can regroup files to see producers and consumers together, without adding discovery sessions. A lead reviewer then checks the whole list against the code and decides what is worth raising and what should hold the merge, and that gives you one score from 1 to 5. Use `--quick` for a lower-cost review with one general reviewer. It reads what your repository already has (`AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`) from the base commit, with no config folder of its own.
 
 **Full documentation:** [secondlook.nisi.sh](https://secondlook.nisi.sh)
 
@@ -121,9 +121,14 @@ Use an exact GitHub repository or absolute checkout root. Omit `paths` for the w
 
 ## Follow-up reviews
 
-After a normal push, rerun `sl <url>` or `sl again`. For a verified fast-forward on the same PR and base, secondlook rechecks changed files, earlier logic findings, and affected relative JS/TS callers in the diff. Other clean files can stay cached. A force-push, unavailable history, changed base or changed reviewer settings requires a fresh comparison. Use `--fresh` for a complete review, especially for changes connected by dynamic imports, aliases or runtime configuration.
+Fix what you agree with, then rerun `sl`, `sl <url>` or `sl again`. A second review does not start the search over:
 
-Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The verification progress counts reports before duplicate removal; the final confidence score counts distinct findings.
+- **It checks every earlier finding by name** and says what fixed it, or what is still missing.
+- **It reviews only the lines you edited since.** A new finding has to point at one of those edits, or name the edit that caused it. Anything else it notices in code it already reviewed is set aside and does not change the score, unless it is a P0 that the second look confirms (or could not check, in which case the next run asks again).
+
+So the score goes up as you fix things, and only a bug in a fix can bring it back down. Edits are found by comparing the changed lines themselves, so a rebase, an amended commit, a moved base branch or a new pull request description costs nothing. Changing the reviewers, their models or `--context` starts a full review, and so does `--fresh`.
+
+Pi session receipts separate provider cache reads and writes from input and output when the provider reports them. Those cache reads are not secondlook file-cache hits. The progress line counts every report the reviewers made. The score counts only what the lead reviewer kept.
 
 To evaluate reviewer changes on the same code, see the [first-pass benchmark](bench/README.md). `pnpm bench:review pr28` lists the reference cases offline. Only `--live` calls the configured models.
 
@@ -131,7 +136,7 @@ To evaluate reviewer changes on the same code, see the [first-pass benchmark](be
 
 Use `sl review --sweep` or `/review --sweep` in Pi when you want one consolidated list before editing. Sweep reads the tracked diff afresh, asks all three logic reviewers to check every hunk, and checks blockers for duplicate root causes. One pass can use several model calls. It does not guarantee every bug is found. Unlike `/high-five`, it does not edit or retry.
 
-In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. The comparison distinguishes new and remaining findings from those not reported again; an omitted finding is not proof of a fix.
+In Pi, run `/review findings`, then `/review fix 1,3` or `/review fix P1` to have the current agent address just those findings. Use `/review again` after editing. It checks each earlier finding and lists it as fixed or remaining.
 
 For a bounded fix loop, run `/high-five [base]` in a trusted Pi session at the repository root. It tests approved JS/TS expression changes in a disposable copy, then applies passing changes locally and re-reviews. It stops within five reviews, never stages or posts, and refuses unsupported test scripts. See the [Pi guide](https://secondlook.nisi.sh/guides/pi-integration/#fix-local-findings-with-high-five) for the exact limits.
 

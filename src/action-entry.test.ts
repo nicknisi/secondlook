@@ -46,7 +46,9 @@ if [ "\${MOVE:-}" ]; then
   jq -nc --arg h "$PR_HEAD" --arg b "$BASE" --arg key "$MOVE" '{headRefOid:$h,baseRefOid:$b} | .[$key]="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' > "$HOME/moved"
 fi
 case "$prompt" in
-  'Another reviewer'*) reply='{"verdicts":[{"n":1,"keep":true,"why":"Queues cancelled jobs"}]}' ;;
+  'Several reviewers'*) reply='{"findings":[{"n":1,"block":99,"mention":99,"why":"Queues cancelled jobs"}]}' ;;
+  'An earlier review'*'queue.push(job)'*) reply='{"verdicts":[{"n":1,"keep":true,"why":"Still queues them"}]}' ;;
+  'An earlier review'*) reply='{"verdicts":[{"n":1,"keep":false,"why":"Returns first"}]}' ;;
   *'queue.push(job)'*) reply='{"findings":[{"priority":"P1","path":"jobs.ts","line":1,"title":"Cancelled job is queued again","why":"Queues cancelled jobs"}]}' ;;
   *) reply='{"findings":[]}' ;;
 esac
@@ -145,13 +147,16 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
       expect(JSON.parse(read('review'))).toMatchObject({
         commit_id: head,
         event: 'COMMENT',
-        body: expect.stringContaining('3/5'),
+        body: expect.stringContaining('4/5'),
         comments: [{ path: 'jobs.ts', line: 1, body: expect.stringContaining('Cancelled job is queued again') }],
       });
       expect(git('rev-parse', 'HEAD')).toBe(merge);
       expect(read('repo/jobs.ts')).toContain('dirty edit');
       expect(existsSync(join(repo, 'untracked'))).toBe(true);
-      run('summary', 1);
+      // Editing the description of a reviewed pull request costs nothing.
+      const paid = read('prompts').length;
+      run('summary', 1, { PR_TITLE: 'Stop cancelled jobs', PR_BODY: 'Edited after the review.' });
+      expect(read('prompts')).toHaveLength(paid);
       expect(read('comment')).toContain('Cancelled job is queued again');
       expect(read('comment')).toContain('Pushed PR someone/repo');
       git('switch', '-qf', 'topic');
@@ -163,7 +168,7 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
       const second = JSON.parse(read('review'));
       expect(second.commit_id).toBe(head);
       expect(second.comments ?? []).toEqual([]);
-      expect(second.body).toContain('3/5');
+      expect(second.body).toContain('4/5');
       const nextPrompt = read('prompts').slice(beforePush);
       expect(nextPrompt).toContain('An earlier review');
       expect(nextPrompt).toContain('export const unrelated');

@@ -14,7 +14,7 @@ Installing `@nicknisi/secondlook` exposes two identical commands: `secondlook` a
 | `secondlook doctor [--json]` | None | Check installed CLIs, key presence, and active reviewer assignments without contacting providers. |
 | `secondlook models [reviewer]` | None | Edit an assignment interactively or pass flags. Use `--list` or `--json` to print the lineup. |
 | `secondlook config [--backend name] [--model id]` | None | Show saved and effective settings or update defaults in `$XDG_CONFIG_HOME/secondlook/config.json` (default `~/.config/secondlook/config.json`). |
-| `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. Uses cached unchanged files by default; pass `--fresh` to ignore cache. |
+| `secondlook review [options] [pr]` | Yes (incremental) | Forces a review run now. After an earlier review it checks those findings and your edits; pass `--fresh` to start over. |
 | `secondlook show [pr]` | None | Render a saved result. Use `--json` for the full result. |
 | `secondlook findings [pr]` | None | List open logic findings, numbered with short IDs. `--all` includes notes, `--json` includes full IDs. |
 | `secondlook history` | None | Latest saved review per target here, up to 20. |
@@ -41,7 +41,7 @@ The public default is `auto`. The optional `reviewers` object in the user config
 }
 ```
 
-The roles are `general`, `edge-cases`, `integration`, `verify` (blockers), `notes` (syntax/style), and `impact` (only with `--impact model`). Omitted settings inherit the default. A different backend does not inherit the default model. A Pi model uses the full `provider/id` syntax. Thinking defaults to `medium`; backends may map levels or omit unsupported settings.
+The roles are `general`, `edge-cases`, `integration`, `verify` (the lead reviewer, which checks every finding), `notes` (syntax/style), and `impact` (only with `--impact model`). Omitted settings inherit the default. A different backend does not inherit the default model. A Pi model uses the full `provider/id` syntax. Thinking defaults to `medium`; backends may map levels or omit unsupported settings.
 
 ```bash
 sl doctor
@@ -88,9 +88,9 @@ secondlook review [options] [<pr-number | owner/repo#number | pr-url>]
 | `--base <ref>` | PR base or local Git default | Base ref to compare the working tree against (from merge base with `HEAD`). Cannot be combined with `--pr`. |
 | `--post [summary\|inline]` | none | Post the review to the PR. `summary` (default) upserts one sticky `<!-- secondlook -->` comment; `inline` posts hunk findings as inline review threads plus a summary. |
 | `--inline` | off | Shorthand for `--post inline`. |
-| `--sweep` | off | One thorough pass, no prior findings or cached files. All three logic reviewers per batch plus verification. Cannot combine with `--quick` or notes-only review. |
-| `--quick` | off | Run one general logic reviewer per batch instead of three. Blocker verification and requested notes are unchanged. |
-| `--fresh` | off | Ignore cached unchanged files from saved state and re-review every file from scratch. |
+| `--sweep` | off | One thorough pass, no prior findings or cached files. All three logic reviewers per batch plus the second look. Cannot combine with `--quick` or notes-only review. |
+| `--quick` | off | Run one general logic reviewer per batch instead of three, and one reading of its list instead of two. Requested notes are unchanged. |
+| `--fresh` | off | Ignore the saved review and search the whole change again. |
 | `--backend <name>` | `SECONDLOOK_BACKEND`, saved default, or `auto` | Model backend: `auto`, `pi`, `claude`, `codex`, `anthropic`, or `openai`. `auto` checks installed CLIs (`pi`, `claude`, `codex`) then `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` / `OPENAI_BASE_URL`. |
 | `--model <id>` | `SECONDLOOK_MODEL`, saved model for the backend, or backend default | Applies to every review session. Interactive Pi reviews need a model. Changing the backend does not transfer a saved model to the new backend. |
 | `--thinking <level>` | `medium` | Thinking / reasoning effort level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). |

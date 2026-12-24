@@ -44,7 +44,13 @@ export interface ProgressEvent {
 /** Everything the core needs from its caller. The core does no I/O of its own. */
 export interface Host {
   /** Run one read-only model session and return its final text. The core runs each stage concurrently; hosts that need a limit queue here. */
-  run(request: RunRequest): Promise<{ text: string; usage?: Usage; onInvalid?: () => void }>;
+  run(request: RunRequest): Promise<{
+    text: string;
+    usage?: Usage;
+    /** Which model answered. The second look reads its ratings on that model's scale, so pass it when you know it. */
+    model?: string;
+    onInvalid?: () => void;
+  }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
   /** Read-only tools this host grants its review sessions. May be empty. */
@@ -77,7 +83,7 @@ export interface Finding {
   /** Suggested repair, not evidence for verification. Older results may not include one. */
   fix?: string;
   lens: string;
-  /** What the second look said about a P0 or P1, whether it kept or downgraded it. */
+  /** What the second look said about it, whether it kept or downgraded it. */
   check?: string;
   /** The priority before the second look downgraded it to P2. */
   was?: Priority;
@@ -160,16 +166,32 @@ export interface Result {
     previousCounts?: Record<Priority, number>;
     added: string[];
     remaining: number;
+    /** Findings of the last review that this one checked and found fixed. */
+    fixed?: number;
+    /** The ones that are gone without anybody checking. */
     notReported: string[];
   };
   head: string;
   score: Score;
   findings: Finding[];
   /** Findings left out of the score, and why. Kept so nothing a lens said is lost silently. */
-  dropped: { finding: Finding; reason: string }[];
+  dropped: {
+    finding: Finding;
+    reason: string;
+    /** ID of the finding this one repeats, when it was reported in more than one place. */
+    sameAs?: string;
+  }[];
   coverage: Coverage;
-  /** Files fully reviewed or carried over. The hash covers a file's hunks, its rules, the lenses and the tools. Pass the Result back as `prior` to skip the files where none of those moved. */
-  files: { path: string; hash: string; guidanceTruncated?: true }[];
+  /** Files fully reviewed, and what was read in each: a hash for every added or removed line. Pass the Result back as `prior` to review only what was edited since. */
+  files: {
+    path: string;
+    lines: string;
+    guidanceTruncated?: true;
+    /** The review of later edits did not finish, so `lines` is from the one before. */
+    pending?: true;
+  }[];
+  /** How the review was set up. A `prior` made another way is not reused. Absent on results from older versions. */
+  setup?: { key: string; types: FindingType[] };
   /** The tools the reviewers had. */
   tools: Tool[];
   /** Present only when the host asked for it. It does not change the score. */
@@ -193,7 +215,7 @@ export interface Input {
   sweep?: boolean;
   /** What the built-in review looks for. Defaults to `['logic']`. Not used when `lenses` is given. */
   types?: readonly FindingType[];
-  /** The last Result for this change, to review only what moved since. */
+  /** The last Result for this change. Its findings are checked by name, and only lines edited since can add new ones. */
   prior?: Result;
   /** Also say how much is at stake: `signals` is plain code and costs nothing, `model` adds one session that can only raise it. Off by default. */
   impact?: 'signals' | 'model';

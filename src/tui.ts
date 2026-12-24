@@ -427,7 +427,7 @@ export function runTui(options: TuiOptions): Promise<TuiOutcome> {
 
   const scorePalette = (score: number): { fg: Rgb; bg: Rgb; ansi: string; vibe: string } => {
     if (score === 5) return { fg: C.emerald, bg: C.okBg, ansi: '1;32', vibe: 'ship it' };
-    if (score === 4) return { fg: C.sky, bg: C.p2Bg, ansi: '1;36', vibe: 'minor nits' };
+    if (score === 4) return { fg: C.sky, bg: C.p2Bg, ansi: '1;36', vibe: 'nearly there' };
     if (score === 3) return { fg: C.amber, bg: C.p1Bg, ansi: '1;33', vibe: 'hold up' };
     if (score === 2) return { fg: C.coral, bg: C.p0Bg, ansi: '1;31', vibe: 'needs fixes' };
     return { fg: C.coral, bg: C.p0Bg, ansi: '1;31', vibe: 'hard stop' };

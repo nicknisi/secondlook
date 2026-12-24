@@ -72,7 +72,10 @@ const findings = ['a','b'].filter(f=>prompt.includes('+++ b/'+f+'.js')).map(f=>(
 if(prompt.includes('SYNTHETIC NOTE')) {
   findings.splice(0,findings.length,...['a','b'].map(f=>({path:f+'.js',line:1,type:'logic',priority:'P0',title:'Synthetic '+f,why:'Fixture only'})));
 }
-const text = JSON.stringify({findings});
+// Every earlier finding is still there.
+const verdicts = [...prompt.matchAll(/^(\\d+)\\. \\[P\\d\\]/gm)].map(([,n])=>({n:Number(n),keep:true,why:'Unchanged.'}));
+const ratings = [...prompt.matchAll(/^(\\d+)\\. \\S+:\\d+ /gm)].map(([,n])=>({n:Number(n),block:prompt.includes('Synthetic')?99:0,mention:99,why:'Checked.'}));
+const text = JSON.stringify(prompt.startsWith('An earlier review') ? {verdicts} : {findings:prompt.startsWith('Several reviewers') ? ratings : findings});
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text}]}}));
 `;
 
@@ -296,7 +299,8 @@ describe.skipIf(process.platform === 'win32')('installed sl workflows', () => {
       .filter(Boolean)
       .map((s) => JSON.parse(s))
       .filter((s) => s.cwd === local);
-    expect(prompts.length).toBe(3);
+    // Three reviewers, then two readings of what they reported.
+    expect(prompts.length).toBe(5);
     for (const { prompt } of prompts) {
       for (const marker of [
         'one pushed a',
@@ -411,7 +415,7 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
   }, 20000);
 
   it.each([false, true])(
-    'rechecks changes, prior findings and affected callers only after a fast-forward (raw=%s)',
+    'checks earlier findings and edits after a push, and nothing after a force-push or a base advance (raw=%s)',
     (raw) => {
       const name = raw ? 'raw-history' : 'saved-history';
       const cwd = makeRepo(name);
@@ -442,18 +446,18 @@ console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',tex
       const prompts = read('prompts').slice(start);
       expect(updated.head).toBe(next);
       expect(prompts).toContain('+++ b/dep.ts');
-      expect(prompts).toContain('+++ b/caller.ts');
       expect(prompts).toContain('An earlier review');
+      expect(prompts).toContain('Finding a');
       expect(prompts).not.toContain('+++ b/unrelated.ts');
-      expect(updated.coverage).toMatchObject({ reviewed: 4, cached: 4, failed: [] });
+      expect(updated.coverage).toMatchObject({ reviewed: 1, cached: 7, failed: [] });
       expect(review().usage.runs).toBe(0);
       expect(review('--fresh').coverage.cached).toBe(0);
       const rewritten = g('commit-tree', 'HEAD^{tree}', '-p', 'release', '-m', 'force push');
       publish(rewritten);
-      expect(review().coverage.cached).toBe(0);
+      expect(review()).toMatchObject({ head: rewritten, usage: { runs: 0 }, coverage: { cached: 8 } });
       const tip = g('commit-tree', 'release^{tree}', '-p', 'release', '-m', 'advance base');
       publish(rewritten, tip);
-      expect(review().coverage.cached).toBe(0);
+      expect(review()).toMatchObject({ scope: { baseTip: tip }, usage: { runs: 0 }, coverage: { cached: 8 } });
     },
     40000,
   );

@@ -113,7 +113,8 @@ describe('/high-five', () => {
     const initial = git('rev-parse', 'HEAD');
     const initialSource = read();
     const session = vi.fn<Deps['session']>(async ({ prompt }) => {
-      const findings = (repeat ? initialSource : read()).split('\n').flatMap((line, i) =>
+      const lines = (repeat ? initialSource : read()).split('\n');
+      const findings = lines.flatMap((line, i) =>
         line.includes('a - b')
           ? [
               {
@@ -126,7 +127,14 @@ describe('/high-five', () => {
             ]
           : [],
       );
-      const verdicts = findings.map((_, i) => ({ n: i + 1, keep: true, why: 'Confirmed subtraction.' }));
+      // Answers for the findings it is asked about, new or earlier, from the file as it is now.
+      const verdicts = Array.from(prompt.matchAll(/^(\d+)\. .* Subtracts in add(\d+)$/gm), ([, n, i]) => ({
+        n: Number(n),
+        keep: lines[Number(i)]?.includes('a - b') ?? false,
+        why: 'Read the line.',
+      }));
+      const ratings = verdicts.map(({ n, keep, why }) => ({ n, block: keep ? 99 : 0, mention: keep ? 99 : 0, why }));
+      if (prompt.startsWith('Several reviewers')) return { text: JSON.stringify({ findings: ratings }) };
       return { text: JSON.stringify(prompt.includes('"verdicts"') ? { verdicts } : { findings }) };
     });
     const runGit = vi.fn(cli.realDeps(cwd).git);
@@ -163,20 +171,20 @@ describe('/high-five', () => {
     return { cwd, run, read, write, session, complete, git, runGit, gh, confirm, configPath };
   }
 
-  it('reproduces the bug, checks a fix, then runs all reviewers afresh', async () => {
+  it('reproduces the bug, checks a fix, then asks whether it worked', async () => {
     const { cwd, run, read, session, complete } = repo();
     const test = () => execFileSync(process.execPath, ['--test'], { cwd, stdio: 'pipe' });
     expect(test).toThrow();
     const report = await run();
-    expect(report).toContain('Review 1: 3/5');
+    expect(report).toContain('Review 1: 4/5');
     expect(report).toContain('Skipped untracked: private.txt');
     expect(report).toContain('node --test: 0 passed, 1 failed');
     expect(report).toContain('node --test: 1 passed');
     expect(report).toContain('Review 2: 5/5');
     expect(report).toContain('Clean 5/5');
-    expect(session).toHaveBeenCalledTimes(7);
+    expect(session).toHaveBeenCalledTimes(9);
     expect(complete).toHaveBeenCalledOnce();
-    for (const [request] of session.mock.calls.slice(-3)) expect(request.prompt).toContain('a + b');
+    for (const [request] of session.mock.calls.slice(-4)) expect(request.prompt).toContain('a + b');
     expect(read()).toBe('// staged work\nexports.add1 = (a, b) => a + b;\n// unrelated edit\n');
     expect(test).not.toThrow();
   });
@@ -508,7 +516,10 @@ describe('/high-five', () => {
           : bug
             ? [{ ...note, title: 'Subtracts instead of adding' }]
             : [];
-        return { text: JSON.stringify({ findings }) };
+        const verdicts = [{ n: 1, keep: bug, why: 'Read the line.' }];
+        const ratings = [{ n: 1, block: 0, mention: 99, why: 'Read the line.' }];
+        if (prompt.startsWith('Several reviewers')) return { text: JSON.stringify({ findings: ratings }) };
+        return { text: JSON.stringify(prompt.startsWith('An earlier review') ? { verdicts } : { findings }) };
       });
       const report = await run();
       expect(report).toContain(note.title);
@@ -639,7 +650,7 @@ describe('/high-five', () => {
       content: [{ type: 'text', text: JSON.stringify({ line: `exports.add1 = (a, b) => ${expression};` }) }],
     });
     expect(await run()).toContain(reason);
-    expect(session).toHaveBeenCalledTimes(4);
+    expect(session).toHaveBeenCalledTimes(5);
     expect(read()).toBe(before);
   });
 
@@ -1154,8 +1165,8 @@ describe('/review', () => {
           });
         }
         return {
-          text: prompt.startsWith('Another reviewer')
-            ? '{"verdicts":[{"n":1,"keep":true,"why":"Line 2 adds it."}]}'
+          text: prompt.startsWith('Several reviewers')
+            ? '{"findings":[{"n":1,"block":99,"mention":99,"why":"Line 2 adds it."}]}'
             : '{"findings":[]}',
         };
       },
@@ -1192,9 +1203,9 @@ describe('/review', () => {
     expect(sent[0]).toMatchObject({
       customType: 'review',
       display: true,
-      details: { result: { score: 3 } },
+      details: { result: { score: 4 } },
     });
-    expect(sent[0]?.content).toContain('Confidence  3/5  1 blocking finding');
+    expect(sent[0]?.content).toContain('Confidence  4/5  1 blocking finding');
     expect(sent[0]?.content).not.toContain('\u001b');
     expect(spinnerUsed()).toBe(0);
     expect(tuiUsed()).toBe(0);
@@ -1202,9 +1213,7 @@ describe('/review', () => {
     expect(waited).toEqual([0]);
     expect(status[0]).toContain('(◑_◑) secondlook:');
     expect(status.some((s) => s?.includes('Side-eyeing the diff') && s.includes('reviewing 1 file'))).toBe(true);
-    expect(status.some((s) => s?.includes('Taking a second look') && s.includes('verifying 1 blocking finding'))).toBe(
-      true,
-    );
+    expect(status.some((s) => s?.includes('Taking a second look') && s.includes('checking 1 report'))).toBe(true);
     expect(status.at(-1)).toBeUndefined();
     expect(widgets.at(-1)).toEqual({ key: 'secondlook', content: undefined, options: undefined });
   });
@@ -1430,7 +1439,7 @@ describe('branded tool and message renderers', () => {
       { expanded: true, outputPad: 1, keyHint, keyText },
       fakeTheme(),
     )!.render(40);
-    expect(rows.filter((row) => row.includes('1 new · 0 remaining'))).toHaveLength(1);
+    expect(rows.filter((row) => row.includes('0 fixed · 0 remaining'))).toHaveLength(1);
     const text = rows.join('\n');
     expect(text).toContain('abcdef12');
     expect(text).not.toContain('abcdef123456');

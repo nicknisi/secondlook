@@ -37,9 +37,11 @@ it(
         title: 'Zero port discarded',
         why: 'Port zero selects an ephemeral port.',
       };
-      const reply = prompt.startsWith('Another reviewer')
-        ? { verdicts: [{ n: 1, keep: true, why: 'Zero is falsey.' }] }
-        : { findings: prompt.includes('config.port || 80') ? [finding] : [] };
+      const reply = prompt.startsWith('Several reviewers')
+        ? { findings: [{ n: 1, block: 99, mention: 99, why: 'Zero is falsey.' }] }
+        : prompt.startsWith('An earlier review')
+          ? { verdicts: [{ n: 1, keep: !prompt.includes(replacement), why: 'Read the operator.' }] }
+          : { findings: prompt.includes('config.port || 80') ? [finding] : [] };
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: JSON.stringify(reply) } }] }));
     });
@@ -117,12 +119,12 @@ it(
       } finally {
         pi.kill();
       }
-      expect(report, err).toContain('Review 1: 3/5');
+      expect(report, err).toContain('Review 1: 4/5');
       expect(report).toContain('0 passed, 1 failed');
       expect(report).toContain('1 passed, 0 failed');
       expect(report).toContain('Review 2: 5/5');
       expect(readFileSync(source, 'utf8')).toBe(replacement + '\n');
-      expect(prompts.filter((s) => s.includes(replacement))).toHaveLength(3);
+      expect(prompts.filter((s) => s.includes(replacement))).toHaveLength(4);
       execFileSync(process.execPath, ['--test'], { cwd, env });
     } finally {
       server.close();

@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { anchored, annotateDiff, diffSnippet, inDiffHunk, lineAnchor, parseDiff } from './diff.js';
+import {
+  anchored,
+  annotateDiff,
+  diffSnippet,
+  editedLines,
+  inDiffHunk,
+  lineAnchor,
+  parseDiff,
+  reviewedLines,
+} from './diff.js';
 
 const MODIFIED = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -225,5 +234,45 @@ describe('inDiffHunk and diffSnippet', () => {
     expect(lineAnchor(orig, 11)).not.toBe(lineAnchor(orig, 12));
     // Adjacent distinct lines stay distinct.
     expect(lineAnchor(orig, 12)).not.toBe(lineAnchor(orig, 13));
+  });
+});
+
+describe('editedLines', () => {
+  const file = (lines: string[], header = '@@ -1,0 +1,9 @@') =>
+    parseDiff(`diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n${header}\n${lines.join('\n')}\n`)[0]!;
+  const since = (before: string[], after: string[]) => editedLines(file(after), reviewedLines(file(before)));
+
+  it('is every changed line when nothing was reviewed before', () => {
+    expect(editedLines(file(['+a', ' b', '+c']), undefined)).toEqual([1, 3]);
+  });
+
+  it('ignores where lines are and the code further out', () => {
+    const near = [' x', ' y', ' z', '+a', '+b', ' end'];
+    const before = reviewedLines(file([' far', ...near], '@@ -1,5 +1,7 @@'));
+    expect(editedLines(file([' other', ...near], '@@ -80,5 +90,7 @@'), before)).toEqual([]);
+  });
+
+  it('sees a line moved past code that did not change', () => {
+    expect(since(['+guard', ' write', ' end'], [' write', '+guard', ' end'])).toEqual([2]);
+    // Even when the lines right next to it are the same.
+    expect(since([' ', '+guard', ' ', ' write', ' ', ' end'], [' ', ' write', ' ', '+guard', ' ', ' end'])).toEqual([
+      4,
+    ]);
+    // Only the ends of a block are tied to their neighbors, so the rest of it stays reviewed.
+    const block = Array.from({ length: 20 }, (_, i) => `+line${i}`);
+    expect(since([' x', ...block], [' y', ...block])).toEqual([2, 3]);
+  });
+
+  it('sees a final newline go', () => {
+    expect(since(['+a', '+b'], ['+a', '+b', '\\ No newline at end of file'])).toEqual([2]);
+  });
+
+  it('finds added, changed, moved and removed lines', () => {
+    expect(since(['+a', '+b', '+c'], ['+a', '+new', '+b', '+c'])).toEqual([2]);
+    expect(since(['+a', '+b', '+c'], ['+a', '+B', '+c'])).toEqual(expect.arrayContaining([2]));
+    expect(since(['+a', '+b', '+c', '+d'], ['+a', '+c', '+b', '+d']).length).toBeGreaterThan(0);
+    expect(since(['+a', '+b', '+c'], ['+a', '+c'])).toEqual([1, 2]);
+    // A base line the change now deletes.
+    expect(since(['+a', ' b', '+c'], ['+a', '-b', '+c'])).toContain(2);
   });
 });

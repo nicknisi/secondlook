@@ -48,7 +48,7 @@ const sampleResult = (findings?: Finding[]): Result => ({
   ],
   dropped: [],
   coverage: { files: 1, reviewed: 1, cached: 0, failed: [] },
-  files: [{ path: 'src/a.ts', hash: 'h1' }],
+  files: [{ path: 'src/a.ts', lines: '0123abcd' }],
   tools: ['read'],
   sources: ['AGENTS.md'],
   usage: { ms: 2000, runs: 2, tokens: 0, usd: 0.04 },
@@ -239,7 +239,7 @@ describe('runTui', () => {
     state.result.delta = { previousScore: 2, added: ['abc'], remaining: 1, notReported: ['old'] };
     for (const item of state.result.findings) item.why = 'Replace "  " with " "';
     const ui = workflow(state);
-    expect(ui.frame()).toContain('1 new · 1 remaining · 1 not reported again');
+    expect(ui.frame()).toContain('0 fixed · 1 remaining · 1 new · 1 not reported again');
     expect(ui.frame()).toContain('Replace "  " with " "');
     ui.keys('q');
     await ui.done;

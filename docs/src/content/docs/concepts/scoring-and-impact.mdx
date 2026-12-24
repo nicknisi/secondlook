@@ -14,19 +14,37 @@ secondlook separates two questions that often get conflated in code review:
 
 ## Confidence score
 
-Only `logic` findings that survive anchoring and the second-look verification pass count toward the score. Syntax and style notes are displayed to the author without lowering the number.
+Only `logic` findings that survive anchoring and the second look count toward the score. Syntax and style notes are displayed to the author without lowering the number.
 
-| Score | Meaning | Condition (counted `logic` findings) |
-| --- | --- | --- |
-| **5** | Clean | No `P0` or `P1`, and at most one `P2` |
-| **4** | Minor issues | No `P0` or `P1`, and two or more `P2` |
-| **3** | One blocker | Exactly one `P1` (and no `P0`) |
-| **2** | Major issues | Two or more `P1`, or one `P0` |
-| **1** | Critical issues | Two or more `P0` |
+| Score | Counted `logic` findings |
+| --- | --- |
+| **5** | None |
+| **4** | Only `P2`, or one `P1` |
+| **3** | Two `P1`, or one `P0` |
+| **2** | Three `P1`, or a `P0` and a `P1` |
+| **1** | Anything more |
+
+Each `P1` after the first takes off a point. This is the table [Greptile](https://www.greptile.com)'s scores follow. Checked against its first review of 1,663 pull requests in one large private repository, it gives the same score for 95% of them, including the most recent 30%. None of those reviews had a `P0`, so counting one as two `P1`s is our own choice.
+
+### What makes a blocker
+
+The reviewers are asked to miss nothing, so they report far more than should count. The second look rates each report for how likely it is that the merge should wait for a fix. High means someone using the change gets the wrong result, loses work, can't finish, or is told something false that they would act on. Low means the work is still right, but harder to use, understand or recover. A rare trigger doesn't lower the rating, and permanent damage doesn't raise it.
+
+That rule, and the cutoffs that turn ratings into a `P1`, a `P2` or nothing, were fitted to Greptile's reviews of one large private repository. They were then tested once, on the first review of 30 pull requests that had not been used for anything:
+
+| | Same score as Greptile | Within 1 point | Average distance | Blockers |
+| --- | --- | --- | --- | --- |
+| secondlook | 19 of 30 | 29 of 30 | 0.43 | 16 |
+| secondlook 0.12.0 | 7 of 30 | 12 of 30 | 1.53 | 150 |
+| Always answering 4 | 15 of 30 | 29 of 30 | 0.53 | |
+
+After that test, one cutoff was raised to post about a third fewer small comments. On the same 30, that gives 20 and 29. Greptile raised 18 blockers on those. When it reviewed the same commit twice, it gave the same score 23 times out of 31.
+
+:::caution
+Models use the scale differently, so each one needs its own cutoffs. The table is for `gpt-6.3-astra` at medium thinking as the `verify` reviewer. `gpt-5.4`, `claude-opus-5-5` and `claude-sonnet-4-6` have cutoffs too, but were only compared on the 34 pull requests those were fitted to, where they match 17 or 18 and are within a point on 29 or 30. Other GPT and Claude models borrow them. Anything else gets the lowest pair, so it is more likely to be too strict than to call a broken change clean.
+:::
 
 ### Incomplete review cap
-
-These scores are bands, not a progress bar. Reducing twelve P1s to eight still leaves the score at 2/5. When the score stays in the same band, the local comparison shows changes in how many P0, P1 and P2 issues were reported. A report disappearing does not prove that the bug was fixed.
 
 If any review or verification session throws, returns invalid JSON, or leaves a changed file unreviewed (`coverage.failed.length > 0` or `reviewed + cached < files`), the score is capped at **3**. An incomplete run can never look like a clean 4 or 5.
 
