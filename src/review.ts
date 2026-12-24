@@ -191,19 +191,22 @@ interface Unit {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const parsed = (text: string): unknown => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+};
+
 /** The JSON object in a model's reply, whether bare, fenced, or wrapped in prose. */
 export function jsonObject(text: string): Record<string, unknown> | undefined {
-  const end = text.lastIndexOf('}');
+  const end = text.lastIndexOf('}') + 1;
   // The prose can have braces of its own, so a fenced block is the second guess.
   for (const from of [0, text.lastIndexOf('```json')]) {
-    const start = text.indexOf('{', from);
-    if (from === -1 || start === -1 || end < start) continue;
-    try {
-      const value: unknown = JSON.parse(text.slice(start, end + 1));
-      if (isRecord(value)) return value;
-    } catch {
-      // Not this one.
-    }
+    const start = from === -1 ? -1 : text.indexOf('{', from);
+    const value = start === -1 ? undefined : parsed(text.slice(start, end));
+    if (isRecord(value)) return value;
   }
   return undefined;
 }
@@ -763,7 +766,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     ...files
       .filter((file) => edited.get(file.path)!.length > 0 || read.get(file.path)?.pending)
       .map((file) => file.path),
-    ...gone,
+    ...[...read.keys()].filter((path) => !byPath.has(path)),
   ]);
   const still = prior !== undefined && moved.size === 0;
   // With no tools a reviewer sees only what it is sent, so an edited file brings its callers along.
@@ -912,7 +915,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       continue;
     }
     const main = sameAs && prior!.findings.find((f) => f.id === sameAs);
-    if (!main || (main.path === finding.path && main.line === finding.line)) continue;
+    if (!main || (main.path === finding.path && main.id === finding.id)) continue;
     twins.set(copy, sameAs);
     tracked.push(copy);
   }
@@ -1199,7 +1202,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const finished = new Set([...cached, ...reviewed]);
   // A follow-up that did not finish counts for nothing here: what an edit breaks can be in the part nobody read. So the
   // record of the review before it stays, and the next run asks about the same edits.
-  const unasked = new Set([...moved, ...incomplete, ...tracked.map((finding) => finding.path)]);
+  const unasked = new Set([...moved, ...incomplete, ...[...tracked, ...findings].map((finding) => finding.path)]);
   const progress: Result['files'] =
     prior && (recheckFailed || incomplete.size > 0 || reviewed.length < fresh.length)
       ? prior.files.map((file) => (unasked.has(file.path) ? { ...file, pending: true } : file))

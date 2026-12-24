@@ -415,6 +415,46 @@ describe('reviewing again after fixing what was reported', () => {
     expect(left.dropped).toContainEqual(expect.objectContaining({ sameAs: left.findings[0]!.id }));
   });
 
+  it('keeps the other half of a bug when the file that stood for it is ignored from now on', async () => {
+    const diff = added('src/a.ts', body('a')) + added('src/b.ts', body('b'));
+    const { host } = scripted({
+      find: () => [bug('src/a.ts', 11), bug('src/b.ts', 11)],
+      holds: () => ({ keep: true, why: 'still there' }),
+    });
+    const run = host.run;
+    const same = [1, 2].map((n) => ({ n, block: 99, mention: 99, why: 'same', ...(n > 1 ? { sameAs: 1 } : {}) }));
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request) ? { text: JSON.stringify({ findings: same }) } : run(request);
+    const prior = await review({ diff, head: 'one' }, host);
+    expect(prior.findings).toMatchObject([{ path: 'src/a.ts' }]);
+    const quiet = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) }).host;
+    const readBase = async (path: string) =>
+      path === '.greptile/config.json' ? JSON.stringify({ ignorePatterns: 'src/a.ts' }) : undefined;
+    const next = await review({ diff, head: 'two', prior }, { ...quiet, readBase });
+    expect(next.findings).toMatchObject([{ path: 'src/b.ts', priority: 'P1' }]);
+    expect(next.dropped).toContainEqual(expect.objectContaining({ reason: 'its file is ignored now' }));
+  });
+
+  it('checks the other place a bug was in the same file, wherever a rebase moved both', async () => {
+    const file = (start: number, first = 'save(a);') =>
+      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},2 +${start},3 @@\n old();\n+${first}\n end();\n@@ -${start + 19},2 +${start + 20},3 @@\n more();\n+save(b);\n done();\n`;
+    const { host } = scripted({ find: () => [bug('x.ts', 11), bug('x.ts', 31)] });
+    const run = host.run;
+    const same = [1, 2].map((n) => ({ n, block: 99, mention: 99, why: 'same', ...(n > 1 ? { sameAs: 1 } : {}) }));
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request) ? { text: JSON.stringify({ findings: same }) } : run(request);
+    const one = await review({ diff: file(10), head: 'one' }, host);
+    expect(one.findings).toHaveLength(1);
+    // It moves by as much as the two are apart, so the first is now where the second was.
+    const two = await review({ diff: file(30), head: 'two', prior: one }, host);
+    const quiet = scripted({
+      find: () => [],
+      holds: (n, request) => ({ keep: new RegExp(`^${n}\\. .*x.ts 31$`, 'm').test(request.prompt), why: 'checked' }),
+    }).host;
+    const three = await review({ diff: file(30, 'saved(a);'), head: 'three', prior: two }, quiet);
+    expect(three.findings).toMatchObject([{ title: 'Problem at x.ts 31', line: 51 }]);
+  });
+
   it('starts over when the review is set up differently, but builds on a sweep', async () => {
     const prior = await first();
     const diff = added('src/a.ts', body('a')) + added('src/b.ts', body('b'));
