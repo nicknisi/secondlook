@@ -160,10 +160,11 @@ case "${SOURCE:-review}" in
         context="${PR_TITLE:-}${PR_BODY:-}"
       fi
     fi
-    # `--context=...` keeps a title or body starting with `-` from looking like another option to parseArgs.
-    [ -z "$context" ] || args+=("--context=$context")
+    # Only a configured context is passed as one: changing `--context` starts the review over, editing a description must not.
+    # `--context=...` keeps one starting with `-` from looking like another option to parseArgs.
+    [ -z "${CONTEXT:-}" ] || args+=("--context=$context")
     # The review reads files a pull request can change. Only publishing needs the workflow token.
-    env -u GH_TOKEN -u GITHUB_TOKEN SECONDLOOK_ACTION_PR="$GITHUB_REPOSITORY#$PR" "${launcher[@]}" "${args[@]}" >> "$body" || status=$?
+    env -u GH_TOKEN -u GITHUB_TOKEN SECONDLOOK_ACTION_PR="$GITHUB_REPOSITORY#$PR" SECONDLOOK_ACTION_CONTEXT="$context" "${launcher[@]}" "${args[@]}" >> "$body" || status=$?
     [ "$status" -le 1 ] || exit "$status"
     # Exit 1 can also mean the launcher failed. Never post a previous run's state in that case.
     if ! score=$(jq -er --arg head "$PR_HEAD" --argjson min "${MIN_SCORE:-0}" --argjson status "$status" \

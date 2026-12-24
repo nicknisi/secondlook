@@ -205,6 +205,14 @@ describe('reviewing again after fixing what was reported', () => {
     const rebased = await review({ diff: file(90), head: 'two', prior: once }, host);
     expect(calls.map((call) => call.lens)).toEqual(['verify']);
     expect(rebased.findings).toMatchObject([{ line: 91 }]);
+    // An answer that never came is asked for again, even though nothing else moves.
+    const down = await review(
+      { diff: file(90), head: 'two', prior: once },
+      scripted({ find: () => [], recheck: new Error('down') }).host,
+    );
+    const retried = await review({ diff: file(90), head: 'two', prior: down }, host);
+    expect(retried.findings).toMatchObject([{ line: 91 }]);
+    expect(retried.coverage.failed).toEqual([]);
   });
 
   it('keeps a finding in a file nobody was sent, when an edit elsewhere caused it', async () => {
@@ -230,6 +238,17 @@ describe('reviewing again after fixing what was reported', () => {
     const next = await review({ diff: caller, head: 'two', prior }, host);
     expect(calls[0]!.prompt).toContain('"src/a.ts": back to how it was before this change');
     expect(next.findings).toMatchObject([{ path: 'src/b.ts', line: 9 }]);
+    // If they could not be read this time, the next review still knows what was taken back.
+    const run = host.run;
+    const down = {
+      ...host,
+      run: (request: RunRequest) => (isRecheck(request) ? run(request) : Promise.reject('down')),
+    };
+    const failed = await review({ diff: caller, head: 'two', prior }, down);
+    expect(failed).toMatchObject({ findings: [], coverage: { reviewed: 0 } });
+    const retried = await review({ diff: caller, head: 'two', prior: failed }, host);
+    expect(retried.findings).toMatchObject([{ path: 'src/b.ts', line: 9 }]);
+    expect(retried.files.map((file) => file.path)).toEqual(['src/b.ts']);
   });
 
   it('checks a fix again if it was seen by a review that never finished', async () => {
@@ -268,8 +287,16 @@ describe('reviewing again after fixing what was reported', () => {
       request.lens === 'verify' && !isRecheck(request)
         ? { text: '{"findings":[{"n":1,"block":0,"mention":99,"why":"cosmetic"}]}' }
         : answer(request);
-    const next = await review({ diff: added('src/a.ts', lines), head: 'one', prior }, host);
-    expect(next.findings).toMatchObject([{ priority: 'P2', was: 'P1', check: 'cosmetic' }]);
+    // Failing twice must not pass for a rating either.
+    const again = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) });
+    const reply = again.host.run;
+    again.host.run = (request) =>
+      request.lens === 'verify' && !isRecheck(request) ? Promise.reject(new Error('timeout')) : reply(request);
+    const twice = await review({ diff: added('src/a.ts', lines), head: 'one', prior }, again.host);
+    for (const last of [prior, twice]) {
+      const next = await review({ diff: added('src/a.ts', lines), head: 'one', prior: last }, host);
+      expect(next.findings).toMatchObject([{ priority: 'P2', was: 'P1', check: 'cosmetic' }]);
+    }
   });
 
   it('gives a new bug its own ID where a fixed one was', async () => {
@@ -348,6 +375,44 @@ describe('reviewing again after fixing what was reported', () => {
     );
     expect(next.findings).toMatchObject([{ path: 'src/b.ts', priority: 'P1' }]);
     expect(next.dropped).toMatchObject([{ finding: { path: 'src/a.ts' } }]);
+  });
+
+  it('counts a bug once when the report that stood for it is gone and two others are left', async () => {
+    const file = (path: string, start: number) =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -${start},2 +${start},3 @@\n old();\n+const added = compute();\n end();\n`;
+    const paths = ['src/a.ts', 'src/b.ts', 'src/c.ts'];
+    const all = (start: number) => paths.map((path) => file(path, start)).join('');
+    const { host } = scripted({
+      find: () => paths.map((path) => bug(path, 11)),
+      holds: () => ({ keep: true, why: 'still there' }),
+    });
+    const run = host.run;
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request)
+        ? {
+            text: JSON.stringify({
+              findings: [1, 2, 3].map((n) => ({
+                n,
+                block: 99,
+                mention: 99,
+                why: 'same',
+                ...(n > 1 ? { sameAs: 1 } : {}),
+              })),
+            }),
+          }
+        : run(request);
+    const first = await review({ diff: all(10), head: 'one' }, host);
+    expect(first.findings).toMatchObject([{ path: 'src/a.ts' }]);
+    // A rebase moves everything first, so the repeats have to be matched by more than a line number.
+    const rebased = await review({ diff: all(90), head: 'two', prior: first }, host);
+    expect(rebased.findings).toMatchObject([{ path: 'src/a.ts', line: 91 }]);
+    const quiet = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) }).host;
+    const left = await review(
+      { diff: file('src/b.ts', 90) + file('src/c.ts', 90), head: 'three', prior: rebased },
+      quiet,
+    );
+    expect(left.findings).toMatchObject([{ path: 'src/b.ts', priority: 'P1' }]);
+    expect(left.dropped).toContainEqual(expect.objectContaining({ sameAs: left.findings[0]!.id }));
   });
 
   it('starts over when the review is set up differently, but builds on a sweep', async () => {

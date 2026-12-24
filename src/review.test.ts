@@ -157,8 +157,8 @@ describe('review', () => {
         expect(verify).toContain('+++ b/b.ts');
         expect(verify).toContain('+++ b/a.ts');
         expect(verify).toContain('Producer policy (applies to: a.ts)');
-        // One reading of the whole change, whatever batches the search used.
-        expect(verify).toContain('+++ b/b.test.ts');
+        // The whole change is over the session limit, so only the files with reports are sent.
+        expect(verify).not.toContain('+++ b/b.test.ts');
         expect(calls).toHaveLength(8);
         if (!sweep)
           expect((await review({ diff, head: 'abc', unitChars: limit, prior: result }, host)).usage.runs).toBe(0);
@@ -788,6 +788,30 @@ describe('review', () => {
       expect(result.findings).toMatchObject([{ title: 'Report 2', priority: 'P2', check: 'real' }]);
       // What it was joined to is worth the same, in case it is ever the one left.
       expect(result.dropped).toMatchObject([{ finding: { title: 'Report 1', priority: 'P2' } }]);
+    });
+
+    it('keeps to the session limit it was given', async () => {
+      const { host, calls } = fake({ general: { findings: [p1('src/a.ts', 11), p1('src/b.ts', 2)] } });
+      await bugs({ diff: A + B, head: 'abc', unitChars: 10 }, host);
+      const leads = calls.filter((call) => call.lens === 'verify').map((call) => call.prompt);
+      expect(leads).toHaveLength(2);
+      for (const prompt of leads) expect(prompt.match(/^\+\+\+ b\//gm)).toHaveLength(1);
+    });
+
+    it.each([
+      [99, 'gpt-6.3-astra', 46, 'claude-opus-5-5', 'P1'],
+      [46, 'claude-opus-5-5', 99, 'gpt-6.3-astra', 'P1'],
+      [90, 'gpt-6.3-astra', 46, 'claude-opus-5-5', 'P2'],
+    ])('weighs a %i from %s and a %i from %s together as a %s', async (first, one, second, two, to) => {
+      const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] } });
+      const run = host.run;
+      let reading = 0;
+      host.run = async (request) => {
+        if (request.lens !== 'verify') return run(request);
+        const [block, model] = reading++ === 0 ? [first, one] : [second, two];
+        return { text: JSON.stringify({ findings: [{ n: 1, block, mention: 99, why: 'real' }] }), model };
+      };
+      expect((await review({ diff: A, head: 'abc' }, host)).findings).toMatchObject([{ priority: to }]);
     });
 
     it('reads each rating on the scale of the model that gave it', async () => {

@@ -1489,6 +1489,39 @@ describe('main', () => {
     expect(again.sessions).toHaveLength(0);
   });
 
+  it('keeps an explicit --state from one branch away from another in the same checkout', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-branches-'));
+    const state = join(dir, 'state.json');
+    const sessions = async (branch: string) => {
+      const run = fake({ reply: blocker });
+      await main(['--plain', '--state', state], { ...run.deps, currentBranch: async () => branch });
+      return run.sessions.length;
+    };
+    expect(await sessions('feat/one')).toBe(5);
+    expect(await sessions('feat/one')).toBe(0);
+    expect(await sessions('feat/two')).toBe(5);
+  });
+
+  it("does not hand a fixed finding's dismissal to a new one with the same title", async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-ids-'));
+    const store = fileStateStore(dir);
+    const other = `diff --git a/src/other.ts b/src/other.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/other.ts\n@@ -0,0 +1 @@\n+export const other = 1;\n`;
+    const id = async (diff: string, reply: (session: Session) => string) => {
+      const run = fake({ diff, reply });
+      await main(['--json'], { ...run.deps, stateStore: async () => store });
+      return JSON.parse(run.out.at(-1)!).findings[0].id as string;
+    };
+    const first = await id(DIFF, blocker);
+    const next = await id(DIFF + other, (session) =>
+      session.prompt.startsWith('An earlier review')
+        ? recheck(false)
+        : session.prompt.startsWith('Several reviewers')
+          ? blocker(session)
+          : blocker(session).replace('"line":11', '"line":11,"causedBy":{"path":"src/other.ts","line":1}'),
+    );
+    expect(next).not.toBe(first);
+  });
+
   it('starts over when a --context is dropped, since it may have narrowed what was reviewed', async () => {
     dir = await mkdtemp(join(tmpdir(), 'sl-context-'));
     const store = fileStateStore(dir);

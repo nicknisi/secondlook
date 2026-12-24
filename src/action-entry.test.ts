@@ -153,7 +153,10 @@ it.skipIf(process.platform === 'win32' || spawnSync('jq', ['--version']).status 
       expect(git('rev-parse', 'HEAD')).toBe(merge);
       expect(read('repo/jobs.ts')).toContain('dirty edit');
       expect(existsSync(join(repo, 'untracked'))).toBe(true);
-      run('summary', 1);
+      // Editing the description of a reviewed pull request costs nothing.
+      const paid = read('prompts').length;
+      run('summary', 1, { PR_TITLE: 'Stop cancelled jobs', PR_BODY: 'Edited after the review.' });
+      expect(read('prompts')).toHaveLength(paid);
       expect(read('comment')).toContain('Cancelled job is queued again');
       expect(read('comment')).toContain('Pushed PR someone/repo');
       git('switch', '-qf', 'topic');

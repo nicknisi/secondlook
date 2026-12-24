@@ -175,7 +175,12 @@ export interface Result {
   score: Score;
   findings: Finding[];
   /** Findings left out of the score, and why. Kept so nothing a lens said is lost silently. */
-  dropped: { finding: Finding; reason: string }[];
+  dropped: {
+    finding: Finding;
+    reason: string;
+    /** ID of the finding this one repeats, when it was reported in more than one place. */
+    sameAs?: string;
+  }[];
   coverage: Coverage;
   /** Files fully reviewed, and what was read in each: a hash for every added or removed line. Pass the Result back as `prior` to review only what was edited since. */
   files: {

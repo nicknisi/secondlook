@@ -124,7 +124,7 @@ Use an exact GitHub repository or absolute checkout root. Omit `paths` for the w
 Fix what you agree with, then rerun `sl`, `sl <url>` or `sl again`. A second review does not start the search over:
 
 - **It checks every earlier finding by name** and says what fixed it, or what is still missing.
-- **It reviews only the lines you edited since.** A new finding has to point at one of those edits, or name the edit that caused it. Anything else it notices in code it already reviewed is set aside and does not change the score, unless it is a confirmed P0.
+- **It reviews only the lines you edited since.** A new finding has to point at one of those edits, or name the edit that caused it. Anything else it notices in code it already reviewed is set aside and does not change the score, unless it is a P0 that the second look confirms (or could not check, in which case the next run asks again).
 
 So the score goes up as you fix things, and only a bug in a fix can bring it back down. Edits are found by comparing the changed lines themselves, so a rebase, an amended commit, a moved base branch or a new pull request description costs nothing. Changing the reviewers, their models or `--context` starts a full review, and so does `--fresh`.
 

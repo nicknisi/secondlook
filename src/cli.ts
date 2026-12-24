@@ -2120,6 +2120,7 @@ async function reviewCmd(
       const context =
         values.context ??
         target.context ??
+        (actionPr ? process.env['SECONDLOOK_ACTION_CONTEXT']?.trim() || undefined : undefined) ??
         ([localPr?.title?.trim(), localPr?.body?.trim()].filter(Boolean).join('\n\n') || undefined);
       const ciPr = actionPr?.repo ? { repo: actionPr.repo, number: actionPr.number } : undefined;
       const pushed = target.pr ?? ciPr;
@@ -2139,7 +2140,7 @@ async function reviewCmd(
               JSON.stringify([
                 // Actions use a disposable worktree per run, not a stable checkout path.
                 // The base and description are left out: the engine compares the changed lines themselves.
-                pushed ? prStateKey(pushed.repo, pushed.number) : [target.cwd, linked],
+                pushed ? prStateKey(pushed.repo, pushed.number) : [target.cwd, id.key, linked],
                 settings,
                 routes,
                 endpointHash,
@@ -2203,7 +2204,10 @@ async function reviewCmd(
           ? history
           : undefined;
       // A review that started over may still have local triage. Reconcile IDs only after all model calls.
-      if (previous && explicitState === undefined) reconcileFindingIds(result.findings, previous.result.findings);
+      // One that built on the last already gave every finding the ID it should have.
+      const startedOver = prior?.setup?.key !== result.setup?.key;
+      if (previous && explicitState === undefined && startedOver)
+        reconcileFindingIds(result.findings, previous.result.findings);
       let moved: string | undefined;
       if (await target.checkMoved?.()) {
         moved = id.pr
