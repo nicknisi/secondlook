@@ -798,6 +798,10 @@ describe('review', () => {
         verify: 'It calls `f({ a })`.\n```json\n{"findings":[{"n":1,"block":0,"mention":99,"why":"real"}]}\n```',
       });
       expect((await review({ diff: A, head: 'abc' }, host)).coverage.failed).toEqual([]);
+      // Two objects, and no telling which one is the answer.
+      const unclear = '{"findings":[{"n":1,"block":99,"mention":99,"why":"real"}]}\n```json\n{"findings":[]}\n```';
+      const { host: vague } = fake({ general: unclear });
+      expect((await bugs({ diff: A, head: 'abc' }, vague)).coverage.failed).toMatchObject([{ lens: 'general' }]);
     });
 
     it('shows the report worth a comment, not the wrong one it was joined to', async () => {

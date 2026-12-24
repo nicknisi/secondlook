@@ -202,8 +202,9 @@ const parsed = (text: string): unknown => {
 /** The JSON object in a model's reply, whether bare, fenced, or wrapped in prose. */
 export function jsonObject(text: string): Record<string, unknown> | undefined {
   const end = text.lastIndexOf('}') + 1;
-  // The prose can have braces of its own, so a fenced block is the second guess.
-  for (const from of [0, text.lastIndexOf('```json')]) {
+  // The prose can have braces of its own, so a fenced block is the second guess, unless an object came before it too.
+  const fence = text.lastIndexOf('```json');
+  for (const from of [0, /\{\s*"/.test(text.slice(0, fence)) ? -1 : fence]) {
     const start = from === -1 ? -1 : text.indexOf('{', from);
     const value = start === -1 ? undefined : parsed(text.slice(start, end));
     if (isRecord(value)) return value;
@@ -902,7 +903,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     // A note is about the line it sits on, so it stands until that line is edited.
     else if (line !== undefined && !edited.get(finding.path)!.includes(line)) open.push({ ...finding, line });
   }
-  // One bug reported in two files is kept as one finding. If that one is fixed, the other may still be there.
+  // One bug reported in two places is kept as one finding. If that one is fixed, the other may still be there.
   const twins = new Map<Finding, string>();
   // A fix seen by a review that never finished can be taken back before the next one, and leave nothing edited.
   const unfinished = prior?.files.some((file) => file.pending);
@@ -914,8 +915,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
       tracked.push(copy);
       continue;
     }
-    const main = sameAs && prior!.findings.find((f) => f.id === sameAs);
-    if (!main || (main.path === finding.path && main.id === finding.id)) continue;
+    if (!sameAs || !prior!.findings.some((f) => f.id === sameAs)) continue;
     twins.set(copy, sameAs);
     tracked.push(copy);
   }

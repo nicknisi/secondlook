@@ -455,6 +455,26 @@ describe('reviewing again after fixing what was reported', () => {
     expect(three.findings).toMatchObject([{ title: 'Problem at x.ts 31', line: 51 }]);
   });
 
+  it('checks the other place even when both look the same', async () => {
+    // Two identical hunks, each with the finding a few lines past the end, where nothing tells the two apart.
+    const hunk = (start: number, line: string) => `@@ -${start},2 +${start},3 @@\n old();\n+${line}\n end();\n`;
+    const file = (first: string) =>
+      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n${hunk(10, first)}${hunk(40, 'save();')}`;
+    const { host } = scripted({ find: () => [bug('x.ts', 17), bug('x.ts', 47)] });
+    const run = host.run;
+    const same = [1, 2].map((n) => ({ n, block: 99, mention: 99, why: 'same', ...(n > 1 ? { sameAs: 1 } : {}) }));
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request) ? { text: JSON.stringify({ findings: same }) } : run(request);
+    const prior = await review({ diff: file('save();'), head: 'one' }, host);
+    expect(prior.findings).toHaveLength(1);
+    const quiet = scripted({
+      find: () => [],
+      holds: (n, request) => ({ keep: new RegExp(`^${n}\\. .*x.ts 47$`, 'm').test(request.prompt), why: 'checked' }),
+    }).host;
+    const next = await review({ diff: file('saved();'), head: 'two', prior }, quiet);
+    expect(next.findings).toMatchObject([{ title: 'Problem at x.ts 47' }]);
+  });
+
   it('starts over when the review is set up differently, but builds on a sweep', async () => {
     const prior = await first();
     const diff = added('src/a.ts', body('a')) + added('src/b.ts', body('b'));
