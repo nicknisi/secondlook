@@ -1271,12 +1271,39 @@ describe('/review', () => {
 });
 
 describe('secondlook Pi tool and lifecycle', () => {
-  it('registers deferred behind tool_search with concise promptGuidelines', () => {
+  it('registers deferred behind tool_search with concise promptGuidelines and falls back when tool_search is off', () => {
     const { getTool } = setup(repo);
     const tool = getTool();
     expect(tool?.exposure).toBe('deferred');
     expect(tool?.promptGuidelines).toHaveLength(1);
     expect(tool?.description).toContain('sweep: true');
+
+    const runStart = (initialActive: string[], allNames: string[]) => {
+      let active = [...initialActive];
+      const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+      const fakePi = {
+        on: (event: string, fn: (event: unknown, ctx: unknown) => unknown) => {
+          handlers.set(event, [...(handlers.get(event) ?? []), fn]);
+        },
+        getActiveTools: () => [...active],
+        getAllTools: () => allNames.map((name) => ({ name })),
+        setActiveTools: (next: string[]) => {
+          active = [...next];
+        },
+        registerCommand: () => {},
+        registerTool: () => {},
+        registerMessageRenderer: () => {},
+        sendUserMessage: () => {},
+        sendMessage: () => {},
+      };
+      register(fakePi as unknown as ExtensionAPI);
+      for (const fn of handlers.get('session_start') ?? []) fn({}, {});
+      return active;
+    };
+
+    expect(runStart(['read', 'bash'], ['read', 'bash', 'secondlook'])).toEqual(['read', 'bash', 'secondlook']);
+    expect(runStart(['read', 'tool_search'], ['read', 'tool_search', 'secondlook'])).toEqual(['read', 'tool_search']);
+    expect(runStart(['read', 'bash'], ['read', 'bash'])).toEqual(['read', 'bash']);
   });
 
   it('exposes a boolean sweep and runs one thorough review', async () => {

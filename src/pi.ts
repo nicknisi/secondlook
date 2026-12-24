@@ -1162,6 +1162,20 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
     },
   });
 
+  pi.on('session_start', () => {
+    if (
+      typeof pi.getActiveTools !== 'function' ||
+      typeof pi.getAllTools !== 'function' ||
+      typeof pi.setActiveTools !== 'function'
+    )
+      return;
+    const active = pi.getActiveTools();
+    if (active.includes('tool_search') || active.includes('secondlook')) return;
+    if (pi.getAllTools().some((tool) => tool.name === 'secondlook')) {
+      pi.setActiveTools([...active, 'secondlook']);
+    }
+  });
+
   pi.registerTool({
     name: 'secondlook',
     label: 'secondlook',
