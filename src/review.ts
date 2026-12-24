@@ -1071,7 +1071,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
     });
   await rechecked;
   // A new bug where a fixed one was must not take its ID, or it would inherit that one's dismissal.
-  const openIds = new Set([...open, ...(prior?.findings ?? []).filter(counts)].map((finding) => finding.id));
+  const fixed = (prior?.dropped ?? []).filter(({ reason }) => reason.startsWith(RESOLVED));
+  const before = [...(prior?.findings ?? []), ...fixed.map(({ finding }) => finding)].filter(counts);
+  const openIds = new Set([...open, ...before].map((finding) => finding.id));
   const lateP0 = new Set<Finding>();
   const batches = groups.map((group) => {
     const { unit, replies } = group;

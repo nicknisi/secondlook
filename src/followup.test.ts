@@ -305,9 +305,14 @@ describe('reviewing again after fixing what was reported', () => {
     const { host } = scripted({
       find: () => [bug('src/b.ts', 10, { title: 'Something else', causedBy: { path: 'src/a.ts', line: 1 } })],
     });
-    const next = await review({ diff: files('changed'), head: 'two', prior }, host);
-    expect(next.findings).toMatchObject([{ title: 'Something else' }]);
-    expect(next.findings[0]!.id).not.toBe(prior.findings[0]!.id);
+    // Whether the first one is fixed by this edit, or was by the one before.
+    const quiet = await review({ diff: files('other'), head: 'two', prior }, scripted({ find: () => [] }).host);
+    expect(quiet.findings).toEqual([]);
+    for (const last of [prior, quiet]) {
+      const next = await review({ diff: files('changed'), head: 'three', prior: last }, host);
+      expect(next.findings).toMatchObject([{ title: 'Something else' }]);
+      expect(next.findings[0]!.id).not.toBe(prior.findings[0]!.id);
+    }
   });
 
   it('counts taking a line out as an edit', async () => {
