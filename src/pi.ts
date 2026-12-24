@@ -1165,15 +1165,12 @@ export function register(pi: ExtensionAPI, depsFor: (cwd: string) => Deps = real
   pi.registerTool({
     name: 'secondlook',
     label: 'secondlook',
+    exposure: 'deferred',
     description:
-      'Review the current branch or a GitHub pull request with secondlook, score it 1 to 5 with verified blockers, and optionally post a sticky summary comment or inline PR review comments.',
+      'Review the current branch or a GitHub pull request with secondlook, score it 1 to 5 with verified blockers, and optionally post a sticky summary comment or inline PR review comments. Pass pr (number, owner/repo#number, URL, or "current") to review a PR without touching the working tree, sweep: true for one thorough review without a fix loop, and post ("summary" or "inline") only when the user asked to post.',
     promptSnippet:
       'Review a local branch or GitHub PR (1 to 5 score) and optionally post sticky summary or inline PR review comments',
-    promptGuidelines: [
-      'Pass pr (number, owner/repo#number, URL, or "current") to review a GitHub PR without touching the working tree.',
-      'For a thorough single review without a fix loop use sweep: true. It always reads the full eligible diff afresh and can use several model sessions.',
-      'Use post: "summary" to upsert a sticky PR comment or post: "inline" to post line-by-line review threads; only post when the user asked to post to the PR.',
-    ],
+    promptGuidelines: ['secondlook: only pass post ("summary" or "inline") when the user asked to post to the PR.'],
     parameters: TOOL_PARAMETERS,
     async execute(_toolCallId, rawParams, signal, onUpdate, ctx) {
       const params = (rawParams ?? {}) as ToolParams;

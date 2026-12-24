@@ -42,6 +42,9 @@ type MessageRenderer = (
 ) => WidgetComponent | undefined;
 type ToolDef = {
   name: string;
+  description?: string;
+  exposure?: string;
+  promptGuidelines?: string[];
   parameters: unknown;
   execute: (
     toolCallId: string,
@@ -1268,6 +1271,14 @@ describe('/review', () => {
 });
 
 describe('secondlook Pi tool and lifecycle', () => {
+  it('registers deferred behind tool_search with concise promptGuidelines', () => {
+    const { getTool } = setup(repo);
+    const tool = getTool();
+    expect(tool?.exposure).toBe('deferred');
+    expect(tool?.promptGuidelines).toHaveLength(1);
+    expect(tool?.description).toContain('sweep: true');
+  });
+
   it('exposes a boolean sweep and runs one thorough review', async () => {
     const { runTool, getTool } = setup(repo);
     const main = vi.spyOn(cli, 'main').mockResolvedValue(0);
