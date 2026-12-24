@@ -910,13 +910,10 @@ export async function review(input: Input, host: Host): Promise<Result> {
   for (const { finding, reason, sameAs } of still || !looksForBugs ? [] : (prior?.dropped ?? [])) {
     const file = byPath.get(finding.path);
     if (!file) continue;
+    const repeats = sameAs !== undefined && prior!.findings.some((f) => f.id === sameAs);
+    if (reason.startsWith(RESOLVED) ? !unfinished || !counts(finding) : !repeats) continue;
     const copy = { ...finding, line: relocated(file, finding, custom !== undefined) ?? finding.line };
-    if (unfinished && counts(finding) && reason.startsWith(RESOLVED)) {
-      tracked.push(copy);
-      continue;
-    }
-    if (!sameAs || !prior!.findings.some((f) => f.id === sameAs)) continue;
-    twins.set(copy, sameAs);
+    if (sameAs) twins.set(copy, sameAs);
     tracked.push(copy);
   }
   let recheckFailed = false;
@@ -952,7 +949,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
         mine.forEach((finding, index) => {
           const { keep, why, line } = verdicts.get(index + 1)!;
           if (!keep) {
-            dropped.push({ finding, reason: `${RESOLVED}${why}` });
+            const sameAs = twins.get(finding);
+            dropped.push({ finding, reason: `${RESOLVED}${why}`, ...(sameAs ? { sameAs } : {}) });
             return;
           }
           if (anchored(byPath.get(finding.path)!, line)) finding.line = line;

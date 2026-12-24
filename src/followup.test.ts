@@ -455,6 +455,30 @@ describe('reviewing again after fixing what was reported', () => {
     expect(three.findings).toMatchObject([{ title: 'Problem at x.ts 31', line: 51 }]);
   });
 
+  it('still counts a repeated bug once when its fix is taken back after a failed review', async () => {
+    const lines = body('a');
+    const broken = added('src/a.ts', lines);
+    const { host } = scripted({ find: () => [bug('src/a.ts', 10), bug('src/a.ts', 20)] });
+    const run = host.run;
+    const same = [1, 2].map((n) => ({ n, block: 99, mention: 99, why: 'same', ...(n > 1 ? { sameAs: 1 } : {}) }));
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request) ? { text: JSON.stringify({ findings: same }) } : run(request);
+    const prior = await review({ diff: broken, head: 'one' }, host);
+    expect(prior.findings).toHaveLength(1);
+    const half = scripted({ find: () => [] });
+    const answer = half.host.run;
+    half.host.run = (request) =>
+      request.lens === 'edge-cases' ? Promise.reject(new Error('timeout')) : answer(request);
+    const fixed = added(
+      'src/a.ts',
+      lines.map((line, i) => (i === 9 || i === 19 ? 'fixed();' : line)),
+    );
+    const partial = await review({ diff: fixed, head: 'two', prior }, half.host);
+    const quiet = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) }).host;
+    const back = await review({ diff: broken, head: 'three', prior: partial }, quiet);
+    expect(back).toMatchObject({ score: 4, findings: [{ title: 'Problem at src/a.ts 10' }] });
+  });
+
   it('checks the other place even when both look the same', async () => {
     // Two identical hunks, each with the finding a few lines past the end, where nothing tells the two apart.
     const hunk = (start: number, line: string) => `@@ -${start},2 +${start},3 @@\n old();\n+${line}\n end();\n`;
