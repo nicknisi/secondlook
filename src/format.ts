@@ -26,6 +26,7 @@ export const REJECTED = 'verifier rejected: ';
 export const MINOR = 'not worth raising: ';
 export const RESOLVED = 'fixed since the last review: ';
 export const LATE = 'in code the last review already covered';
+export const CAPPED = 'over the P2/nit limit';
 const NOTES = 'on syntax and style, not counted in the score';
 
 export interface TextOptions {
@@ -325,6 +326,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   let duplicates = 0;
   let late = 0;
   let minor = 0;
+  let capped = 0;
   for (const { finding, reason: why } of result.dropped) {
     if (
       !verbose &&
@@ -341,6 +343,10 @@ export function toText(result: Result, options: TextOptions = {}): string {
       minor++;
       continue;
     }
+    if (!verbose && why === CAPPED) {
+      capped++;
+      continue;
+    }
     const fixed = why.startsWith(RESOLVED);
     lines.push(
       ...wrap(
@@ -353,6 +359,7 @@ export function toText(result: Result, options: TextOptions = {}): string {
   }
   if (duplicates) lines.push(`${plural(duplicates, 'duplicate report')} combined (--verbose for details)`);
   if (minor) lines.push(`${plural(minor, 'smaller point')} left out of the review (--verbose for details)`);
+  if (capped) lines.push(`${plural(capped, 'extra P2/nit')} left out of the review (--verbose for details)`);
   if (late) lines.push(`${plural(late, 'report')} ${LATE}, not scored (--verbose for details)`);
   if (result.scope || result.sources.length > 0) {
     lines.push(...wrap(ruleLine(result), width, '', '  ').map((line) => style(color, ANSI.dim, line)));
@@ -521,6 +528,7 @@ export function toComment(result: Result, options: CommentOptions = {}): string 
     ({ finding, reason }) =>
       finding.preference === undefined &&
       reason !== LATE &&
+      reason !== CAPPED &&
       !reason.startsWith(RESOLVED) &&
       !reason.startsWith(MINOR) &&
       !reason.startsWith(REJECTED),

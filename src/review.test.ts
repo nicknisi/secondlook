@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { toComment } from './format.js';
+import { CAPPED, toComment } from './format.js';
 import { review } from './review.js';
 import type { Host, Lens, Priority, Result, RunRequest } from './types.js';
 
@@ -1429,5 +1429,86 @@ describe('review', () => {
     expect(calls[0]?.prompt).not.toContain('export const y = 2');
     expect(calls[1]?.prompt).toContain('export const y = 2');
     expect(result.coverage.reviewed).toBe(2);
+  });
+
+  it('reads REVIEW.md from the base commit with the full guide budget', async () => {
+    const long = 'r'.repeat(12_000);
+    const { host, calls } = fake({}, { 'REVIEW.md': `Failure means data loss. ${long} end.` });
+    const result = await bugs({ diff: A, head: 'abc' }, host);
+    expect(result.sources).toEqual(['REVIEW.md']);
+    expect(calls[0]?.prompt).toContain(`From REVIEW.md:\nFailure means data loss. ${long} end.`);
+    expect(calls[0]?.prompt).not.toContain('[remaining base text omitted]');
+  });
+
+  it('caps P2 and nit findings at 5 by default, prioritizing logic P2s over style notes while leaving blockers uncapped', async () => {
+    const multi = `diff --git a/src/a.ts b/src/a.ts
+index 1111111..2222222 100644
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,1 +1,12 @@
+ const start = 0;
++const l1 = 1;
++const l2 = 2;
++const l3 = 3;
++const l4 = 4;
++const l5 = 5;
++const l6 = 6;
++const l7 = 7;
++const l8 = 8;
++const l9 = 9;
++const l10 = 10;
++const l11 = 11;
+`;
+    const blockers = [2, 3, 4, 5, 6, 7].map((line) => ({
+      priority: 'P1',
+      path: 'src/a.ts',
+      line,
+      title: `Blocker ${line}`,
+      why: `breaks caller ${line}`,
+      fix: `fix ${line}`,
+    }));
+    const logicP2s = [8, 9, 10].map((line) => ({
+      priority: 'P2',
+      path: 'src/a.ts',
+      line,
+      title: `Logic P2 ${line}`,
+      why: `minor bug ${line}`,
+      fix: `tweak ${line}`,
+    }));
+    const styleNotes = [2, 3, 4, 5, 6].map((line) => ({
+      priority: 'P2',
+      type: 'style',
+      path: 'src/a.ts',
+      line,
+      title: `Style nit ${line}`,
+      why: `rename ${line}`,
+      fix: `name ${line}`,
+    }));
+    const verify = {
+      findings: Array.from({ length: blockers.length + logicP2s.length }, (_, i) => ({
+        n: i + 1,
+        block: i < blockers.length ? 99 : 20,
+        mention: 99,
+        why: 'confirmed',
+      })),
+    };
+    const { host } = fake({
+      general: { findings: [...blockers, ...logicP2s] },
+      notes: { findings: styleNotes },
+      verify,
+    });
+    const result = await review({ diff: multi, head: 'abc', quick: true, types: ['logic', 'style'] }, host);
+    expect(result.findings.filter((f) => f.priority === 'P1')).toHaveLength(6);
+    const keptP2 = result.findings.filter((f) => f.priority === 'P2');
+    expect(keptP2).toHaveLength(5);
+    expect(keptP2.filter((f) => (f.type ?? 'logic') === 'logic')).toHaveLength(3);
+    expect(keptP2.filter((f) => f.type === 'style')).toHaveLength(2);
+    expect(result.dropped.filter((d) => d.reason === CAPPED)).toHaveLength(3);
+
+    const uncapped = await review(
+      { diff: multi, head: 'abc', quick: true, types: ['logic', 'style'], maxP2: Infinity },
+      fake({ general: { findings: [...blockers, ...logicP2s] }, notes: { findings: styleNotes }, verify }).host,
+    );
+    expect(uncapped.findings.filter((f) => f.priority === 'P2')).toHaveLength(8);
   });
 });

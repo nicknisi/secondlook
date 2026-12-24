@@ -3,7 +3,7 @@ import { parse as parseYaml } from 'yaml';
 import type { Host } from './types.js';
 
 /** Files written for whoever works on the code, people or agents. One applies to its own directory and everything under it. */
-const GUIDES = ['AGENTS.md', 'CLAUDE.md'];
+const GUIDES = ['AGENTS.md', 'CLAUDE.md', 'REVIEW.md'];
 
 export interface Rule {
   id?: string;
@@ -21,7 +21,7 @@ export interface DocRef {
 export interface FileRules {
   ignored: boolean;
   rules: Rule[];
-  /** Guidance in plain text, root first: `.greptile/` instructions and `rules.md`, `AGENTS.md` and `CLAUDE.md`, and CodeRabbit path instructions. */
+  /** Guidance in plain text, root first: `.greptile/` instructions and `rules.md`, `AGENTS.md`, `CLAUDE.md` and `REVIEW.md`, and CodeRabbit path instructions. */
   prose: string[];
   docs: DocRef[];
   /** The files all of this was read from. */
@@ -231,7 +231,7 @@ function merge(path: string, levels: readonly Level[], skip: readonly string[]):
 
 /**
  * Resolve what the repository asks of each path, from the files it already has for that: `.greptile/` folders,
- * `AGENTS.md` and `CLAUDE.md`, and a root `.coderabbit.yaml`. It cascades the way Greptile does:
+ * `AGENTS.md`, `CLAUDE.md` and `REVIEW.md`, and a root `.coderabbit.yaml`. It cascades the way Greptile does:
  * settings from the nearest folder win, while rules, prose and context files add up from the root down.
  * Rules, docs and learnings kept only in a review service's dashboard are not in the repository and so are not seen here.
  */

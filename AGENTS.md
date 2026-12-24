@@ -4,7 +4,7 @@ A local code review with a 1 to 5 score. One engine, run as a command line (`sec
 
 ## Layout
 
-- `src/rules.ts` reads what a repository already says about itself: `AGENTS.md`, `CLAUDE.md`, `.greptile/`, `.coderabbit.yaml`.
+- `src/rules.ts` reads what a repository already says about itself: `AGENTS.md`, `CLAUDE.md`, `REVIEW.md`, `.greptile/`, `.coderabbit.yaml`.
 - `src/core.ts` is the public API. `review(input, host)` does no I/O: the caller passes a `Host` that runs model sessions and reads files at the base commit.
 - `src/cli.ts` is the host for the command line. It takes the diff from git and runs each session as a `pi -p` process. `src/pi.ts` and `action.sh` both go through it.
 - Tests sit beside the code as `*.test.ts`.

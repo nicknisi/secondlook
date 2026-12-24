@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inlineMarker, toComment, toInlineBody, toReviewSummary, toText } from './format.js';
+import { CAPPED, inlineMarker, toComment, toInlineBody, toReviewSummary, toText } from './format.js';
 import type { Finding, Result } from './types.js';
 
 const finding = (over: Partial<Finding> = {}): Finding => ({
@@ -434,5 +434,18 @@ describe('impact', () => {
     expect(comment).toContain('- rollback (low)\n');
     expect(comment).toContain('- detection (**decent**): logs on failure');
     expect(comment.match(/every login goes through it/g)).toHaveLength(1);
+  });
+
+  it('collapses capped P2/nit drops unless verbose and leaves them out of PR comment noise', () => {
+    const capped = result({
+      dropped: [
+        { finding: finding({ priority: 'P2', type: 'style', title: 'Rename helper' }), reason: CAPPED },
+        { finding: finding({ priority: 'P2', type: 'style', line: 14, title: 'Sort imports' }), reason: CAPPED },
+      ],
+    });
+    expect(toText(capped)).toContain('2 extra P2/nits left out of the review (--verbose for details)');
+    expect(toText(capped)).not.toContain('Rename helper');
+    expect(toText(capped, { verbose: true })).toContain(`Rename helper (${CAPPED})`);
+    expect(toComment(capped)).not.toContain('Rename helper');
   });
 });
