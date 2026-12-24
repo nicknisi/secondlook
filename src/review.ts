@@ -12,7 +12,7 @@ import {
   type ChangedFile,
 } from './diff.js';
 import { foldOverlaps, VERIFIED_DUPLICATE } from './duplicates.js';
-import { findingId, LATE, MINOR, RESOLVED } from './format.js';
+import { CAPPED, findingId, LATE, MINOR, RESOLVED } from './format.js';
 import { impactOf, raised, rubricPrompt, rubricSchema } from './impact.js';
 import { loadRules, type FileRules } from './rules.js';
 import { counts, score } from './score.js';
@@ -113,6 +113,7 @@ const USUAL: readonly (readonly [lines: number, blockers: number, comments: numb
 ];
 
 const RANK: Record<Priority, number> = { P0: 0, P1: 1, P2: 2 };
+const MAX_P2 = 5;
 
 const FINDINGS_SCHEMA = {
   type: 'object',
@@ -320,7 +321,7 @@ function rulesSection(
           ? `(applies to: ${[...entry.paths].join(', ')})`
           : '(applies to all files in this prompt)';
       // Preserve complete guides up to the former 20k body limit. Larger files still share the excerpt budget.
-      const guide = entries === prose && /^From (?:.*\/)?(?:AGENTS|CLAUDE)\.md:\n/.exec(entry.text)?.[0];
+      const guide = entries === prose && /^From (?:.*\/)?(?:AGENTS|CLAUDE|REVIEW)\.md:\n/.exec(entry.text)?.[0];
       const maxEntry = guide && entry.text.length <= 20_000 + guide.length ? entry.text.length : 8_000;
       truncated ||= entry.text.length > maxEntry;
       const text =
@@ -1111,7 +1112,10 @@ export async function review(input: Input, host: Host): Promise<Result> {
   });
 
   const byRank = (a: Finding, b: Finding) =>
-    RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line;
+    RANK[a.priority] - RANK[b.priority] ||
+    Number(counts(b)) - Number(counts(a)) ||
+    a.path.localeCompare(b.path) ||
+    a.line - b.line;
   // A session can report a line in a file from another unit, so merge across all of them.
   const everything = coalesce(
     [...[...unrated].filter((finding) => holding.has(finding)), ...batches.flatMap((batch) => batch.kept)],
@@ -1184,7 +1188,27 @@ export async function review(input: Input, host: Host): Promise<Result> {
     dropped.push({ finding, reason: LATE });
     return false;
   });
-  const findings = coalesce([...open, ...found, ...notesFound], dropped, distinct).sort(byRank);
+  const coalesced = coalesce([...open, ...found, ...notesFound], dropped, distinct).sort(byRank);
+  const p2Limit =
+    input.maxP2 === undefined
+      ? MAX_P2
+      : input.maxP2 === Infinity
+        ? Infinity
+        : Number.isFinite(input.maxP2)
+          ? Math.max(0, Math.floor(input.maxP2))
+          : MAX_P2;
+  let keptP2 = 0;
+  const findings: Finding[] = [];
+  for (const finding of coalesced) {
+    if (finding.priority === 'P2') {
+      if (keptP2 >= p2Limit) {
+        dropped.push({ finding, reason: CAPPED });
+        continue;
+      }
+      keptP2++;
+    }
+    findings.push(finding);
+  }
   if (distinct) {
     // Preserve the normal code ID unless multiple distinct defects actually share an anchor.
     const ids = new Set<string>();

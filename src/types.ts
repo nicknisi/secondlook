@@ -225,4 +225,6 @@ export interface Input {
   skipRules?: readonly string[];
   /** Largest diff, in characters, sent to one session. Files are never split. */
   unitChars?: number;
+  /** Maximum P2/nit findings to keep (P0 and P1 are never capped). Defaults to 5; pass Infinity for no limit. */
+  maxP2?: number;
 }

@@ -156,6 +156,26 @@ describe('AGENTS.md and CLAUDE.md', () => {
     expect(rules.get('a.ts')?.prose).toEqual(['From AGENTS.md:\n' + text]);
     expect(rules.get('a.ts')?.docs).toEqual([]);
   });
+
+  it('loads REVIEW.md from the base commit alongside AGENTS.md and cascades nested REVIEW.md', async () => {
+    const files = {
+      'AGENTS.md': 'Run pnpm test.',
+      'REVIEW.md': 'Failure means leaking secrets.',
+      'packages/api/REVIEW.md': 'Every route checks auth.',
+    };
+    const rules = await loadRules(['packages/api/src/route.ts', 'src/index.ts'], base(files));
+    expect(rules.get('packages/api/src/route.ts')?.sources).toEqual([
+      'AGENTS.md',
+      'REVIEW.md',
+      'packages/api/REVIEW.md',
+    ]);
+    expect(rules.get('packages/api/src/route.ts')?.prose).toEqual([
+      'From AGENTS.md:\nRun pnpm test.',
+      'From REVIEW.md:\nFailure means leaking secrets.',
+      'From packages/api/REVIEW.md:\nEvery route checks auth.',
+    ]);
+    expect(rules.get('src/index.ts')?.sources).toEqual(['AGENTS.md', 'REVIEW.md']);
+  });
 });
 
 describe('.coderabbit.yaml', () => {
