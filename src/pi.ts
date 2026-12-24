@@ -393,7 +393,7 @@ function cometRail(unitPos: number, len: number, theme: Theme): string {
 
 function scoreMeta(score: Result['score']): { color: 'success' | 'accent' | 'warning' | 'error'; vibe: string } {
   if (score === 5) return { color: 'success', vibe: 'ship it' };
-  if (score === 4) return { color: 'accent', vibe: 'minor nits' };
+  if (score === 4) return { color: 'accent', vibe: 'nearly there' };
   if (score === 3) return { color: 'warning', vibe: 'hold up' };
   if (score === 2) return { color: 'error', vibe: 'needs fixes' };
   return { color: 'error', vibe: 'hard stop' };

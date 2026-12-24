@@ -1489,6 +1489,22 @@ describe('main', () => {
     expect(again.sessions).toHaveLength(0);
   });
 
+  it('starts over when a --context is dropped, since it may have narrowed what was reviewed', async () => {
+    dir = await mkdtemp(join(tmpdir(), 'sl-context-'));
+    const store = fileStateStore(dir);
+    const run = fake({ reply: blocker });
+    const deps = { ...run.deps, stateStore: async () => store };
+    const sessions = async (...args: string[]) => {
+      run.sessions.length = 0;
+      await main(['--plain', ...args], deps);
+      return run.sessions.length;
+    };
+    expect(await sessions('--context', 'Dev-only prototype')).toBe(5);
+    expect(await sessions('--context', 'Dev-only prototype')).toBe(0);
+    expect(await sessions()).toBe(5);
+    expect(await sessions()).toBe(0);
+  });
+
   it('keeps the result in --state and reviews only what moved the next time', async () => {
     dir = await mkdtemp(join(tmpdir(), 'secondlook-'));
     const state = join(dir, 'state.json');

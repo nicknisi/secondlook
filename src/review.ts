@@ -351,8 +351,14 @@ const listed = (findings: readonly Finding[]): string =>
   findings.map((f, index) => `${index + 1}. [${f.priority}] ${f.path}:${f.line} ${f.title}\n   ${f.why}`).join('\n');
 
 /** The lines edited since the last review, as ranges a reviewer can find in the diff. */
-function editsOf(files: readonly ChangedFile[], edited: ReadonlyMap<string, number[]>): string {
-  let text = '';
+function editsOf(
+  files: readonly ChangedFile[],
+  edited: ReadonlyMap<string, number[]>,
+  gone: ReadonlySet<string>,
+): string {
+  let text = [...gone]
+    .map((path) => `\n${JSON.stringify(path)}: back to how it was before this change (line 1 for "causedBy")`)
+    .join('');
   for (const { path } of files) {
     const lines = [...(edited.get(path) ?? [])].sort((a, b) => a - b);
     const ranges: [number, number][] = [];
@@ -392,7 +398,7 @@ function recheckPrompt(
   const goal = context?.trim().slice(0, MAX_CONTEXT_CHARS) ?? '';
   return [
     'An earlier review reported the findings below, and the author has edited the change since. Decide for each whether the problem is still there. Do not look for new problems.',
-    `Lines edited since, by new line number. A fix can be in another file.${edits || '\n(code was only removed)'}`,
+    `Lines edited since, by new line number. A fix can be in another file.${edits || '\n(none, or code was only removed)'}`,
     guidance,
     toolsLine(tools),
     'Return keep: false when the code now prevents the problem the finding describes, or when the code shows it could never happen. A different fix from the one suggested still counts. Return keep: true only when the same trigger still leads to the same wrong result, and say what is still missing. Do not keep a finding open for a new or narrower problem.',
@@ -523,12 +529,9 @@ function settle(
   const parent = reports.map((_, index) => index);
   const root = (index: number): number => (parent[index] === index ? index : root(parent[index]!));
   reports.forEach((_, index) => {
-    for (const reading of readings) {
-      const same = reading[index]!.sameAs;
-      // One reading is enough to join two reports when there are at most two of them.
-      if (same > 0 && readings.filter((each) => each[index]!.sameAs === same).length * 2 >= readings.length)
-        parent[root(index)] = root(same - 1);
-    }
+    // One reading is enough to join two reports, unless the other joins it to something else.
+    const same = new Set(readings.map((reading) => reading[index]!.sameAs).filter((n) => n > 0));
+    if (same.size === 1) parent[root(index)] = root([...same][0]! - 1);
   });
   const mean = (index: number, of: 'block' | 'mention') =>
     readings.reduce((sum, reading) => sum + reading[index]![of], 0) / readings.length;
@@ -538,7 +541,8 @@ function settle(
   for (const members of groups.values()) {
     const block = Math.max(...members.map((index) => mean(index, 'block')));
     const mention = Math.max(...members.map((index) => mean(index, 'mention')));
-    const best = members.reduce((a, b) => (mean(b, 'block') > mean(a, 'block') ? b : a));
+    const worth = (index: number) => mean(index, 'block') * 1000 + mean(index, 'mention');
+    const best = members.reduce((a, b) => (worth(b) > worth(a) ? b : a));
     const finding = reports[best]!;
     const why = readings[0]![best]!.why;
     if (why) finding.check = why;
@@ -552,11 +556,11 @@ function settle(
     if (RANK[finding.priority] > RANK[claimed]) finding.was = claimed;
     kept.push(finding);
     for (const index of members)
-      if (index !== best)
-        dropped.push({
-          finding: reports[index]!,
-          reason: `${VERIFIED_DUPLICATE} at ${finding.path}:${finding.line}`,
-        });
+      if (index !== best) {
+        // If the one kept is fixed and this one is not, it comes back as what the two were worth.
+        const other = { ...reports[index]!, priority: finding.priority };
+        dropped.push({ finding: other, reason: `${VERIFIED_DUPLICATE} at ${finding.path}:${finding.line}` });
+      }
   }
   return kept;
 }
@@ -742,13 +746,18 @@ export async function review(input: Input, host: Host): Promise<Result> {
   // Code an earlier review read stays reviewed. Only lines edited since are open to new findings.
   const read = new Map((prior?.files ?? []).map((file) => [file.path, file]));
   const edited = new Map(files.map((file) => [file.path, editedLines(file, read.get(file.path)?.lines)]));
+  // Files that were part of the change and are now back to how they were. Their callers may still expect the change.
+  const gone = new Set([...read.keys()].filter((path) => !byPath.has(path)));
   const moved = new Set([
-    ...files.filter((file) => edited.get(file.path)!.length > 0).map((file) => file.path),
-    ...[...read.keys()].filter((path) => !byPath.has(path)),
+    ...files
+      .filter((file) => edited.get(file.path)!.length > 0 || read.get(file.path)?.pending)
+      .map((file) => file.path),
+    ...gone,
   ]);
   const still = prior !== undefined && moved.size === 0;
   // With no tools a reviewer sees only what it is sent, so an edited file brings its callers along.
-  const sent = prior && !still && host.tools.length === 0 ? await affectedCallers(files, moved, host) : moved;
+  const callers = prior && !still ? await affectedCallers(files, host.tools.length === 0 ? moved : gone, host) : [];
+  const sent = new Set([...moved, ...callers]);
   const fresh = files.filter((file) => sent.has(file.path));
   const cached = files.filter((file) => !sent.has(file.path));
   const nearEdit = (path: string, line: number): boolean =>
@@ -854,6 +863,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
   // Findings that go into this result without being found again, and the ones to ask about by name.
   const open: Finding[] = [];
   const tracked: Finding[] = [];
+  // Saved after a second look that failed. They are asked about by name, and still have to be rated.
+  const unrated = new Set<Finding>();
   const looksForBugs = custom !== undefined || types.includes('logic');
   for (const finding of prior?.findings ?? []) {
     const file = byPath.get(finding.path);
@@ -862,29 +873,42 @@ export async function review(input: Input, host: Host): Promise<Result> {
       continue;
     }
     const line = relocated(file, finding, custom !== undefined);
-    if (still || (counts(finding) && !looksForBugs)) open.push({ ...finding, line: line ?? finding.line });
-    else if (counts(finding)) tracked.push({ ...finding, line: line ?? finding.line });
+    // Nothing was edited, but a rebase can move code to where only a reviewer can say which line it is now.
+    const lost = line === undefined && counts(finding) && prior!.head !== input.head;
+    const copy = { ...finding, line: line ?? finding.line };
+    if ((still && !lost) || (counts(finding) && !looksForBugs)) open.push(copy);
+    else if (counts(finding)) {
+      tracked.push(copy);
+      if (!finding.check) unrated.add(copy);
+    }
     // A note is about the line it sits on, so it stands until that line is edited.
     else if (line !== undefined && !edited.get(finding.path)!.includes(line)) open.push({ ...finding, line });
   }
   // One bug reported in two files is kept as one finding. If that one is fixed, the other may still be there.
   const twins = new Map<Finding, string | undefined>();
+  // A fix seen by a review that never finished can be taken back before the next one, and leave nothing edited.
+  const unfinished = prior?.files.some((file) => file.pending);
   for (const { finding, reason } of still || !looksForBugs ? [] : (prior?.dropped ?? [])) {
     const file = byPath.get(finding.path);
-    const main = prior!.findings.find((f) => reason === `${VERIFIED_DUPLICATE} at ${f.path}:${f.line}`);
-    if (!file || !main || main.path === finding.path) continue;
+    if (!file) continue;
     const copy = { ...finding, line: relocated(file, finding, custom !== undefined) ?? finding.line };
+    if (unfinished && counts(finding) && reason.startsWith(RESOLVED)) {
+      tracked.push(copy);
+      continue;
+    }
+    const main = prior!.findings.find((f) => reason === `${VERIFIED_DUPLICATE} at ${f.path}:${f.line}`);
+    if (!main || main.path === finding.path) continue;
     twins.set(copy, main.id);
     tracked.push(copy);
   }
   let recheckFailed = false;
+  const holding = new Set<Finding>();
   const recheck = async (): Promise<void> => {
     if (!tracked.length) return;
     const label = `${tracked.length} earlier finding${tracked.length === 1 ? '' : 's'}`;
     host.progress?.({ stage: 'recheck', label: `checking ${label}`, state: 'start' });
     const holders = new Set(tracked.map((finding) => finding.path));
-    const edits = editsOf(files, edited);
-    const holding = new Set<Finding>();
+    const edits = editsOf(files, edited, gone);
     await Promise.all(
       unitsOf(
         files.filter((file) => holders.has(file.path) || moved.has(file.path)),
@@ -920,7 +944,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     for (const finding of holding) {
       const main = twins.has(finding) && [...holding].find((f) => !twins.has(f) && f.id === twins.get(finding));
       if (main) dropped.push({ finding, reason: `${VERIFIED_DUPLICATE} at ${main.path}:${main.line}` });
-      else open.push(finding);
+      else if (!unrated.has(finding)) open.push(finding);
     }
     host.progress?.({
       stage: 'recheck',
@@ -939,7 +963,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   };
   const discover = async (batch: ReturnType<typeof makeBatch>, lens: Lens, agenda?: string) => {
     const followup = prior
-      ? followupGuide(editsOf(batch.unit.files, edited), [...open, ...tracked].filter(counts))
+      ? followupGuide(editsOf(batch.unit.files, edited, gone), [...open, ...tracked].filter(counts))
       : '';
     const reply = await ask(
       lens.name,
@@ -1021,7 +1045,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
       state: groups.every((g) => !g.replies.includes(undefined)) ? 'done' : 'fail',
     });
   await rechecked;
-  const openIds = new Set(open.map((finding) => finding.id));
+  // A new bug where a fixed one was must not take its ID, or it would inherit that one's dismissal.
+  const openIds = new Set([...open, ...(prior?.findings ?? []).filter(counts)].map((finding) => finding.id));
   const lateP0 = new Set<Finding>();
   const batches = groups.map((group) => {
     const { unit, replies } = group;
@@ -1042,7 +1067,8 @@ export async function review(input: Input, host: Host): Promise<Result> {
         const anchorId = findingId(file.path, lineAnchor(file, finding.line), idLens, kind);
         finding.path = file.path;
         finding.id = openIds.has(anchorId) ? distinctId(file.path, anchorId, finding) : anchorId;
-        if (prior && !nearEdit(file.path, finding.line) && !(causedBy && nearEdit(causedBy.path, causedBy.line))) {
+        const cause = causedBy && (gone.has(causedBy.path) || nearEdit(causedBy.path, causedBy.line));
+        if (prior && !nearEdit(file.path, finding.line) && !cause) {
           // The last review had its chance at this line. Only something severe reopens it.
           if (finding.priority !== 'P0') {
             dropped.push({ finding, reason: LATE });
@@ -1061,7 +1087,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
     RANK[a.priority] - RANK[b.priority] || a.path.localeCompare(b.path) || a.line - b.line;
   // A session can report a line in a file from another unit, so merge across all of them.
   const everything = coalesce(
-    batches.flatMap((batch) => batch.kept),
+    [...[...unrated].filter((finding) => holding.has(finding)), ...batches.flatMap((batch) => batch.kept)],
     dropped,
     distinct,
   ).sort(byRank);
@@ -1070,12 +1096,14 @@ export async function review(input: Input, host: Host): Promise<Result> {
   const reports = !custom && failed.length === 0 ? foldOverlaps(bugs, dropped) : bugs;
   const lines = fresh.reduce((sum, file) => sum + (prior ? edited.get(file.path)!.length : changedCount(file)), 0);
   const reported = new Set(reports.map((finding) => finding.path));
-  const withReports = fresh.filter((file) => reported.has(file.path));
-  const size = fresh.reduce((sum, file) => sum + file.text.length, 0);
+  const withReports = files.filter((file) => reported.has(file.path));
+  // An edit can break a file that was not edited, so a report can be about one nobody was sent.
+  const leading = files.filter((file) => sent.has(file.path) || reported.has(file.path));
+  const size = leading.reduce((sum, file) => sum + file.text.length, 0);
   const incomplete = new Set<string>();
   const settled = await Promise.all(
     // One reading of the whole list, so reports are weighed against each other. Only a huge change is split.
-    (size <= LEAD_CHARS ? [fresh] : unitsOf(withReports, LEAD_CHARS * 3).map((unit) => unit.files)).map(
+    (size <= LEAD_CHARS ? [leading] : unitsOf(withReports, LEAD_CHARS * 3).map((unit) => unit.files)).map(
       async (unit, index, all) => {
         const paths = unit.map((file) => file.path);
         const mine = reports.filter((finding) => paths.includes(finding.path));
@@ -1087,20 +1115,18 @@ export async function review(input: Input, host: Host): Promise<Result> {
         const text = unit.map((file) => annotateDiff(file.text)).join('');
         const prompt = leadPrompt(mine, text, lines, host.tools, guidance, open.filter(counts), input.context);
         const errors: string[] = [];
-        let model: string | undefined;
         const readings = await Promise.all(
           Array.from({ length: input.quick ? 1 : 2 }, async () => {
             const reply = await ask('verify', prompt, RATINGS_SCHEMA, errors);
-            model ??= reply?.model;
             const ratings = reply && ratingsOf(reply.text, mine.length);
             if (reply && !ratings) {
               reply.onInvalid?.();
               errors.push('expected one rating for every report');
             }
-            return ratings;
+            return ratings && { ratings, model: reply.model };
           }),
         );
-        const usable = readings.filter((ratings) => ratings !== undefined);
+        const usable = readings.filter((reading) => reading !== undefined);
         if (usable.length === 0) {
           // Nobody checked these, so they stand as claimed and the files are reviewed again next time.
           failed.push({ lens: 'verify', error: errors[0]! });
@@ -1108,7 +1134,12 @@ export async function review(input: Input, host: Host): Promise<Result> {
           host.progress?.({ stage, label: 'second look failed', state: 'fail' });
           return mine;
         }
-        const kept = settle(mine, usable, model, dropped);
+        const kept = settle(
+          mine,
+          usable.map((reading) => reading.ratings),
+          usable[0]!.model,
+          dropped,
+        );
         const holding = kept.filter((finding) => finding.priority !== 'P2').length;
         host.progress?.({
           stage,
@@ -1143,7 +1174,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
   // Anything left unfinished keeps the record of the review before it, so the next run picks up the same edits.
   const progress = files.flatMap((file): Result['files'] => {
     const before = read.get(file.path);
-    if (!finished.has(file)) return before ? [before] : [];
+    if (!finished.has(file)) return before ? [{ ...before, pending: true }] : [];
     const limited = limitedGuidance.has(file.path);
     return [{ path: file.path, lines: reviewedLines(file), ...(limited ? { guidanceTruncated: true } : {}) }];
   });
@@ -1162,7 +1193,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
     findings,
     dropped,
     coverage,
-    files: recheckFailed ? prior!.files : progress,
+    files: recheckFailed
+      ? prior!.files.map((file) => (moved.has(file.path) ? { ...file, pending: true } : file))
+      : progress,
     setup,
     tools: [...host.tools],
     ...(impact ? { impact } : {}),

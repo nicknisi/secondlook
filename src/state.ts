@@ -2,7 +2,13 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDiff } from './diff.js';
-import { findingFingerprint, legacyFindingFingerprint, oneLine as cleanLine, suggestedFix } from './format.js';
+import {
+  findingFingerprint,
+  legacyFindingFingerprint,
+  oneLine as cleanLine,
+  RESOLVED,
+  suggestedFix,
+} from './format.js';
 import type { PostMode, PostResult, PrTarget } from './post.js';
 import { counts, priorityCounts } from './score.js';
 import type { Finding, FindingType, Result } from './types.js';
@@ -228,14 +234,19 @@ export function reviewDelta(before: Result, after: Result): Result['delta'] {
   const old = new Set(before.findings.map(findingFingerprint));
   const current = new Set(after.findings.map(findingFingerprint));
   const added = [...current].filter((id) => !old.has(id));
-  const notReported = before.findings
-    .filter((f) => !current.has(findingFingerprint(f)))
+  const resolved = new Set(
+    after.dropped.filter(({ reason }) => reason.startsWith(RESOLVED)).map(({ finding }) => findingFingerprint(finding)),
+  );
+  const missing = before.findings.filter((f) => !current.has(findingFingerprint(f)));
+  const notReported = missing
+    .filter((f) => !resolved.has(findingFingerprint(f)))
     .map((f) => `${cleanLine(f.path)}:${f.line} ${cleanLine(f.title)}`);
   return {
     previousScore: before.score,
     previousCounts: priorityCounts(before.findings),
     added,
     remaining: current.size - added.length,
+    fixed: missing.length - notReported.length,
     notReported,
   };
 }

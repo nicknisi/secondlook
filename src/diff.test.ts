@@ -246,9 +246,16 @@ describe('editedLines', () => {
     expect(editedLines(file(['+a', ' b', '+c']), undefined)).toEqual([1, 3]);
   });
 
-  it('ignores where lines are and the code around them', () => {
-    const before = reviewedLines(file([' x', '+a', '+b'], '@@ -1,1 +1,3 @@'));
-    expect(editedLines(file([' y', '+a', '+b'], '@@ -80,1 +90,3 @@'), before)).toEqual([]);
+  it('ignores where lines are and the code further out', () => {
+    const before = reviewedLines(file([' far', ' x', '+a', '+b'], '@@ -1,2 +1,4 @@'));
+    expect(editedLines(file([' other', ' x', '+a', '+b'], '@@ -80,2 +90,4 @@'), before)).toEqual([]);
+  });
+
+  it('sees a line moved past code that did not change', () => {
+    expect(since(['+guard', ' write', ' end'], [' write', '+guard', ' end'])).toEqual([2]);
+    // Only the ends of a block are tied to their neighbors, so the rest of it stays reviewed.
+    const block = Array.from({ length: 20 }, (_, i) => `+line${i}`);
+    expect(since([' x', ...block], [' y', ...block])).toEqual([2, 3]);
   });
 
   it('finds added, changed, moved and removed lines', () => {

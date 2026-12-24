@@ -184,16 +184,103 @@ describe('reviewing again after fixing what was reported', () => {
     const prior = await first();
     const { host, calls } = scripted({ find: () => [bug('src/b.ts', 3)] });
     const file = (start: number, above: string) =>
-      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},2 +${start},3 @@\n ${above}\n+const added = compute();\n end();\n`;
+      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},3 +${start},4 @@\n ${above}\n start();\n+const added = compute();\n end();\n`;
     const once = await review(
       { diff: file(10, 'old();'), head: 'one' },
-      scripted({ find: () => [bug('x.ts', 11)] }).host,
+      scripted({ find: () => [bug('x.ts', 12)] }).host,
     );
     const rebased = await review({ diff: file(90, 'moved();'), head: 'two', prior: once }, host);
     expect(calls).toEqual([]);
-    expect(rebased.findings).toMatchObject([{ id: once.findings[0]!.id, line: 91 }]);
+    expect(rebased.findings).toMatchObject([{ id: once.findings[0]!.id, line: 92 }]);
     expect(rebased).toMatchObject({ score: once.score, coverage: { cached: 1, reviewed: 0 } });
     expect(prior.setup).toBeDefined();
+  });
+
+  it('asks where a finding went when a rebase moves code it cannot place', async () => {
+    const file = (start: number) =>
+      `diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -${start},2 +${start},3 @@\n old();\n+const added = compute();\n end();\n`;
+    // Line 17 is close enough to the change to count, and is not in the diff.
+    const once = await review({ diff: file(10), head: 'one' }, scripted({ find: () => [bug('x.ts', 17)] }).host);
+    const { host, calls } = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there', line: 91 }) });
+    const rebased = await review({ diff: file(90), head: 'two', prior: once }, host);
+    expect(calls.map((call) => call.lens)).toEqual(['verify']);
+    expect(rebased.findings).toMatchObject([{ line: 91 }]);
+  });
+
+  it('keeps a finding in a file nobody was sent, when an edit elsewhere caused it', async () => {
+    const files = (a: readonly string[]) => added('src/a.ts', a) + added('src/b.ts', body('b'));
+    const lines = body('a');
+    const prior = await review({ diff: files(lines), head: 'one' }, scripted({ find: () => [] }).host);
+    const { host } = scripted({
+      find: () => [bug('src/b.ts', 30, { causedBy: { path: 'src/a.ts', line: 5 } })],
+    });
+    const edited = lines.map((line, i) => (i === 4 ? 'return null;' : line));
+    const next = await review({ diff: files(edited), head: 'two', prior }, host);
+    expect(next.coverage).toMatchObject({ reviewed: 1, cached: 1 });
+    expect(next.findings).toMatchObject([{ priority: 'P1', path: 'src/b.ts', line: 30 }]);
+  });
+
+  it('looks at the callers of a file whose change was taken back', async () => {
+    const caller = added('src/b.ts', ["import { save } from './a.js';", ...body('b')]);
+    const prior = await review(
+      { diff: added('src/a.ts', body('a')) + caller, head: 'one' },
+      scripted({ find: () => [] }).host,
+    );
+    const { host, calls } = scripted({ find: () => [bug('src/b.ts', 9, { causedBy: { path: 'src/a.ts', line: 1 } })] });
+    const next = await review({ diff: caller, head: 'two', prior }, host);
+    expect(calls[0]!.prompt).toContain('"src/a.ts": back to how it was before this change');
+    expect(next.findings).toMatchObject([{ path: 'src/b.ts', line: 9 }]);
+  });
+
+  it('checks a fix again if it was seen by a review that never finished', async () => {
+    const lines = body('a');
+    const broken = added('src/a.ts', lines);
+    const prior = await review({ diff: broken, head: 'one' }, scripted({ find: () => [bug('src/a.ts', 10)] }).host);
+    const half = scripted({ find: () => [] });
+    const run = half.host.run;
+    half.host.run = (request) => (request.lens === 'edge-cases' ? Promise.reject(new Error('timeout')) : run(request));
+    const fixed = added(
+      'src/a.ts',
+      lines.map((line, i) => (i === 9 ? 'fixed();' : line)),
+    );
+    const partial = await review({ diff: fixed, head: 'two', prior }, half.host);
+    expect(partial).toMatchObject({ findings: [], coverage: { reviewed: 0 } });
+    // The author takes the fix back, so the code matches what the first review read.
+    const { host } = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) });
+    const back = await review({ diff: broken, head: 'three', prior: partial }, host);
+    expect(back.findings).toMatchObject([{ priority: 'P1', title: 'Problem at src/a.ts 10' }]);
+    // And once a review does finish, the fix is settled.
+    const done = await review({ diff: fixed, head: 'three', prior: partial }, scripted({ find: () => [] }).host);
+    expect(done).toMatchObject({ score: 5, findings: [] });
+    expect(done.files.every((file) => !file.pending)).toBe(true);
+  });
+
+  it('rates a finding the last review could not, instead of taking its word for it', async () => {
+    const lines = body('a');
+    const failing = scripted({ find: () => [bug('src/a.ts', 10)] });
+    const run = failing.host.run;
+    failing.host.run = (request) => (request.lens === 'verify' ? Promise.reject(new Error('timeout')) : run(request));
+    const prior = await review({ diff: added('src/a.ts', lines), head: 'one' }, failing.host);
+    expect(prior.findings).toMatchObject([{ priority: 'P1' }]);
+    const { host } = scripted({ find: () => [], holds: () => ({ keep: true, why: 'still there' }) });
+    const answer = host.run;
+    host.run = async (request) =>
+      request.lens === 'verify' && !isRecheck(request)
+        ? { text: '{"findings":[{"n":1,"block":0,"mention":99,"why":"cosmetic"}]}' }
+        : answer(request);
+    const next = await review({ diff: added('src/a.ts', lines), head: 'one', prior }, host);
+    expect(next.findings).toMatchObject([{ priority: 'P2', was: 'P1', check: 'cosmetic' }]);
+  });
+
+  it('gives a new bug its own ID where a fixed one was', async () => {
+    const files = (a: string) => added('src/a.ts', body(a)) + added('src/b.ts', body('b'));
+    const prior = await review({ diff: files('a'), head: 'one' }, scripted({ find: () => [bug('src/b.ts', 10)] }).host);
+    const { host } = scripted({
+      find: () => [bug('src/b.ts', 10, { title: 'Something else', causedBy: { path: 'src/a.ts', line: 1 } })],
+    });
+    const next = await review({ diff: files('changed'), head: 'two', prior }, host);
+    expect(next.findings).toMatchObject([{ title: 'Something else' }]);
+    expect(next.findings[0]!.id).not.toBe(prior.findings[0]!.id);
   });
 
   it('counts taking a line out as an edit', async () => {

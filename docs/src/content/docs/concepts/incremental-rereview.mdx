@@ -42,11 +42,11 @@ A first review searches the whole change. If the second one did that too, it wou
 
 **It checks each earlier finding by name.** One session gets the earlier `logic` findings, the lines edited since, and the current code. It answers for each whether the problem is still there. Fixed findings are listed with what fixed them, and move to `Result.dropped`. The rest keep their ID, title and priority. If that session fails, or skips a finding, everything it was asked about stands and the next run asks again. A finding whose file is no longer in the change is settled without asking. When one bug was reported in two files and combined, the second report is checked too.
 
-**It reviews only what was edited.** `Result.files` keeps a short hash of every added and removed line that was reviewed. Comparing those with the current diff finds the lines edited since, wherever they moved to. Reviewers get the files with edits, and a list of the edited lines. A new finding counts when:
+**It reviews only what was edited.** `Result.files` keeps a short hash of every added and removed line that was reviewed. Comparing those with the current diff finds the lines edited since, wherever they are in the file. Moving one past unchanged code counts as an edit, because a check that now runs after the code it guards is broken. Reviewers get the files with edits, and a list of the edited lines. A new finding counts when:
 
 - it is within 3 lines of an edit,
-- it names an edited line that caused it (`causedBy`), for problems that show up somewhere else, or
-- it is a `P0` that the second look keeps as one.
+- it names an edited line that caused it (`causedBy`), for problems that show up somewhere else. A file whose change was taken back counts as edited, and its callers are read again, or
+- it is a `P0` that the second look keeps as one, or could not check. An unchecked one is asked about again on the next run.
 
 Anything else goes to `Result.dropped` as "in code the last review already covered". The report says how many there were, and `--verbose` lists them.
 

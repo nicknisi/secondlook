@@ -169,9 +169,8 @@ export function deltaLine(result: Result): string | undefined {
           .map((p) => ` · ${p} ${before[p]}→${after[p]}`)
           .join('')
       : '';
-  const fixed = result.dropped.filter(({ finding, reason: why }) => counts(finding) && why.startsWith(RESOLVED)).length;
-  const missing = Math.max(0, delta.notReported.length - fixed);
-  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${fixed} fixed · ${delta.remaining} remaining · ${delta.added.length} new${missing ? ` · ${missing} not reported again` : ''}`;
+  const missing = delta.notReported.length;
+  return `${delta.previousScore}/5 → ${result.score}/5${difference} · ${delta.fixed ?? 0} fixed · ${delta.remaining} remaining · ${delta.added.length} new${missing ? ` · ${missing} not reported again` : ''}`;
 }
 
 /** Keep runner names and costs local, not in posted review comments. */
@@ -274,9 +273,8 @@ export function toText(result: Result, options: TextOptions = {}): string {
   const delta = deltaLine(result);
   if (delta) {
     lines.push(delta);
-    // A finding the review checked and found fixed is listed below with what fixed it.
-    if (!result.dropped.some(({ reason: why }) => why.startsWith(RESOLVED)))
-      for (const previous of result.delta!.notReported) lines.push(...wrap(oneLine(previous), width, '  - '));
+    // The ones it checked and found fixed are listed below, with what fixed each.
+    for (const previous of result.delta!.notReported) lines.push(...wrap(oneLine(previous), width, '  - '));
     lines.push('');
   }
   const counted = ordered(result.findings.filter(counts));

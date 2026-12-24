@@ -214,8 +214,13 @@ describe('review follow-ups', () => {
       previousCounts: { P0: 1, P1: 1, P2: 0 },
       added: [added.id],
       remaining: 1,
+      fixed: 0,
       notReported: ['src/a.ts:1 Missing guard'],
     });
+    // One bug, reported in two files and fixed in both, is one fix.
+    const fixed = { finding: F2, reason: 'fixed since the last review: guarded' };
+    const twin = { ...fixed, finding: { ...F2, path: 'src/twin.ts', id: 'fedcba654321' } };
+    expect(reviewDelta(before, { ...after, dropped: [fixed, twin] })).toMatchObject({ fixed: 1, notReported: [] });
     expect(reviewDelta(before, { ...after, sweep: true })).toBeUndefined();
     expect(reviewDelta({ ...before, sweep: true }, after)).toBeDefined();
     expect(reviewDelta(before, { ...after, coverage: { ...after.coverage, reviewed: 0 } })).toBeUndefined();

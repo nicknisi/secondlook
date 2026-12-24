@@ -166,6 +166,9 @@ export interface Result {
     previousCounts?: Record<Priority, number>;
     added: string[];
     remaining: number;
+    /** Findings of the last review that this one checked and found fixed. */
+    fixed?: number;
+    /** The ones that are gone without anybody checking. */
     notReported: string[];
   };
   head: string;
@@ -175,7 +178,13 @@ export interface Result {
   dropped: { finding: Finding; reason: string }[];
   coverage: Coverage;
   /** Files fully reviewed, and what was read in each: a hash for every added or removed line. Pass the Result back as `prior` to review only what was edited since. */
-  files: { path: string; lines: string; guidanceTruncated?: true }[];
+  files: {
+    path: string;
+    lines: string;
+    guidanceTruncated?: true;
+    /** A review of later edits to it did not finish, so `lines` is from the one before. */
+    pending?: true;
+  }[];
   /** How the review was set up. A `prior` made another way is not reused. Absent on results from older versions. */
   setup?: { key: string; types: FindingType[] };
   /** The tools the reviewers had. */

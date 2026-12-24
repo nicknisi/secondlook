@@ -276,32 +276,48 @@ export function diffSnippet(file: ChangedFile, targetLine: number, radius = 4): 
   return rows.slice(start, end);
 }
 
-/** One added or removed line: a short hash of what it says, and where it sits on the side a finding names. */
+/**
+ * One added or removed line: a short hash of what it says, and where it sits on the side a finding names. The first and
+ * last line of a run of them also carry the unchanged line next to them, so moving a check past the code it guards is an
+ * edit. The lines between don't, or editing one line would open everything added around it.
+ * shortcut: only one line on each side is looked at, use more if a move past identical lines is ever missed.
+ */
 function changedRows(file: ChangedFile): { key: string; at: number }[] {
   const keyOf = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, KEY);
   if (file.hunks.length === 0) return [{ key: keyOf(file.hash), at: 1 }];
-  const rows: { key: string; at: number }[] = [];
+  const rows: { text: string; at: number }[] = [];
   let oldLine = 0;
   let newLine = 0;
   let inHunk = false;
+  let above = '';
+  let inRun = false;
+  const add = (raw: string, at: number) => {
+    rows.push({ text: inRun ? raw : `${raw}\n^${above}`, at });
+    inRun = true;
+  };
   for (const raw of file.text.split('\n')) {
     const match = HUNK.exec(raw);
     if (match) {
+      above = '';
+      inRun = false;
       oldLine = Number(match[1]);
       newLine = Number(match[2]);
       inHunk = true;
     } else if (!inHunk) {
-      if (MODE.test(raw)) rows.push({ key: keyOf(raw), at: file.hunks[0]!.start });
-    } else if (raw.startsWith('+')) rows.push({ key: keyOf(raw), at: newLine++ });
+      if (MODE.test(raw)) rows.push({ text: raw, at: file.hunks[0]!.start });
+    } else if (raw.startsWith('+')) add(raw, newLine++);
     else if (raw.startsWith('-')) {
-      rows.push({ key: keyOf(raw), at: file.deleted ? oldLine : newLine });
+      add(raw, file.deleted ? oldLine : newLine);
       oldLine++;
     } else if (raw.startsWith(' ')) {
+      if (inRun) rows.at(-1)!.text += `\n$${raw}`;
+      above = raw;
+      inRun = false;
       oldLine++;
       newLine++;
     }
   }
-  return rows;
+  return rows.map(({ text, at }) => ({ key: keyOf(text), at }));
 }
 
 /** How many lines a file adds and removes. */

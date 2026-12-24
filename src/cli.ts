@@ -2128,7 +2128,7 @@ async function reviewCmd(
         saved &&
         matchesSettings(saved) &&
         // A new --context asks for another look. An edited pull request description does not.
-        (values.context === undefined || saved.options?.context === context) &&
+        (saved.options?.context === context || (values.context === undefined && !saved.options?.customContext)) &&
         Boolean(saved.result.scope?.automatic) === Boolean(automatic) &&
         sameAssociation(saved.target.pr, linked);
       // Raw --state files have no surrounding ReviewState to identify the repo or runner.

@@ -766,6 +766,43 @@ describe('review', () => {
       });
     });
 
+    it('leaves reports apart when the readings disagree about which one they repeat', async () => {
+      const sure = { block: 99, mention: 99 };
+      const { result } = await read(
+        [
+          [sure, sure, { ...sure, sameAs: 1 }],
+          [sure, sure, { ...sure, sameAs: 2 }],
+        ],
+        ['P1', 'P1', 'P1'],
+      );
+      expect(result.findings).toHaveLength(3);
+    });
+
+    it('shows the report worth a comment, not the wrong one it was joined to', async () => {
+      const { result } = await read([
+        [
+          { block: 0, mention: 0, why: 'wrong' },
+          { block: 0, mention: 99, why: 'real', sameAs: 1 },
+        ],
+      ]);
+      expect(result.findings).toMatchObject([{ title: 'Report 2', priority: 'P2', check: 'real' }]);
+      // What it was joined to is worth the same, in case it is ever the one left.
+      expect(result.dropped).toMatchObject([{ finding: { title: 'Report 1', priority: 'P2' } }]);
+    });
+
+    it('reads each rating on the scale of the model that gave it', async () => {
+      const { host } = fake({ general: { findings: [p1('src/a.ts', 11)] } });
+      const run = host.run;
+      let reading = 0;
+      host.run = async (request) => {
+        if (request.lens !== 'verify') return run(request);
+        return reading++ === 0
+          ? { text: 'not JSON', model: 'gpt-6.3-astra' }
+          : { text: '{"findings":[{"n":1,"block":60,"mention":60,"why":"real"}]}', model: 'claude-opus-5-5' };
+      };
+      expect((await review({ diff: A, head: 'abc' }, host)).findings).toMatchObject([{ priority: 'P1' }]);
+    });
+
     it('is told what is usual for a change of this size, and not what the reviewers claimed', async () => {
       const { calls } = await read([
         [
